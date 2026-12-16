@@ -1,8 +1,12 @@
 # Orca Pet Stage
 
-A native macOS transparent 16-bit pixel pet overlay stage + Orca v2 bridge plugin that brings **any** Orca bot to life along the bottom edge of your Orca window.
+English | [简体中文](./README.zh-CN.md)
+
+A native macOS transparent 16-bit pixel pet overlay stage + [Orca](https://github.com/stablyai/orca) v2 bridge plugin that brings **any** Orca bot to life along the bottom edge of your Orca window.
 
 Works out of the box with **zero external assets** (built-in procedural 16-bit pixel sprites) and automatically discovers all `.codex-pet` sprite packs you import into Orca or place in `~/.config/orca-pet-stage/pets`.
+
+> **Independent Community Project**: Third-party open-source companion overlay and plugin built for the [Orca](https://github.com/stablyai/orca) desktop app. Not affiliated with or bundled in the upstream Orca repository.
 
 ---
 
@@ -38,7 +42,7 @@ flowchart LR
 
 - **macOS 13 (Ventura) or later**
 - **Swift 5.9+ / Xcode Command Line Tools** (`xcode-select --install`)
-- **Orca >= 1.4.300** (with `orca` CLI on `PATH`)
+- **[Orca](https://github.com/stablyai/orca) >= 1.4.300** (with `orca` CLI on `PATH`)
 
 ---
 
@@ -81,6 +85,12 @@ Any standard `.codex-pet` folder containing `pet.json` and a `.webp` or `.png` s
 - Drop it into `~/.config/orca-pet-stage/pets/`, then click **Refresh** or call `POST /reload`.
 
 You can bind any discovered `.codex-pet` pack (or the built-in pixel sprite) to any bot directly inside Orca's **Pet Stage** side panel.
+
+### Companion `.codex-pet` Packs
+
+Looking for ready-to-use 16-bit pixel pets? Check out the sister repository:
+
+- **[mygo-mujica-daily-pets](https://github.com/TromperiE68/mygo-mujica-daily-pets)** — 9 retro 16-bit daily-outfit `.codex-pet` packs featuring members of *BanG Dream! It's MyGO!!!!!* & *Ave Mujica* (complete 9-state spritesheets, ready to drop into `~/.config/orca-pet-stage/pets/` or import into Orca; non-commercial fan-art assets under CC BY-NC 4.0).
 
 ---
 
@@ -190,21 +200,6 @@ When `ttsStatusUrl` (or `ORCA_PET_STAGE_TTS_URL`) is set, `OrcaPetStage` polls t
 ```
 
 When `ttsStatusUrl` is `null` (the default), no background polling or outbound requests are made.
-
----
-
-<details>
-<summary>中文简介 / Chinese Quick Guide</summary>
-
-**Orca Pet Stage** 是面向所有 Orca 用户的 macOS 原生 16-bit 像素宠物悬浮舞台 + Orca v2 桥接插件：
-
-- **零硬编码、开箱即用**：自动扫描 `~/.orca/bots/*/bot.json` 发现本机任意 Orca Bot，也支持在面板开启“追踪普通代码工作区”。
-- **自动发现 `.codex-pet` + 内置像素回退**：优先扫描 `~/.config/orca-pet-stage/pets` 与 Orca 自带的 `~/Library/Application Support/orca/sidekicks/custom`；即使尚未导入任何宠物包，也会使用纯 CoreGraphics 实时绘制 16-bit 像素精灵（完整支持 9 组动作帧与每个 Bot 专属配色）。
-- **轻量无打扰**：透明点击穿透、贴合 Orca 窗口底边、切走或遮挡自动隐藏、全员空闲自动清场（~0% CPU）。
-- **开放气泡接口**：任意外部脚本或语音服务均可向 `POST http://127.0.0.1:19882/bubble` 推送对话云，也可在 `~/.config/orca-pet-stage/config.json` 中设置 `"language": "zh"` 或配置可选的 `ttsStatusUrl`。
-- **一键安装 / 卸载**：执行 `./scripts/install.sh` 即可完成编译、自启与 Orca 插件安装；执行 `./scripts/uninstall.sh` 干净卸载。
-
-</details>
 
 ---
 
