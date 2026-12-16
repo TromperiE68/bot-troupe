@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report an issue with the macOS pet stage overlay or Orca plugin
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please verify no private paths, tokens, or personal credentials are included before submitting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce this behavior?
+      placeholder: |
+        1. Run `./scripts/install.sh` or launch Orca
+        2. Trigger ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS version, Orca version, and whether you use built-in sprites or a custom `.codex-pet` pack.
+      placeholder: |
+        - macOS: e.g. 15.2 (Apple Silicon)
+        - Orca: e.g. 1.4.300+
+        - Pet pack: built-in / custom .codex-pet
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant diagnostics (optional)
+      description: Output from `./scripts/smoke.sh` or `curl -s http://127.0.0.1:19882/health` (please redact any sensitive paths).
