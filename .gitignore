@@ -1,0 +1,6 @@
+stage-app/.build/
+stage-app/.swiftpm/
+plugin/.orca/
+plugin/node_modules/
+.DS_Store
+*.log

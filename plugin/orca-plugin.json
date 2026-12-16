@@ -1,0 +1,70 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-pet-stage",
+  "name": "Orca Pet Stage",
+  "version": "0.2.0",
+  "description": "Floating native 16-bit pixel pet stage for Orca bots with automatic .codex-pet discovery, multi-bot layout, and speech bubbles.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orca-pet-stage.toggle",
+        "title": "Toggle Pixel Pet Stage"
+      },
+      {
+        "id": "orca-pet-stage.demo",
+        "title": "Demo Multi-Bot Stage"
+      },
+      {
+        "id": "orca-pet-stage.clear",
+        "title": "Clear Stage"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "pet-stage-toggle",
+        "alignment": "right",
+        "icon": "bot",
+        "text": "Pet Stage",
+        "command": "orca-pet-stage.toggle",
+        "tooltip": "Toggle the floating pixel pet stage"
+      }
+    ],
+    "panels": [
+      {
+        "id": "pet-stage",
+        "title": "Pet Stage",
+        "icon": "bot",
+        "ui": "components",
+        "entry": "src/panel.tsx"
+      }
+    ]
+  }
+}
