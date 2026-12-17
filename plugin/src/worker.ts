@@ -10,7 +10,7 @@ import type {
 const STAGE_BASE_URL = (process.env.ORCA_PET_STAGE_URL || 'http://127.0.0.1:19882').replace(/\/+$/, '')
 const HTTP_TIMEOUT_MS = 1000
 const RECONCILE_POLL_MS = 10000
-const STATUS_POLL_MS = 4500
+const STATUS_POLL_MS = 2000
 
 const GENERIC_BOT_PATH_RE = /[\\/]\.orca[\\/]bots[\\/]([^\\/]+)(?:[\\/]|$)/i
 
@@ -40,8 +40,10 @@ interface StageStateResponse {
   discovered_pets_count?: number
   using_procedural_fallback?: boolean
   active_count?: number
+  hidden_bots?: string[]
   tts_configured?: boolean
   tts_online?: boolean
+  tts_speak_configured?: boolean
   config?: {
     enabled?: boolean
     duty_bot?: string | null
@@ -53,6 +55,8 @@ interface StageStateResponse {
     language?: string
     track_all_workspaces?: boolean
     trackAllWorkspaces?: boolean
+    show_discovered_bots?: boolean
+    showDiscoveredBots?: boolean
   }
   discovered_bots?: Array<{
     id?: string
@@ -63,6 +67,8 @@ interface StageStateResponse {
     assignedPetId?: string
     assignedPetName?: string
     isProcedural?: boolean
+    hidden?: boolean
+    anchored?: boolean
   }>
   discovered_pets?: Array<{
     id?: string
@@ -79,6 +85,7 @@ interface StageStateResponse {
     pet_pack_id?: string | null
     phase?: string
     animation?: string
+    anchored?: boolean
     bubble_text?: string | null
     bubble_kind?: string | null
     bubble_from_tts?: boolean
@@ -220,12 +227,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       bubbleDurationSec: 7.0,
       language: 'en',
       trackAllWorkspaces,
+      showDiscoveredBots: false,
       discoveredPetsCount: 0,
       usingProceduralFallback: true,
       ttsConfigured: false,
       ttsOnline: false,
+      ttsSpeakConfigured: false,
       focusedBot: focused,
       activeCount: 0,
+      hiddenBots: [],
       activeBots: [],
       discoveredBots: [],
       discoveredPets: []
@@ -246,6 +256,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceMapLoaded = false
     }
 
+    const hiddenBots = (stateJson.hidden_bots ?? [])
+      .map((id) => normalizeBotId(id))
+      .filter((id): id is string => Boolean(id))
+
     const discoveredBots: DiscoveredBot[] = []
     for (const raw of stateJson.discovered_bots ?? []) {
       const id = normalizeBotId(raw.id)
@@ -259,11 +273,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         explicitPetId: raw.explicitPetId ?? null,
         assignedPetId: raw.assignedPetId || 'procedural',
         assignedPetName: raw.assignedPetName || 'Built-in Pixel',
-        isProcedural: Boolean(raw.isProcedural)
+        isProcedural: Boolean(raw.isProcedural),
+        hidden: Boolean(raw.hidden ?? hiddenBots.includes(id)),
+        anchored: Boolean(raw.anchored)
       })
     }
 
-    // Merge workspace-discovered bots not yet persisted on the stage side
     const knownBotIds = new Set(discoveredBots.map((b) => b.id))
     for (const identity of workspaceBotMap.values()) {
       if (!knownBotIds.has(identity.botId)) {
@@ -275,7 +290,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           explicitPetId: null,
           assignedPetId: 'auto',
           assignedPetName: 'Auto',
-          isProcedural: Boolean(stateJson.using_procedural_fallback)
+          isProcedural: Boolean(stateJson.using_procedural_fallback),
+          hidden: hiddenBots.includes(identity.botId),
+          anchored: false
         })
       }
     }
@@ -306,6 +323,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         petPackId: raw.pet_pack_id ?? null,
         phase: String(raw.phase ?? 'idle'),
         animation: String(raw.animation ?? 'idle'),
+        anchored: Boolean(raw.anchored),
         bubbleText: raw.bubble_text ?? null,
         bubbleKind: raw.bubble_kind ?? null,
         bubbleFromTTS: Boolean(raw.bubble_from_tts)
@@ -323,12 +341,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       bubbleDurationSec: Number(cfg?.bubbleDurationSec ?? cfg?.bubble_duration_sec ?? 7.0),
       language: cfg?.language === 'zh' ? 'zh' : 'en',
       trackAllWorkspaces,
+      showDiscoveredBots: Boolean(cfg?.showDiscoveredBots ?? cfg?.show_discovered_bots ?? false),
       discoveredPetsCount,
       usingProceduralFallback: Boolean(stateJson.using_procedural_fallback ?? discoveredPetsCount === 0),
       ttsConfigured: Boolean(stateJson.tts_configured),
       ttsOnline: Boolean(stateJson.tts_online),
+      ttsSpeakConfigured: Boolean(stateJson.tts_speak_configured),
       focusedBot: focusedBot ?? normalizeBotId(stateJson.focused_bot),
       activeCount: Number(stateJson.active_count ?? activeBots.length),
+      hiddenBots,
       activeBots,
       discoveredBots,
       discoveredPets
@@ -337,26 +358,27 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function updateStatusBar(snap: StagePanelSnapshot): Promise<void> {
     if (disposed) return
-    let text = 'Pet Stage'
+    const zh = snap.language === 'zh'
+    let text = zh ? '桌宠' : 'Pets'
     let tone: 'neutral' | 'accent' | 'warning' | 'danger' | 'success' = 'neutral'
-    let tooltip = 'Click to toggle the floating pixel pet stage'
+    let tooltip = zh ? '点击开关桌宠' : 'Click to toggle pixel pets'
 
     if (!snap.stageOnline) {
-      text = 'Stage Offline'
+      text = zh ? '桌宠未连' : 'Pets Offline'
       tone = 'warning'
-      tooltip = `OrcaPetStage local daemon (${STAGE_BASE_URL}) is not responding`
+      tooltip = zh ? `桌宠服务未响应 (${STAGE_BASE_URL})` : `OrcaPetStage (${STAGE_BASE_URL}) is offline`
     } else if (!snap.enabled) {
-      text = 'Stage Off'
+      text = zh ? '桌宠已关' : 'Pets Off'
       tone = 'neutral'
-      tooltip = 'Floating pixel pet stage is hidden — click to enable'
+      tooltip = zh ? '桌宠已关闭，点击重新打开' : 'Pets hidden — click to show'
     } else if (snap.activeCount > 0) {
-      text = `Stage · ${snap.activeCount}`
+      text = zh ? `桌宠 · ${snap.activeCount}` : `Pets · ${snap.activeCount}`
       tone = 'accent'
-      tooltip = `${snap.activeCount} active bot(s) on stage — click to hide`
+      tooltip = zh ? `当前显示 ${snap.activeCount} 只，点击关闭` : `${snap.activeCount} pet(s) active — click to hide`
     } else {
-      text = 'Pet Stage'
+      text = zh ? '桌宠' : 'Pets'
       tone = 'neutral'
-      tooltip = 'Pixel pet stage standing by (clears automatically when idle) — click to hide'
+      tooltip = zh ? '桌宠待命中，点击关闭' : 'Pets standing by — click to hide'
     }
 
     try {
@@ -498,10 +520,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function toggleStage(explicitEnabled?: boolean): Promise<StageActionResult> {
     const current = await refreshSnapshot(false)
+    const zh = current.language === 'zh'
     if (!current.stageOnline) {
       return {
         ok: false,
-        message: `Local OrcaPetStage service (${STAGE_BASE_URL}) is offline`,
+        message: zh ? '桌宠服务未运行' : `Local OrcaPetStage service (${STAGE_BASE_URL}) is offline`,
         snapshot: current
       }
     }
@@ -514,7 +537,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     const ok = Boolean(res?.ok)
     return {
       ok,
-      message: ok ? (nextEnabled ? 'Pixel pet stage enabled' : 'Pixel pet stage hidden') : 'Failed to update stage visibility',
+      message: ok
+        ? nextEnabled
+          ? (zh ? '已打开桌宠' : 'Pets shown')
+          : (zh ? '已关闭桌宠' : 'Pets hidden')
+        : (zh ? '切换失败' : 'Failed to update visibility'),
+      snapshot
+    }
+  }
+
+  async function resetPositions(): Promise<StageActionResult> {
+    const res = await fetchStageJson<{ ok?: boolean }>('/reset-positions', {
+      method: 'POST',
+      body: {}
+    })
+    const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
+    const ok = Boolean(res?.ok)
+    return {
+      ok,
+      message: ok
+        ? (zh ? '已重置位置并显示全部' : 'Positions reset and all pets shown')
+        : (zh ? '重置失败' : 'Failed to reset positions'),
       snapshot
     }
   }
@@ -526,11 +570,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       body: { dutyBot: normalized }
     })
     const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
-    const label = normalized ? (botDisplayNames.get(normalized) ?? prettifyBotName(normalized)) : 'Clear stage when idle'
+    const label = normalized
+      ? (botDisplayNames.get(normalized) ?? prettifyBotName(normalized))
+      : (zh ? '无' : 'None')
     return {
       ok,
-      message: ok ? `Idle duty bot set to: ${label}` : 'Failed to update idle duty bot',
+      message: ok ? (zh ? `已设为 ${label}` : `Duty bot: ${label}`) : (zh ? '更新失败' : 'Update failed'),
       snapshot
     }
   }
@@ -549,15 +596,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     })
     const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
     const botLabel = botDisplayNames.get(normalized) ?? prettifyBotName(normalized)
     return {
       ok,
       message: ok
         ? petId
-          ? `Assigned pet "${petId}" to ${botLabel}`
-          : `Reset ${botLabel} pet to Auto`
-        : 'Failed to update pet assignment',
+          ? (zh ? `已更新 ${botLabel}` : `Updated ${botLabel}`)
+          : (zh ? `${botLabel} 已恢复自动匹配` : `Reset ${botLabel} to Auto`)
+        : (zh ? '更新失败' : 'Failed to update pet'),
       snapshot
     }
   }
@@ -572,14 +620,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     await refreshWorkspaceMap()
     await reconcileAllBots()
     const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
     return {
       ok,
       message: ok
         ? nextVal
-          ? 'Now tracking all Orca workspaces'
-          : 'Now tracking ~/.orca/bots workspaces only'
-        : 'Failed to update workspace tracking mode',
+          ? (zh ? '已包含代码工作区' : 'Tracking all workspaces')
+          : (zh ? '仅跟踪 Bot 工作区' : 'Tracking bot workspaces only')
+        : (zh ? '更新失败' : 'Update failed'),
+      snapshot
+    }
+  }
+
+  async function setShowDiscoveredBots(nextVal: boolean): Promise<StageActionResult> {
+    const res = await fetchStageJson<{ ok?: boolean }>('/config', {
+      method: 'POST',
+      body: { showDiscoveredBots: nextVal }
+    })
+    const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
+    const ok = Boolean(res?.ok)
+    return {
+      ok,
+      message: ok
+        ? nextVal
+          ? (zh ? '已开启全员常驻' : 'Keep all on stage enabled')
+          : (zh ? '已改为按需出场' : 'On-demand appearance enabled')
+        : (zh ? '更新失败' : 'Update failed'),
       snapshot
     }
   }
@@ -590,10 +658,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       body: { action: 'demo' }
     })
     const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
     return {
       ok,
-      message: ok ? 'Triggered multi-bot stage demo' : 'Could not reach local OrcaPetStage service',
+      message: ok ? (zh ? '已触发演示' : 'Demo started') : (zh ? '桌宠服务未连接' : 'Stage offline'),
       snapshot
     }
   }
@@ -604,10 +673,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       body: { action: 'clear' }
     })
     const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
     return {
       ok,
-      message: ok ? 'Cleared pixel pet stage' : 'Could not reach local OrcaPetStage service',
+      message: ok ? (zh ? '已清空' : 'Cleared') : (zh ? '桌宠服务未连接' : 'Stage offline'),
       snapshot
     }
   }
@@ -616,12 +686,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const res = await fetchStageJson<{ ok?: boolean }>('/reload', { method: 'POST' })
     await refreshWorkspaceMap()
     const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
     return {
       ok,
       message: ok
-        ? `Reloaded ${snapshot.discoveredBots.length} bot(s) and ${snapshot.discoveredPetsCount} .codex-pet pack(s)`
-        : 'Could not reach local OrcaPetStage service',
+        ? (zh ? `已刷新 ${snapshot.discoveredBots.length} 个角色` : `Reloaded ${snapshot.discoveredBots.length} bot(s)`)
+        : (zh ? '桌宠服务未连接' : 'Stage offline'),
       snapshot
     }
   }
@@ -629,6 +700,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Commands
   orca.commands.register('orca-pet-stage.toggle', async () => {
     const res = await toggleStage()
+    return res.message
+  })
+
+  orca.commands.register('orca-pet-stage.resetPositions', async () => {
+    const res = await resetPositions()
     return res.message
   })
 
@@ -645,9 +721,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Panel RPC handlers
   orca.panels.handle('stage.status', async () => refreshSnapshot(false))
   orca.panels.handle('stage.toggle', async (input) => toggleStage(input?.enabled))
+  orca.panels.handle('stage.resetPositions', async () => resetPositions())
   orca.panels.handle('stage.setDutyBot', async (input) => setDutyBot(input?.dutyBot ?? null))
   orca.panels.handle('stage.setBotPet', async (input) => setBotPet(input.botId, input.petId))
   orca.panels.handle('stage.setTrackAllWorkspaces', async (input) => setTrackAllWorkspaces(Boolean(input.trackAllWorkspaces)))
+  orca.panels.handle('stage.setShowDiscoveredBots', async (input) => setShowDiscoveredBots(Boolean(input.showDiscoveredBots)))
   orca.panels.handle('stage.demo', async () => runDemo())
   orca.panels.handle('stage.clear', async () => clearStage())
   orca.panels.handle('stage.reload', async () => reloadStageAssets())
@@ -787,7 +865,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await refreshSnapshot(true)
   })()
 
-  // Periodic status bar & panel refresh
+  // Periodic 2s status bar & panel sync (immediately reflects right-click Close / Hide / Reset)
   statusTimer = setInterval(() => {
     if (disposed) return
     void refreshSnapshot(false)
@@ -796,13 +874,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     statusTimer.unref()
   }
 
-  // Periodic ~10s reconciliation with agents.list so no bot gets stuck in working
   reconcileTimer = setInterval(() => {
     if (disposed) return
-    void (async () => {
-      await reconcileAllBots()
-      await refreshSnapshot(false)
-    })()
+    void reconcileAllBots().then(() => refreshSnapshot(false))
   }, RECONCILE_POLL_MS)
   if (typeof reconcileTimer === 'object' && reconcileTimer !== null && 'unref' in reconcileTimer) {
     reconcileTimer.unref()
@@ -816,19 +890,19 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 function cleanup(): void {
-  if (statusTimer !== null) {
+  if (statusTimer) {
     clearInterval(statusTimer)
     statusTimer = null
   }
-  if (reconcileTimer !== null) {
+  if (reconcileTimer) {
     clearInterval(reconcileTimer)
     reconcileTimer = null
   }
-  for (const d of activeDisposables) {
+  for (const item of activeDisposables) {
     try {
-      d.dispose()
+      item.dispose()
     } catch {
-      // Ignore.
+      // Ignore dispose errors.
     }
   }
   activeDisposables = []

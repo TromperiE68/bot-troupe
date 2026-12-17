@@ -120,14 +120,13 @@ public enum ProceduralPetGenerator {
             }
         }
 
-        // Compute pose parameters per animation frame
         var bobY = 0
         var shiftX = 0
-        var facingDir = 0 // -1 left, 0 center, +1 right
+        var facingDir = 0
         var blink = false
         var happyEyes = false
         var dizzyEyes = false
-        var stepPhase = 0 // -1, 0, +1
+        var stepPhase = 0
         var waveArmUp = false
 
         switch animation {
@@ -164,14 +163,12 @@ public enum ProceduralPetGenerator {
             bobY = (frameIndex == 1 || frameIndex == 2) ? 1 : 0
         }
 
-        // 1. Subtle ground contact shadow
         let shadowShrink = bobY >= 3 ? 2 : (bobY >= 1 ? 1 : 0)
         fillRect(6 + shadowShrink, 0, 12 - shadowShrink * 2, 1, pal.outline, alpha: 0.28)
 
         let bx = 6 + shiftX
         let by = 3 + bobY
 
-        // 2. Tiny pixel feet (animated stride)
         let leftFootY = max(1, by - 2 + (stepPhase > 0 ? 1 : 0))
         let rightFootY = max(1, by - 2 + (stepPhase < 0 ? 1 : 0))
         fillRect(bx + 2, leftFootY, 3, 2, pal.outline)
@@ -179,24 +176,19 @@ public enum ProceduralPetGenerator {
         fillRect(bx + 7, rightFootY, 3, 2, pal.outline)
         px(bx + 8, rightFootY, pal.bodyShadow)
 
-        // 3. Rounded retro companion torso/head silhouette (12x12)
-        // Outer outline
         fillRect(bx + 1, by, 10, 1, pal.outline)
         fillRect(bx, by + 1, 12, 10, pal.outline)
         fillRect(bx + 1, by + 11, 10, 1, pal.outline)
         fillRect(bx + 2, by + 12, 8, 1, pal.outline)
 
-        // Body fill with 16-bit highlight & bottom shade
         fillRect(bx + 1, by + 1, 10, 10, pal.body)
         fillRect(bx + 2, by + 11, 8, 1, pal.bodyLight)
         fillRect(bx + 2, by + 10, 8, 1, pal.bodyLight)
         fillRect(bx + 1, by + 1, 10, 2, pal.bodyShadow)
 
-        // Little cute pixel ears / side pods
         fillRect(bx - 1, by + 5, 1, 3, pal.outline)
         fillRect(bx + 12, by + 5, 1, 3, pal.outline)
 
-        // 4. Bouncing antenna on top
         let antX = bx + 5 + facingDir
         let antBaseY = by + 13
         fillRect(antX, antBaseY, 2, 2, pal.outline)
@@ -211,23 +203,19 @@ public enum ProceduralPetGenerator {
         fillRect(antX - 1, antBaseY + 2, 4, 2, pal.outline)
         fillRect(antX, antBaseY + 2, 2, 2, orbColor)
 
-        // 5. Cream visor face plate (8x6)
         let fx = bx + 2 + facingDir
         let fy = by + 3
         fillRect(fx, fy, 8, 6, pal.face)
         fillRect(fx, fy, 8, 1, pal.faceShade)
 
-        // Cheeks
         px(fx, fy + 1, pal.cheek)
         px(fx + 7, fy + 1, pal.cheek)
 
-        // 6. Expressive pixel eyes
         let leftEyeX = fx + 1
         let rightEyeX = fx + 5
         let eyeY = fy + 2
 
         if dizzyEyes {
-            // X X eyes
             px(leftEyeX, eyeY, pal.alertRed)
             px(leftEyeX + 1, eyeY + 1, pal.alertRed)
             px(leftEyeX + 1, eyeY, pal.alertRed)
@@ -237,7 +225,6 @@ public enum ProceduralPetGenerator {
             px(rightEyeX + 1, eyeY, pal.alertRed)
             px(rightEyeX, eyeY + 1, pal.alertRed)
         } else if happyEyes {
-            // ^ ^ eyes
             px(leftEyeX, eyeY + 1, pal.eye)
             px(leftEyeX + 1, eyeY + 2, pal.eye)
             px(leftEyeX + 2, eyeY + 1, pal.eye)
@@ -254,19 +241,16 @@ public enum ProceduralPetGenerator {
             px(rightEyeX, eyeY + 2, pal.eyeShine)
         }
 
-        // 7. Little arms / waving / working keyboard prop
         if animation == .waving {
             let armY = waveArmUp ? (by + 8) : (by + 6)
             fillRect(bx + 12, armY, 3, 2, pal.outline)
             px(bx + 13, armY, pal.bodyLight)
             px(bx + 14, armY + 1, pal.face)
         } else if animation == .running {
-            // Little floating pixel code sparks alternating left/right
             let s1Y = by + 10 + (frameIndex % 3)
             let s2Y = by + 11 + ((frameIndex + 1) % 3)
             px(bx - 2, s1Y, pal.sparkCyan)
             px(bx + 13, s2Y, pal.sparkGold)
-            // Typing hands
             let lHand = (frameIndex % 2 == 0) ? by + 3 : by + 4
             let rHand = (frameIndex % 2 == 0) ? by + 4 : by + 3
             fillRect(bx - 1, lHand, 2, 2, pal.outline)
@@ -274,17 +258,14 @@ public enum ProceduralPetGenerator {
             fillRect(bx + 11, rHand, 2, 2, pal.outline)
             px(bx + 11, rHand, pal.bodyLight)
         } else if animation == .waiting {
-            // Floating waiting dots above right shoulder
             let dotPhase = frameIndex % 3
             px(bx + 13, by + 13, dotPhase == 0 ? pal.sparkGold : pal.outline)
             px(bx + 15, by + 13, dotPhase == 1 ? pal.sparkGold : pal.outline)
             px(bx + 17, by + 13, dotPhase == 2 ? pal.sparkGold : pal.outline)
         } else if animation == .failed {
-            // Tiny red exclamation mark
             fillRect(bx + 14, by + 11, 2, 3, pal.alertRed)
             fillRect(bx + 14, by + 9, 2, 1, pal.alertRed)
         } else if animation == .review {
-            // Floating pixel star / done sparkle
             let starY = by + 13 + (frameIndex % 2)
             px(bx + 14, starY, pal.okGreen)
             px(bx + 13, starY + 1, pal.sparkGold)

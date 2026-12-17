@@ -11,12 +11,15 @@ const activeSnapshot: StagePanelSnapshot = {
   bubbleDurationSec: 7.0,
   language: 'en',
   trackAllWorkspaces: false,
+  showDiscoveredBots: false,
   discoveredPetsCount: 2,
   usingProceduralFallback: false,
   ttsConfigured: false,
   ttsOnline: false,
+  ttsSpeakConfigured: false,
   focusedBot: 'atlas',
-  activeCount: 3,
+  activeCount: 2,
+  hiddenBots: ['echo'],
   discoveredBots: [
     {
       id: 'atlas',
@@ -25,7 +28,9 @@ const activeSnapshot: StagePanelSnapshot = {
       explicitPetId: null,
       assignedPetId: 'fox-pixel',
       assignedPetName: 'Pixel Fox',
-      isProcedural: false
+      isProcedural: false,
+      hidden: false,
+      anchored: true
     },
     {
       id: 'nova',
@@ -34,7 +39,9 @@ const activeSnapshot: StagePanelSnapshot = {
       explicitPetId: 'owl-coder',
       assignedPetId: 'owl-coder',
       assignedPetName: 'Owl Coder',
-      isProcedural: false
+      isProcedural: false,
+      hidden: false,
+      anchored: false
     },
     {
       id: 'echo',
@@ -43,7 +50,9 @@ const activeSnapshot: StagePanelSnapshot = {
       explicitPetId: null,
       assignedPetId: 'fox-pixel',
       assignedPetName: 'Pixel Fox',
-      isProcedural: false
+      isProcedural: false,
+      hidden: true,
+      anchored: false
     }
   ],
   discoveredPets: [
@@ -56,8 +65,9 @@ const activeSnapshot: StagePanelSnapshot = {
       displayName: 'Atlas',
       accentColor: '#6C9BD2',
       petPackId: 'fox-pixel',
-      phase: 'working',
-      animation: 'running',
+      phase: 'roaming',
+      animation: 'idle',
+      anchored: true,
       bubbleText: null,
       bubbleKind: null,
       bubbleFromTTS: false
@@ -69,20 +79,10 @@ const activeSnapshot: StagePanelSnapshot = {
       petPackId: 'owl-coder',
       phase: 'reviewing',
       animation: 'review',
-      bubbleText: 'Build finished and all tests are green! Ready for review.',
+      anchored: false,
+      bubbleText: 'Build finished and tests are green.',
       bubbleKind: 'tts',
       bubbleFromTTS: true
-    },
-    {
-      bot: 'echo',
-      displayName: 'Echo',
-      accentColor: '#68AD7D',
-      petPackId: 'fox-pixel',
-      phase: 'reviewing',
-      animation: 'review',
-      bubbleText: 'Done!',
-      bubbleKind: 'done',
-      bubbleFromTTS: false
     }
   ]
 }
@@ -95,6 +95,7 @@ const idleFallbackSnapshot: StagePanelSnapshot = {
   usingProceduralFallback: true,
   discoveredPets: [],
   activeCount: 0,
+  hiddenBots: [],
   activeBots: []
 }
 
@@ -108,12 +109,15 @@ const offlineSnapshot: StagePanelSnapshot = {
   bubbleDurationSec: 7.0,
   language: 'en',
   trackAllWorkspaces: false,
+  showDiscoveredBots: false,
   discoveredPetsCount: 0,
   usingProceduralFallback: true,
   ttsConfigured: false,
   ttsOnline: false,
+  ttsSpeakConfigured: false,
   focusedBot: null,
   activeCount: 0,
+  hiddenBots: [],
   activeBots: [],
   discoveredBots: [],
   discoveredPets: []

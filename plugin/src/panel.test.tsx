@@ -16,20 +16,24 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
     bubbleDurationSec: 7.0,
     language: 'en',
     trackAllWorkspaces: false,
+    showDiscoveredBots: false,
     discoveredPetsCount: 2,
     usingProceduralFallback: false,
     ttsConfigured: false,
     ttsOnline: false,
+    ttsSpeakConfigured: false,
     focusedBot: 'atlas',
     activeCount: 1,
+    hiddenBots: ['nova'],
     activeBots: [
       {
         bot: 'atlas',
         displayName: 'Atlas',
         accentColor: '#6C9BD2',
         petPackId: 'fox-pixel',
-        phase: 'working',
-        animation: 'running',
+        phase: 'roaming',
+        animation: 'idle',
+        anchored: true,
         bubbleText: null,
         bubbleKind: null,
         bubbleFromTTS: false
@@ -43,7 +47,9 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
         explicitPetId: null,
         assignedPetId: 'fox-pixel',
         assignedPetName: 'Pixel Fox',
-        isProcedural: false
+        isProcedural: false,
+        hidden: false,
+        anchored: true
       },
       {
         id: 'nova',
@@ -52,7 +58,9 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
         explicitPetId: 'owl-coder',
         assignedPetId: 'owl-coder',
         assignedPetName: 'Owl Coder',
-        isProcedural: false
+        isProcedural: false,
+        hidden: true,
+        anchored: false
       }
     ],
     discoveredPets: [
@@ -63,19 +71,28 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
   }
 }
 
-test('renders generalized pet stage panel and triggers demo, clear, and refresh actions', async () => {
+test('renders interactive pet stage panel and triggers resetPositions, demo, and clear', async () => {
   let state = createSnapshot()
   const triggered: string[] = []
 
   const host = mockHost({
     requests: {
       'stage.status': () => state,
+      'stage.resetPositions': () => {
+        triggered.push('stage.resetPositions')
+        state = createSnapshot({ hiddenBots: [], activeCount: 2 })
+        return {
+          ok: true,
+          message: 'Positions reset and all pets shown',
+          snapshot: state
+        }
+      },
       'stage.demo': () => {
         triggered.push('stage.demo')
         state = createSnapshot({ activeCount: 3 })
         return {
           ok: true,
-          message: 'Triggered multi-bot stage demo',
+          message: 'Demo started',
           snapshot: state
         }
       },
@@ -84,7 +101,7 @@ test('renders generalized pet stage panel and triggers demo, clear, and refresh 
         state = createSnapshot({ activeCount: 0, activeBots: [], visible: false })
         return {
           ok: true,
-          message: 'Cleared pixel pet stage',
+          message: 'Cleared',
           snapshot: state
         }
       }
@@ -92,19 +109,22 @@ test('renders generalized pet stage panel and triggers demo, clear, and refresh 
   })
 
   view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'Stage Online' }))
+  assert.ok(view.find({ text: 'Online' }))
   assert.ok(view.find({ text: '2 .codex-pet' }))
+  assert.ok(view.find({ text: '1 hidden' }))
+  assert.ok(view.find({ text: 'Pinned' }))
   assert.ok(view.find({ label: 'Atlas' }))
-  assert.ok(view.find({ text: 'Bot Pet Assignments (2)' }))
 
-  await view.press({ text: 'Demo Multi-Bot' })
-  assert.deepEqual(triggered, ['stage.demo'])
-  assert.ok(view.find({ text: /Triggered multi-bot stage demo/ }))
+  await view.press({ text: 'Reset Positions' })
+  assert.deepEqual(triggered, ['stage.resetPositions'])
+  assert.ok(view.find({ text: /Positions reset/ }))
 
-  await view.press({ text: 'Clear Stage' })
-  assert.deepEqual(triggered, ['stage.demo', 'stage.clear'])
-  assert.ok(view.find({ text: /Cleared pixel pet stage/ }))
-  assert.ok(view.find({ text: 'Active Bots (0)' }))
+  await view.press({ text: 'Demo' })
+  assert.deepEqual(triggered, ['stage.resetPositions', 'stage.demo'])
+
+  await view.press({ text: 'Clear' })
+  assert.deepEqual(triggered, ['stage.resetPositions', 'stage.demo', 'stage.clear'])
+  assert.ok(view.find({ text: 'Active Pets (0)' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

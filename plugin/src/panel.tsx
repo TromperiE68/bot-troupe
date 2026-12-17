@@ -25,14 +25,17 @@ const snapshot = atom<StagePanelSnapshot | null>('orcaPetStageSnapshot', null)
 const busy = atom<boolean>(false)
 const notice = atom<string>('')
 
-function phaseLabel(phase: string): { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
-  if (phase.startsWith('entering')) return { text: 'Entering', tone: 'accent' }
-  if (phase === 'working') return { text: 'Working', tone: 'accent' }
-  if (phase === 'waiting') return { text: 'Waiting', tone: 'warning' }
-  if (phase === 'failed') return { text: 'Error', tone: 'danger' }
-  if (phase === 'reviewing') return { text: 'Done', tone: 'success' }
-  if (phase === 'leaving') return { text: 'Leaving', tone: 'neutral' }
-  if (phase === 'duty') return { text: 'On Duty', tone: 'neutral' }
+function phaseLabel(
+  phase: string,
+  zh: boolean
+): { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
+  if (phase.startsWith('entering')) return { text: zh ? '进场' : 'Entering', tone: 'accent' }
+  if (phase === 'working') return { text: zh ? '忙碌' : 'Working', tone: 'accent' }
+  if (phase === 'waiting') return { text: zh ? '等待' : 'Waiting', tone: 'warning' }
+  if (phase === 'failed') return { text: zh ? '异常' : 'Error', tone: 'danger' }
+  if (phase === 'reviewing') return { text: zh ? '完成' : 'Done', tone: 'success' }
+  if (phase === 'leaving') return { text: zh ? '离开' : 'Leaving', tone: 'neutral' }
+  if (phase === 'roaming' || phase === 'duty') return { text: zh ? '待机' : 'Idle', tone: 'neutral' }
   return { text: phase, tone: 'neutral' }
 }
 
@@ -41,7 +44,8 @@ async function refresh(): Promise<void> {
   try {
     const next = await plugin.request('stage.status')
     set(snapshot, next)
-    set(notice, next.stageOnline ? '' : 'OrcaPetStage daemon (127.0.0.1:19882) is offline')
+    const zh = next.language === 'zh'
+    set(notice, next.stageOnline ? '' : (zh ? '本地桌宠服务未运行 (127.0.0.1:19882)' : 'OrcaPetStage daemon (127.0.0.1:19882) is offline'))
   } catch {
     set(notice, 'Failed to fetch stage status')
   } finally {
@@ -56,7 +60,20 @@ async function handleToggle(checked: boolean): Promise<void> {
     set(snapshot, res.snapshot)
     set(notice, res.message)
   } catch {
-    set(notice, 'Failed to toggle pixel pet stage')
+    set(notice, 'Failed to toggle pets')
+  } finally {
+    set(busy, false)
+  }
+}
+
+async function handleResetPositions(): Promise<void> {
+  set(busy, true)
+  try {
+    const res = await plugin.request('stage.resetPositions')
+    set(snapshot, res.snapshot)
+    set(notice, res.message)
+  } catch {
+    set(notice, 'Failed to reset positions')
   } finally {
     set(busy, false)
   }
@@ -75,15 +92,14 @@ async function handleTrackAllChange(checked: boolean): Promise<void> {
   }
 }
 
-async function handleDutyChange(val: string): Promise<void> {
-  const dutyBot: string | null = val === '__none__' ? null : val
+async function handleShowAllChange(checked: boolean): Promise<void> {
   set(busy, true)
   try {
-    const res = await plugin.request('stage.setDutyBot', { dutyBot })
+    const res = await plugin.request('stage.setShowDiscoveredBots', { showDiscoveredBots: checked })
     set(snapshot, res.snapshot)
     set(notice, res.message)
   } catch {
-    set(notice, 'Failed to update idle duty bot')
+    set(notice, 'Failed to update display mode')
   } finally {
     set(busy, false)
   }
@@ -97,7 +113,7 @@ async function handleBotPetChange(botId: string, val: string): Promise<void> {
     set(snapshot, res.snapshot)
     set(notice, res.message)
   } catch {
-    set(notice, 'Failed to update pet assignment')
+    set(notice, 'Failed to update pet')
   } finally {
     set(busy, false)
   }
@@ -110,7 +126,7 @@ async function handleDemo(): Promise<void> {
     set(snapshot, res.snapshot)
     set(notice, res.message)
   } catch {
-    set(notice, 'Failed to trigger stage demo')
+    set(notice, 'Failed to trigger demo')
   } finally {
     set(busy, false)
   }
@@ -148,83 +164,91 @@ export default function PetStagePanel() {
       <Stack gap="md">
         <Row gap="xs" align="center">
           <Spinner label="Connecting to OrcaPetStage" />
-          <Text muted size="sm">Connecting to local pixel pet stage…</Text>
+          <Text muted size="sm">Connecting…</Text>
         </Row>
       </Stack>
     )
   }
 
-  const dutyOptions = [
-    { value: '__none__', label: 'Clear stage when idle (0% CPU)' },
-    ...state.discoveredBots.map((bot) => ({
-      value: bot.id,
-      label: `${bot.displayName} (${bot.id})`
-    }))
-  ]
-
+  const zh = state.language === 'zh'
   const petOptions = [
-    { value: '__auto__', label: 'Auto (smart match / fallback)' },
+    { value: '__auto__', label: zh ? '自动匹配' : 'Auto' },
     ...state.discoveredPets.map((pet) => ({
       value: pet.id,
       label: pet.displayName
     })),
-    { value: '__procedural__', label: 'Built-in Pixel Sprite' }
+    { value: '__procedural__', label: zh ? '内置像素' : 'Built-in Pixel' }
   ]
 
   return (
     <Stack gap="md">
-      <Card title="Orca Pet Stage">
+      <Card title={zh ? '像素桌宠' : 'Orca Pet Stage'}>
         <Stack gap="sm">
           <Row gap="xs" align="center" wrap>
             <Badge tone={state.stageOnline ? 'success' : 'danger'}>
-              {state.stageOnline ? 'Stage Online' : 'Stage Offline'}
+              {state.stageOnline ? (zh ? '已连接' : 'Online') : (zh ? '未连接' : 'Offline')}
             </Badge>
             <Badge tone={state.enabled ? 'accent' : 'neutral'}>
-              {state.enabled ? (state.visible ? 'Visible' : 'Idle Standby') : 'Hidden'}
+              {state.enabled
+                ? (state.visible ? (zh ? '显示中' : 'Visible') : (zh ? '待机' : 'Standby'))
+                : (zh ? '已关闭' : 'Hidden')}
             </Badge>
             <Badge tone={state.discoveredPetsCount > 0 ? 'success' : 'neutral'}>
               {state.discoveredPetsCount > 0
                 ? `${state.discoveredPetsCount} .codex-pet`
-                : 'Built-in Pixel Fallback'}
+                : (zh ? '内置像素' : 'Built-in Pixel')}
             </Badge>
+            {state.hiddenBots.length > 0 ? (
+              <Badge tone="warning">
+                {zh ? `已隐藏 ${state.hiddenBots.length}` : `${state.hiddenBots.length} hidden`}
+              </Badge>
+            ) : null}
             {state.ttsConfigured ? (
               <Badge tone={state.ttsOnline ? 'success' : 'warning'}>
-                {state.ttsOnline ? 'TTS Online' : 'TTS Offline'}
+                {state.ttsOnline ? (zh ? '语音在线' : 'TTS Online') : (zh ? '语音离线' : 'TTS Offline')}
               </Badge>
             ) : null}
           </Row>
 
           <Switch
-            label="Enable floating pixel pet stage"
+            label={zh ? '显示桌宠' : 'Show pets'}
             checked={state.enabled}
             disabled={isBusy || !state.stageOnline}
             onChange={handleToggle}
           />
 
           <Switch
-            label="Track non-bot code workspaces too"
+            label={zh ? '全员常驻' : 'Keep all on stage'}
+            checked={state.showDiscoveredBots}
+            disabled={isBusy || !state.stageOnline}
+            onChange={handleShowAllChange}
+          />
+
+          <Switch
+            label={zh ? '同时跟踪代码工作区' : 'Track code workspaces'}
             checked={state.trackAllWorkspaces}
             disabled={isBusy || !state.stageOnline}
             onChange={handleTrackAllChange}
-          />
-
-          <Select
-            label="Idle Duty Bot"
-            value={state.dutyBot ?? '__none__'}
-            options={dutyOptions}
-            disabled={isBusy || !state.stageOnline}
-            onChange={handleDutyChange}
           />
 
           <Row gap="xs" wrap>
             <Button
               variant="solid"
               tone="accent"
+              icon="refresh"
+              disabled={isBusy || !state.stageOnline}
+              onPress={handleResetPositions}
+            >
+              {zh ? '重置位置' : 'Reset Positions'}
+            </Button>
+            <Button
+              variant="outline"
+              tone="neutral"
               icon="play"
               disabled={isBusy || !state.stageOnline}
               onPress={handleDemo}
             >
-              Demo Multi-Bot
+              {zh ? '演示' : 'Demo'}
             </Button>
             <Button
               variant="outline"
@@ -233,7 +257,7 @@ export default function PetStagePanel() {
               disabled={isBusy || !state.stageOnline}
               onPress={handleClear}
             >
-              Clear Stage
+              {zh ? '清空' : 'Clear'}
             </Button>
             <Button
               variant="ghost"
@@ -241,7 +265,7 @@ export default function PetStagePanel() {
               disabled={isBusy}
               onPress={refresh}
             >
-              Refresh
+              {zh ? '刷新' : 'Refresh'}
             </Button>
           </Row>
 
@@ -254,26 +278,26 @@ export default function PetStagePanel() {
       <Separator />
 
       <Stack gap="xs">
-        <Heading level={3}>{`Active Bots (${state.activeCount})`}</Heading>
+        <Heading level={3}>{zh ? `场上角色 (${state.activeCount})` : `Active Pets (${state.activeCount})`}</Heading>
         {!state.stageOnline ? (
           <EmptyState
             icon="warning"
-            title="Cannot reach OrcaPetStage"
-            description="Start the local OrcaPetStage daemon (127.0.0.1:19882) and press Refresh."
+            title={zh ? '未连接到本地桌宠' : 'Cannot reach OrcaPetStage'}
+            description={zh ? '请启动本地桌宠服务 (127.0.0.1:19882) 后点刷新。' : 'Start OrcaPetStage (127.0.0.1:19882) and press Refresh.'}
           />
         ) : state.activeBots.length === 0 ? (
           <EmptyState
             icon="bot"
-            title="Stage is clear"
-            description="Active bots jog in from the Orca window edge, show pixel speech bubbles on completion, and leave automatically."
+            title={zh ? '当前空闲' : 'Stage is clear'}
+            description={zh ? '有角色开始工作或发言时会自动跑出来。' : 'Active pets appear automatically when working or speaking.'}
           />
         ) : (
-          <List label="Active bots on stage">
+          <List label={zh ? '场上角色' : 'Active pets'}>
             {state.activeBots.map((entry) => {
-              const tag = phaseLabel(entry.phase)
+              const tag = phaseLabel(entry.phase, zh)
               const desc = entry.bubbleText
-                ? `${entry.bubbleFromTTS ? '[Voice] ' : ''}${entry.bubbleText}`
-                : `Animation: ${entry.animation}`
+                ? `${entry.bubbleFromTTS ? (zh ? '[语音] ' : '[Voice] ') : ''}${entry.bubbleText}`
+                : `${entry.animation}`
               return (
                 <ListItem
                   key={entry.bot}
@@ -284,7 +308,7 @@ export default function PetStagePanel() {
                 >
                   <Row gap="xs" align="center">
                     <Badge tone={tag.tone}>{tag.text}</Badge>
-                    {entry.bubbleFromTTS ? <Badge tone="accent">Bubble</Badge> : null}
+                    {entry.anchored ? <Badge tone="neutral">{zh ? '已定位' : 'Pinned'}</Badge> : null}
                   </Row>
                 </ListItem>
               )
@@ -297,12 +321,12 @@ export default function PetStagePanel() {
         <>
           <Separator />
           <Stack gap="xs">
-            <Heading level={3}>{`Bot Pet Assignments (${state.discoveredBots.length})`}</Heading>
+            <Heading level={3}>{zh ? `角色外观 (${state.discoveredBots.length})` : `Pet Skins (${state.discoveredBots.length})`}</Heading>
             <Stack gap="sm">
               {state.discoveredBots.map((bot) => (
                 <Select
                   key={bot.id}
-                  label={`${bot.displayName} (${bot.id})`}
+                  label={bot.hidden ? `${bot.displayName} (${zh ? '已隐藏' : 'Hidden'})` : `${bot.displayName} (${bot.id})`}
                   value={bot.explicitPetId ?? '__auto__'}
                   options={petOptions}
                   disabled={isBusy}

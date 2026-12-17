@@ -4,24 +4,26 @@ import Foundation
 import OrcaPetStageCore
 
 final class PixelBubbleRenderer {
-    struct LayoutBubble {
-        let bot: StageBotState
-        let rect: CGRect
+    struct SingleBubbleLayout {
+        let bubbleRect: CGRect
+        let panelSize: CGSize
         let tailTipX: CGFloat
         let headerText: String
         let accentColor: BotRGB
         let statusTag: String?
+        let bubbleKind: BubbleKind
         let lines: [String]
         let alpha: CGFloat
     }
 
     private let px: CGFloat = 2.0
     private let maxBubbleWidth: CGFloat = 252.0
-    private let minBubbleWidth: CGFloat = 112.0
+    private let minBubbleWidth: CGFloat = 104.0
     private let horizontalPadding: CGFloat = 10.0
     private let verticalPadding: CGFloat = 7.0
     private let tailHeight: CGFloat = 8.0
     private let maxLines: Int = 4
+    private let outerMargin: CGFloat = 4.0
 
     private let headerFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
     private let tagFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
@@ -35,93 +37,79 @@ final class PixelBubbleRenderer {
     private let bodyTextColor = NSColor(calibratedRed: 0x22 / 255.0, green: 0x1D / 255.0, blue: 0x30 / 255.0, alpha: 1.0)
     private let mutedTagColor = NSColor(calibratedRed: 0x6D / 255.0, green: 0x64 / 255.0, blue: 0x7E / 255.0, alpha: 1.0)
 
-    func computeLayouts(
-        bots: [StageBotState],
-        stageBounds: CGRect,
-        spriteHeight: CGFloat,
-        language: StageLanguage
-    ) -> [LayoutBubble] {
-        var placedRects: [CGRect] = []
-        var layouts: [LayoutBubble] = []
-
-        for bot in bots {
-            guard let bubble = bot.bubble, bubble.alpha > 0.01, !bubble.text.isEmpty else { continue }
-            let headerText = bot.displayName
-            let accent = BotRGB(hexString: bot.accentColorHex) ?? RetroPalette.rgb(for: bot.botId)
-            let statusTag: String? = {
-                switch bubble.kind {
-                case .tts: return language == .zh ? "语音" : "Voice"
-                case .waiting: return language == .zh ? "等待" : "Waiting"
-                case .failed: return language == .zh ? "异常" : "Error"
-                case .done: return nil
-                }
-            }()
-
-            let maxTextWidth = maxBubbleWidth - horizontalPadding * 2 - px * 2
-            let lines = wrapText(bubble.text, maxWidth: maxTextWidth)
-            let bodyLineHeight: CGFloat = 16.5
-            let headerHeight: CGFloat = 15.0
-
-            var contentWidth: CGFloat = measureWidth(headerText, font: headerFont) + 12.0
-            if let tag = statusTag {
-                contentWidth += measureWidth(tag, font: tagFont) + 12.0
-            }
-            for line in lines {
-                contentWidth = max(contentWidth, measureWidth(line, font: bodyFont))
-            }
-
-            let rawWidth = contentWidth + horizontalPadding * 2 + px * 2
-            let bubbleW = snapToGrid(min(max(rawWidth, minBubbleWidth), min(maxBubbleWidth, stageBounds.width - 16.0)))
-            let bubbleH = snapToGrid(
-                verticalPadding * 2 + headerHeight + 3.0 + CGFloat(max(1, lines.count)) * bodyLineHeight + px * 2
-            )
-
-            let edgeMargin: CGFloat = 8.0
-            let idealX = CGFloat(bot.x) - bubbleW * 0.5
-            let clampedX = snapToGrid(min(max(idealX, edgeMargin), max(edgeMargin, stageBounds.width - bubbleW - edgeMargin)))
-
-            let baseBottomY = snapToGrid(spriteHeight + tailHeight + 2.0)
-            let maxBottomY = max(baseBottomY, snapToGrid(stageBounds.height - bubbleH - 4.0))
-
-            var rect = CGRect(x: clampedX, y: min(baseBottomY, maxBottomY), width: bubbleW, height: bubbleH)
-
-            for prev in placedRects {
-                if rect.insetBy(dx: -4, dy: -2).intersects(prev) {
-                    let liftedY = snapToGrid(min(maxBottomY, prev.maxY + 6.0))
-                    if liftedY > rect.minY {
-                        rect.origin.y = liftedY
-                    }
-                }
-            }
-
-            placedRects.append(rect)
-
-            let tailMinX = rect.minX + 14.0
-            let tailMaxX = rect.maxX - 14.0
-            let tailTipX = snapToGrid(min(max(CGFloat(bot.x), tailMinX), max(tailMinX, tailMaxX)))
-
-            layouts.append(LayoutBubble(
-                bot: bot,
-                rect: rect,
-                tailTipX: tailTipX,
-                headerText: headerText,
-                accentColor: accent,
-                statusTag: statusTag,
-                lines: lines,
-                alpha: CGFloat(bubble.alpha)
-            ))
+    func computeSingleLayout(
+        bot: StageBotState,
+        language: StageLanguage,
+        tailTipOffsetFromCenter: CGFloat = 0.0
+    ) -> SingleBubbleLayout? {
+        guard let bubble = bot.bubble, bubble.alpha > 0.01, !bubble.text.isEmpty else {
+            return nil
         }
 
-        return layouts
+        let headerText = bot.displayName
+        let accent = BotRGB(hexString: bot.accentColorHex) ?? RetroPalette.rgb(for: bot.botId)
+        let statusTag: String? = {
+            switch bubble.kind {
+            case .tts: return language == .zh ? "语音" : "Voice"
+            case .waiting: return language == .zh ? "等待" : "Waiting"
+            case .failed: return language == .zh ? "异常" : "Error"
+            case .done, .chat: return nil
+            }
+        }()
+
+        let maxTextWidth = maxBubbleWidth - horizontalPadding * 2 - px * 2
+        let lines = wrapText(bubble.text, maxWidth: maxTextWidth)
+        let bodyLineHeight: CGFloat = 16.5
+        let headerHeight: CGFloat = 15.0
+
+        var contentWidth: CGFloat = measureWidth(headerText, font: headerFont) + 12.0
+        if let tag = statusTag {
+            contentWidth += measureWidth(tag, font: tagFont) + 12.0
+        }
+        for line in lines {
+            contentWidth = max(contentWidth, measureWidth(line, font: bodyFont))
+        }
+
+        let rawWidth = contentWidth + horizontalPadding * 2 + px * 2
+        let bubbleW = snapToGrid(min(max(rawWidth, minBubbleWidth), maxBubbleWidth))
+        let bubbleH = snapToGrid(
+            verticalPadding * 2 + headerHeight + 3.0 + CGFloat(max(1, lines.count)) * bodyLineHeight + px * 2
+        )
+
+        let panelW = bubbleW + outerMargin * 2 + px
+        let panelH = bubbleH + tailHeight + outerMargin * 2 + px
+        let rect = CGRect(
+            x: outerMargin,
+            y: outerMargin + tailHeight,
+            width: bubbleW,
+            height: bubbleH
+        )
+
+        let tailMinX = rect.minX + 14.0
+        let tailMaxX = rect.maxX - 14.0
+        let idealTailX = rect.midX + tailTipOffsetFromCenter
+        let tailTipX = snapToGrid(min(max(idealTailX, tailMinX), max(tailMinX, tailMaxX)))
+
+        return SingleBubbleLayout(
+            bubbleRect: rect,
+            panelSize: CGSize(width: panelW, height: panelH),
+            tailTipX: tailTipX,
+            headerText: headerText,
+            accentColor: accent,
+            statusTag: statusTag,
+            bubbleKind: bubble.kind,
+            lines: lines,
+            alpha: CGFloat(bubble.alpha)
+        )
     }
 
-    func draw(_ layout: LayoutBubble, in ctx: CGContext) {
+    func draw(_ layout: SingleBubbleLayout, in ctx: CGContext) {
         ctx.saveGState()
         ctx.setAlpha(layout.alpha)
         ctx.interpolationQuality = .none
         ctx.setShouldAntialias(false)
 
-        let r = layout.rect
+        let r = layout.bubbleRect
         let p = px
 
         drawSteppedBox(
@@ -175,7 +163,7 @@ final class PixelBubbleRenderer {
         if let tag = layout.statusTag {
             let nameW = (layout.headerText as NSString).size(withAttributes: nameAttrs).width
             let tagColor: NSColor = {
-                switch layout.bot.bubble?.kind {
+                switch layout.bubbleKind {
                 case .failed:
                     return NSColor(calibratedRed: 0.72, green: 0.22, blue: 0.26, alpha: 1.0)
                 case .waiting:

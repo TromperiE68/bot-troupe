@@ -73,7 +73,9 @@ public enum WindowTrackerCore {
         hasActiveBots: Bool,
         primaryScreenHeight: CGFloat,
         stageHeight: CGFloat = defaultStageHeight,
-        bottomInset: CGFloat = defaultBottomInset
+        bottomInset: CGFloat = defaultBottomInset,
+        isInteracting: Bool = false,
+        wasOrcaFrontmost: Bool = false
     ) -> WindowTrackDecision {
         var bestOrcaIndex: Int?
         var bestOrcaWindow: CGWindowSnapshot?
@@ -94,7 +96,12 @@ public enum WindowTrackerCore {
         }
 
         let resolvedOrcaPID = orcaPID ?? bestOrcaWindow?.ownerPID
-        let isFrontmost = (resolvedOrcaPID != nil && frontmostPID == resolvedOrcaPID)
+        let directlyFrontmost = (resolvedOrcaPID != nil && frontmostPID == resolvedOrcaPID)
+        let ownAppFrontmost = (frontmostPID != nil && frontmostPID == ownPID)
+        // Guard against false hiding during pet hover, drag, or right-click NSMenu tracking
+        let isFrontmost = directlyFrontmost
+            || (ownAppFrontmost && (isInteracting || wasOrcaFrontmost))
+            || (isInteracting && wasOrcaFrontmost)
 
         guard let orcaWindow = bestOrcaWindow, let orcaIdx = bestOrcaIndex else {
             return WindowTrackDecision(
@@ -145,30 +152,32 @@ public enum WindowTrackerCore {
             )
         }
 
-        // Check whether a normal window in front of Orca heavily occludes the bottom 120pt strip
-        let bottomStripCG = CGRect(
-            x: orcaWindow.cgBounds.minX,
-            y: orcaWindow.cgBounds.maxY - min(120.0, orcaWindow.cgBounds.height),
-            width: orcaWindow.cgBounds.width,
-            height: min(120.0, orcaWindow.cgBounds.height)
-        )
-        let stripArea = max(1.0, bottomStripCG.width * bottomStripCG.height)
+        // Skip occlusion check while actively dragging or showing a pet context menu
+        if !isInteracting {
+            let bottomStripCG = CGRect(
+                x: orcaWindow.cgBounds.minX,
+                y: orcaWindow.cgBounds.maxY - min(120.0, orcaWindow.cgBounds.height),
+                width: orcaWindow.cgBounds.width,
+                height: min(120.0, orcaWindow.cgBounds.height)
+            )
+            let stripArea = max(1.0, bottomStripCG.width * bottomStripCG.height)
 
-        for idx in 0..<orcaIdx {
-            let other = windows[idx]
-            guard other.layer == 0, other.alpha > 0.05 else { continue }
-            if other.ownerPID == resolvedOrcaPID || other.ownerPID == ownPID { continue }
-            let overlap = bottomStripCG.intersection(other.cgBounds)
-            if !overlap.isNull && !overlap.isEmpty {
-                let ratio = (overlap.width * overlap.height) / stripArea
-                if ratio >= 0.45 {
-                    return WindowTrackDecision(
-                        visible: false,
-                        orcaFrontmost: true,
-                        orcaAppKitFrame: orcaAppKit,
-                        stageAppKitFrame: stageAppKit,
-                        reason: "occluded_by_\(other.ownerName)"
-                    )
+            for idx in 0..<orcaIdx {
+                let other = windows[idx]
+                guard other.layer == 0, other.alpha > 0.05 else { continue }
+                if other.ownerPID == resolvedOrcaPID || other.ownerPID == ownPID { continue }
+                let overlap = bottomStripCG.intersection(other.cgBounds)
+                if !overlap.isNull && !overlap.isEmpty {
+                    let ratio = (overlap.width * overlap.height) / stripArea
+                    if ratio >= 0.45 {
+                        return WindowTrackDecision(
+                            visible: false,
+                            orcaFrontmost: true,
+                            orcaAppKitFrame: orcaAppKit,
+                            stageAppKitFrame: stageAppKit,
+                            reason: "occluded_by_\(other.ownerName)"
+                        )
+                    }
                 }
             }
         }

@@ -6,12 +6,15 @@ import OrcaPetStageCore
 final class OrcaWindowTracker {
     static let orcaBundleID = "com.stablyai.orca"
 
-    var onDecision: ((WindowTrackDecision) -> Void)?
+    var onDecision: ((WindowTrackDecision, [CGRect]) -> Void)?
 
     private var timer: DispatchSourceTimer?
     private var currentIntervalMs: Int = 350
     private var isEnabled: Bool = true
     private var hasActiveBots: Bool = false
+    private var isInteracting: Bool = false
+    private var interactionGraceUntil: Double = 0.0
+    private var wasOrcaFrontmost: Bool = false
     private let ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
     private var workspaceObservers: [NSObjectProtocol] = []
 
@@ -22,6 +25,8 @@ final class OrcaWindowTracker {
         stageAppKitFrame: nil,
         reason: "initializing"
     )
+
+    public private(set) var lastScreenFrames: [CGRect] = []
 
     func start() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -62,7 +67,19 @@ final class OrcaWindowTracker {
         }
     }
 
+    func setInteracting(_ active: Bool, graceSec: Double = 0.45) {
+        let now = Date().timeIntervalSince1970
+        if active {
+            isInteracting = true
+            interactionGraceUntil = max(interactionGraceUntil, now + graceSec)
+        } else {
+            isInteracting = false
+            interactionGraceUntil = max(interactionGraceUntil, now + graceSec)
+        }
+    }
+
     func pollNow() {
+        let now = Date().timeIntervalSince1970
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontPID = frontApp?.processIdentifier
         let orcaApp = NSWorkspace.shared.runningApplications.first { app in
@@ -71,13 +88,18 @@ final class OrcaWindowTracker {
         let orcaPID = orcaApp?.processIdentifier
         let orcaHidden = orcaApp?.isHidden ?? false
 
+        let screens = NSScreen.screens
+        let visibleFrames = screens.map { $0.visibleFrame }
+        lastScreenFrames = visibleFrames
+
         let primaryScreenHeight: CGFloat = {
-            if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) {
+            if let primary = screens.first(where: { $0.frame.origin == .zero }) {
                 return primary.frame.height
             }
-            return NSScreen.screens.first?.frame.height ?? 1080.0
+            return screens.first?.frame.height ?? 1080.0
         }()
 
+        let effectiveInteracting = isInteracting || (now < interactionGraceUntil)
         let snapshots: [CGWindowSnapshot] = orcaHidden ? [] : fetchWindowSnapshots()
         let decision = WindowTrackerCore.evaluate(
             windows: snapshots,
@@ -86,14 +108,16 @@ final class OrcaWindowTracker {
             ownPID: ownPID,
             enabled: isEnabled,
             hasActiveBots: hasActiveBots,
-            primaryScreenHeight: primaryScreenHeight
+            primaryScreenHeight: primaryScreenHeight,
+            isInteracting: effectiveInteracting,
+            wasOrcaFrontmost: wasOrcaFrontmost
         )
+        wasOrcaFrontmost = decision.orcaFrontmost
         lastDecision = decision
 
-        // Adaptive polling: fast (55ms) while Orca is frontmost and stage active, slow (350ms) otherwise
         let desiredMs: Int
         if decision.orcaFrontmost && isEnabled && hasActiveBots {
-            desiredMs = 55
+            desiredMs = 60
         } else if decision.orcaFrontmost {
             desiredMs = 180
         } else {
@@ -103,7 +127,7 @@ final class OrcaWindowTracker {
             rescheduleTimer(intervalMs: desiredMs)
         }
 
-        onDecision?(decision)
+        onDecision?(decision, visibleFrames)
     }
 
     private func rescheduleTimer(intervalMs: Int) {

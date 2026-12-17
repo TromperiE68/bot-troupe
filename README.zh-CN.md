@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-一套面向 [Orca](https://github.com/stablyai/orca) 桌面端的原生 macOS 透明 16-bit 像素宠物悬浮舞台 + Orca v2 桥接插件，让你的**任意** Orca Bot 沿着 Orca 窗口底边活灵活现地同台互动。
+一套面向 [Orca](https://github.com/stablyai/orca) 桌面端的原生 macOS 可交互 16-bit 像素桌宠悬浮舞台 + Orca v2 桥接插件，让你的**任意** Orca Bot 在 Orca 窗口周边活灵活现地同台互动。
 
 **零外部素材即可开箱即用**（内置纯 CoreGraphics 实时绘制的 16-bit 像素精灵），并会自动发现你导入 Orca 或放入 `~/.config/orca-pet-stage/pets` 目录中的所有 `.codex-pet` 桌宠资源包。
 
@@ -12,15 +12,23 @@
 
 ## 核心特性
 
-- **多 Bot 同台互动舞台**：多个活跃的 Orca Bot 会从最近的窗口边缘慢跑登场，自动分配互不重叠的站位槽，随 `working` / `waiting` / `failed` / `review` 状态切换动画，任务结束后干净退场。
-- **贴边吸附与点击穿透**：基于非激活无边框 `NSPanel`（`LSUIElement = true`，不占 Dock 栏与 Cmd+Tab），贴合 Orca 主窗口底边并开启 `ignoresMouseEvents = true`；Orca 退居后台或被遮挡时自动隐藏，全员空闲时清场休眠（**~0% CPU 占用**）。
-- **动态 Bot 发现**：零硬编码角色列表，自动扫描 `~/.orca/bots/*/bot.json` 识别任意新建 Bot，也支持按需开启追踪普通代码工作区（`trackAllWorkspaces: true`）。
-- **自动发现 `.codex-pet` + 内置像素回退**：
-  1. 扫描 `config.petsDirs`（默认 `~/.config/orca-pet-stage/pets`）
-  2. 自动扫描 Orca 原生自定义侧伴目录（`~/Library/Application Support/orca/sidekicks/custom`）
-  3. 扫描可选环境变量 `ORCA_PET_ASSETS_DIR`（冒号分隔的多个路径）
-  4. 按优先级匹配桌宠：显式 `botPets` 绑定（可在 Orca 侧边面板实时调整）→ 智能名称匹配 → 确定性分配 → **内置 CoreGraphics 16-bit 像素精灵**（按各 Bot 专属配色完整支持全部 9 组动作帧）。
-- **复古 16-bit 对话气泡与开放 `/bubble` 接口**：任意外部脚本、MCP 工具或语音播报服务都可通过 `POST http://127.0.0.1:19882/bubble` 推送对话气泡，或按需配置 `ttsStatusUrl` 轮询。
+- **每只宠物独立非激活浮窗**：每只活跃桌宠拥有各自贴合精灵边界的无边框非激活 `NSPanel`（`LSUIElement = true`、`canBecomeKey = false`、`canBecomeMain = false`，不占 Dock 栏与 Cmd+Tab）。屏幕空白区域零遮挡，点击、滚轮与框选原生直达 Orca，拖拽或点击桌宠也绝不抢夺 Orca 输入框键盘焦点。
+- **自由拖拽、落点小范围溜达与底部避让**：
+  - 左键拖拽（超过 5 pt 阈值）可拎起任意桌宠跨屏放置，附带悬空晃动反馈。
+  - 松手后桌宠会在落点附近小范围溜达（`±roamRadiusPt`，默认 `75 pt`），自动限制在当前屏幕可见区域内，并将锚点持久化至 `~/.local/share/orca-pet-stage/state.json`。
+  - 未固定位置的桌宠默认沿抬高基准线巡游（`bottomSafeInset`，默认 `86 pt`），避开 Orca 底部聊天输入框。
+- **左键点击互动与可选本地 TTS 发声**：左键轻点桌宠会触发开心跳跃动画与复古气泡；若配置了 `ttsSpeakUrl`（本地 HTTP JSON POST）或 `ttsSpeakCommand` 命令模板，还会联动本地 TTS 语音回应，内置单宠冷却（`clickCooldownSec`，默认 `3.5s`）与未配置时的静默优雅降级。
+- **精简右键菜单（自动中/英切换）**：
+  - `自由走动` / `Free Roam`（仅在拖拽落点固定状态时显示）
+  - `隐藏这只` / `Hide`
+  - `重置位置` / `Reset Positions`
+  - `关闭` / `Close`（与 Orca 状态栏开关及侧边面板同步，随时可重新开启）
+- **默认按需出场 + 可选常驻**：默认（`showDiscoveredBots: false`）仅在 Bot 干活或说话时从最近窗口边缘慢跑登场；交互（拖拽/点击）期间暂缓退场，并记住拖拽锚点供下次出场复用，全员空闲后干净清场（**~0% CPU 占用**）。如需常驻桌面，可开启 `showDiscoveredBots: true` 或指定 `dutyBot`。
+- **防冻结复古 16-bit 气泡与开放 `/bubble` 接口**：气泡渲染在宠物上方独立的点击穿透浮窗中，支持通过 `POST http://127.0.0.1:19882/bubble` 推送或配置 `ttsStatusUrl` 轮询，并内置**硬超时看门狗（最长 `14s`）**与 TTS 断线自愈，杜绝气泡卡死冻结。
+- **动态 Bot 发现与 `.codex-pet` 自动回退**：
+  1. 零硬编码角色列表——自动扫描 `~/.orca/bots/*/bot.json`，并支持按需开启追踪普通代码工作区（`trackAllWorkspaces: true`）。
+  2. 自动扫描 `config.petsDirs`（`~/.config/orca-pet-stage/pets`）、Orca 原生自定义侧伴目录（`~/Library/Application Support/orca/sidekicks/custom`）、`~/.orca/bots/stamps/pets`、`~/.orca/bots/*/*.codex-pet` 以及环境变量 `ORCA_PET_ASSETS_DIR`。
+  3. 按优先级匹配桌宠：显式 `botPets` 绑定（可在 Orca 侧边面板实时调整）→ 智能名称匹配 → 确定性分配 → **内置 CoreGraphics 16-bit 像素精灵**（按各 Bot 专属配色完整支持全部 9 组动作帧）。
 
 ---
 
@@ -28,12 +36,12 @@
 
 ```mermaid
 flowchart LR
-    Orca["Orca IDE (v2 插件: orca-pet-stage)"] -->|"工作区与 Agent 状态事件<br/>POST /event, /config, /simulate"| HTTP["LocalHTTPServer<br/>127.0.0.1:19882"]
+    Orca["Orca IDE (v2 插件: orca-pet-stage)"] -->|"工作区与 Agent 状态事件<br/>POST /event, /config, /reset-positions"| HTTP["LocalHTTPServer<br/>127.0.0.1:19882"]
     External["外部脚本 / MCP / TTS"] -->|"POST /bubble"| HTTP
-    TTS["可选 TTS 状态轮询地址"] -.->|"GET (仅在配置后请求)"| Core
-    HTTP --> Core["OrcaPetStageCore<br/>BotRegistry · PetResolver<br/>StageStateMachine · SlotAllocator"]
+    TTS["可选本地 TTS<br/>ttsStatusUrl / ttsSpeakUrl"] <-.->|"状态轮询与点击发声<br/>(仅在配置后请求)"| Core
+    HTTP --> Core["OrcaPetStageCore<br/>BotRegistry · PetResolver · InteractionCore<br/>StageStateMachine · PetPersistence"]
     Assets[".codex-pet 资源包<br/>~/.config/orca-pet-stage/pets<br/>Orca sidekicks/custom"] --> Core
-    Core --> Overlay["macOS 原生悬浮层 (NSPanel)<br/>最邻近像素精灵 + 16-bit 气泡"]
+    Core --> Overlay["每宠独立悬浮 NSPanel<br/>拖拽 · 落点溜达 · 点击/右键菜单<br/>+ 点击穿透 16-bit 气泡浮窗"]
 ```
 
 ---
@@ -104,7 +112,10 @@ cd orca-pet-stage
   "dutyBot": null,
   "spriteScale": 1.0,
   "bubbleDurationSec": 7.0,
-  "language": "zh",
+  "language": "auto",
+  "showDiscoveredBots": false,
+  "bottomSafeInset": 86.0,
+  "roamRadiusPt": 75.0,
   "petsDirs": [
     "~/.config/orca-pet-stage/pets"
   ],
@@ -120,22 +131,39 @@ cd orca-pet-stage
     "failed": ["这里需要看一下"]
   },
   "ttsStatusUrl": null,
+  "ttsSpeakUrl": null,
+  "ttsSpeakCommand": null,
+  "ttsSpeakEnabled": true,
+  "ttsSpeakEmotion": "neutral",
+  "clickCooldownSec": 3.5,
+  "clickPhrases": null,
+  "botClickPhrases": {},
   "trackAllWorkspaces": false
 }
 ```
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 显示或隐藏悬浮舞台层。 |
+| `enabled` | `true` | 显示或隐藏悬浮桌宠（与右键 `关闭` 及 Orca 状态栏开关同步）。 |
 | `dutyBot` | `null` | 可选值班 Bot ID：全员空闲时留在台上待机/挥手（设为 `null` 时全员退场以保持 ~0% CPU）。 |
 | `spriteScale` | `1.0` | 像素精灵缩放比例（`0.5` – `2.0`）。 |
 | `bubbleDurationSec` | `7.0` | 完成状态气泡显示时长，单位秒（`3.0` – `15.0`）。 |
-| `language` | `"en"` | 气泡默认标签与回退文案语言（`"en"` 或 `"zh"`）。 |
+| `language` | `"auto"` | 右键菜单、气泡标签与回退文案语言（`"auto"`、`"en"` 或 `"zh"`）。 |
+| `showDiscoveredBots` | `false` | `false` = 默认按需出场（仅活跃或说话中的 Bot 现身）；`true` = 全部已发现 Bot 常驻桌面。 |
+| `bottomSafeInset` | `86.0` | 未固定位置桌宠距 Orca 窗口底边的抬高留白（单位 pt），避免遮挡底部输入框。 |
+| `roamRadiusPt` | `75.0` | 桌宠拖拽落点后的小范围溜达半径（单位 pt）。 |
 | `petsDirs` | `["~/.config/orca-pet-stage/pets"]` | 额外递归扫描（深度 1–2）`pet.json` 的目录列表。 |
 | `botPets` | `{}` | 显式绑定映射：`botId -> petPackId \| 目录名 \| 绝对路径 \| "__procedural__"`。 |
 | `botColors` | `{}` | 可选为单个 Bot 覆写 `#RRGGBB` 主题强调色。 |
 | `statusMessages` | `{}` | 可选自定义 `done`、`waiting`、`failed` 状态的回退气泡文案池。 |
 | `ttsStatusUrl` | `null` | 可选外部 TTS JSON 状态轮询地址（设为 `null` 时零轮询请求）。 |
+| `ttsSpeakUrl` | `null` | 可选点击发声本地 HTTP POST 接口（如本地 TTS 队列 `/enqueue`）。 |
+| `ttsSpeakCommand` | `null` | 可选点击发声命令行模板（在未配置 `ttsSpeakUrl` 时生效）。 |
+| `ttsSpeakEnabled` | `true` | 控制是否启用点击发声，不改动已填的 `ttsSpeakUrl` / `ttsSpeakCommand`。 |
+| `ttsSpeakEmotion` | `"neutral"` | 点击发声请求中携带的默认情绪标签。 |
+| `clickCooldownSec` | `3.5` | 单只桌宠左键点击触发 TTS 的冷却时长（秒）。 |
+| `clickPhrases` | `null` | 可选自定义默认左键点击互动台词列表。 |
+| `botClickPhrases` | `{}` | 可选为单个 Bot 定制左键点击台词列表（`botId -> string[]`）。 |
 | `trackAllWorkspaces` | `false` | 设为 `true` 时，普通代码工作区（`~/.orca/bots/*` 之外）也会出现在舞台上。 |
 
 ### 环境变量
@@ -156,11 +184,13 @@ cd orca-pet-stage
 
 | 方法与路径 | 用途 |
 |---|---|
-| `GET /health` | 存活检查、PID、已发现 Bot/桌宠数量、渲染休眠状态及当前生效配置。 |
-| `GET /state` | 完整状态快照：窗口坐标、已发现 Bot 与桌宠、台上活跃 Bot 与气泡列表。 |
+| `GET /health` | 存活检查、PID、已发现 Bot/桌宠数量、已打开浮窗数、TTS 状态及渲染休眠状态。 |
+| `GET /state` | 完整状态快照：窗口坐标、已发现 Bot 与桌宠、活跃桌宠、拖拽锚点、隐藏列表与气泡列表。 |
 | `POST /event` | 推送 `agent.status`、`workspace.changed` 或 `sync` 事件。 |
-| `POST /bubble` | 立即在指定 Bot 头顶弹出复古对话气泡（若 Bot 不在台上则自动唤出）。 |
-| `POST /config` | 热更新并持久化 `config.json` 字段（如 `enabled`、`dutyBot`、`botPets` 等）。 |
+| `POST /bubble` | 立即在指定 Bot 头顶弹出复古对话气泡（若 Bot 不在台上则自动唤出，并受硬超时看门狗保护）。 |
+| `POST /config` | 热更新并持久化 `config.json` 字段（如 `enabled`、`showDiscoveredBots`、`dutyBot`、`botPets` 等）。 |
+| `POST /reset-positions` | 清空自定义拖拽锚点并恢复已隐藏的桌宠。 |
+| `POST /pet/action` | 触发单只桌宠动作（`free_roam`、`hide`、`show`、`click`）。 |
 | `POST /simulate` | 运行舞台模拟：`{"action":"demo"}`、`{"action":"clear"}` 或 `{"action":"set","bots":[...]}`。 |
 | `POST /reload` | 重新扫描 `~/.orca/bots` 与 `.codex-pet` 目录。 |
 
