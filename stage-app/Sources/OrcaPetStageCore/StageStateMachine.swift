@@ -148,6 +148,7 @@ public struct StageBotState: Equatable, Sendable {
     public var frameElapsed: Double
     public var bubble: PetBubble?
     public var taskStartedAt: Double?
+    public var admittedAt: Double
     public var phaseEnteredAt: Double
     public var nextStrollAt: Double
     public var nextDutyWaveAt: Double?
@@ -383,6 +384,7 @@ public final class StageStateMachine: @unchecked Sendable {
         }
 
         reconcileResidentAndDutyBots(now: now)
+        enforceConcurrencyCap(now: now)
         reclampAllSlots()
     }
 
@@ -417,7 +419,6 @@ public final class StageStateMachine: @unchecked Sendable {
         now: Double
     ) -> String? {
         guard let botId = BotIdNormalizer.normalize(rawBotId) else { return nil }
-        registry.registerRuntimeBot(id: botId, displayName: displayName)
 
         if hiddenBots.contains(botId) && !isSimulated {
             return botId
@@ -429,6 +430,15 @@ public final class StageStateMachine: @unchecked Sendable {
         } else {
             effectiveState = state
         }
+
+        // Strict lifecycle gate: never summon an absent/idle bot from a standalone `.done` event.
+        if effectiveState == .done && !isSimulated {
+            guard let existing = bots[botId], Self.isActiveWorkPhase(existing.phase) else {
+                return botId
+            }
+        }
+
+        registry.registerRuntimeBot(id: botId, displayName: displayName)
 
         switch effectiveState {
         case .working:
@@ -1296,6 +1306,20 @@ public final class StageStateMachine: @unchecked Sendable {
                 guard !hiddenBots.contains(profile.id) else { continue }
                 if var existing = bots[profile.id] {
                     existing.isResident = true
+                    if existing.phase == .leaving {
+                        let newSlot = SlotAllocator.allocateSlot(
+                            for: profile.id,
+                            occupied: occupiedFreeTargets(excluding: profile.id),
+                            stageWidth: stageWidth,
+                            spriteWidth: spriteWidth
+                        )
+                        existing.freeHomeX = newSlot
+                        existing.targetX = newSlot
+                        existing.phase = .entering(next: .roaming)
+                        existing.phaseEnteredAt = now
+                        let anim: PetAnimationName = newSlot >= existing.x ? .runningRight : .runningLeft
+                        setAnimation(&existing, anim)
+                    }
                     bots[profile.id] = existing
                 } else {
                     spawnResidentBot(profile: profile, now: now)
@@ -1340,6 +1364,7 @@ public final class StageStateMachine: @unchecked Sendable {
             frameElapsed: 0.0,
             bubble: nil,
             taskStartedAt: nil,
+            admittedAt: now,
             phaseEnteredAt: now,
             nextStrollAt: now + initialPause,
             nextDutyWaveAt: now + 15.0 + Double(StableHash.fnv1a64(profile.id) % 15),
@@ -1352,12 +1377,92 @@ public final class StageStateMachine: @unchecked Sendable {
         bots[profile.id] = botState
     }
 
+    private static func isActiveWorkPhase(_ phase: BotStagePhase) -> Bool {
+        switch phase {
+        case .working, .entering(next: .working), .waiting, .entering(next: .waiting):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func concurrencyPriority(botId: String, state: StageBotState?, isSimulated: Bool, now: Double) -> Int {
+        if let focused = focusedBot, focused == botId {
+            return 4
+        }
+        if state?.isDragging == true {
+            return 3
+        }
+        if let state, isUserInteractingWithBot(state, now: now) {
+            return 3
+        }
+        if ttsMatcher.isPlaying(botId: botId, now: now) || state?.bubble?.isFromTTS == true {
+            return 3
+        }
+        if config.dutyBot == botId || isSimulated || state?.isSimulated == true {
+            return 2
+        }
+        return 1
+    }
+
+    private func pickEvictionCandidate(excluding excludedBotId: String?, now: Double) -> (botId: String, priority: Int)? {
+        var candidates: [(botId: String, priority: Int, isBusy: Bool, admittedAt: Double)] = []
+        for (id, state) in bots {
+            if id == excludedBotId { continue }
+            if state.phase == .leaving { continue }
+            if isUserInteractingWithBot(state, now: now) { continue }
+            let prio = concurrencyPriority(botId: id, state: state, isSimulated: state.isSimulated, now: now)
+            let isBusy = Self.isActiveWorkPhase(state.phase)
+            candidates.append((botId: id, priority: prio, isBusy: isBusy, admittedAt: state.admittedAt))
+        }
+        candidates.sort { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            if lhs.isBusy != rhs.isBusy { return !lhs.isBusy && rhs.isBusy }
+            if lhs.admittedAt != rhs.admittedAt { return lhs.admittedAt > rhs.admittedAt }
+            return lhs.botId > rhs.botId
+        }
+        guard let first = candidates.first else { return nil }
+        return (first.botId, first.priority)
+    }
+
+    private func canAdmitUnderConcurrencyCap(botId: String, isSimulated: Bool, now: Double) -> Bool {
+        guard !config.showDiscoveredBots, !isSimulated else { return true }
+        let activeCount = bots.values.filter { $0.botId != botId && $0.phase != .leaving }.count
+        let cap = StageConfig.clampMaxConcurrentPets(config.maxConcurrentPets)
+        if activeCount < cap {
+            return true
+        }
+        let incomingPriority = concurrencyPriority(botId: botId, state: nil, isSimulated: isSimulated, now: now)
+        guard let victim = pickEvictionCandidate(excluding: botId, now: now) else {
+            return false
+        }
+        guard incomingPriority > victim.priority else {
+            return false
+        }
+        beginLeaving(for: victim.botId, now: now)
+        return true
+    }
+
+    private func enforceConcurrencyCap(now: Double) {
+        guard !config.showDiscoveredBots else { return }
+        let cap = StageConfig.clampMaxConcurrentPets(config.maxConcurrentPets)
+        while bots.values.filter({ $0.phase != .leaving }).count > cap {
+            guard let victim = pickEvictionCandidate(excluding: nil, now: now) else {
+                break
+            }
+            beginLeaving(for: victim.botId, now: now)
+        }
+    }
+
     private func enterOrTransition(botId: String, to target: SteadyPhase, message: String?, isSimulated: Bool, now: Double) {
         let cleanMsg = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMsg = (cleanMsg?.isEmpty == false) ? cleanMsg : nil
         let profile = registry.profile(for: botId, config: config)
 
         if var existing = bots[botId] {
+            if existing.phase == .leaving && !canAdmitUnderConcurrencyCap(botId: botId, isSimulated: isSimulated, now: now) {
+                return
+            }
             existing.displayName = profile.displayName
             existing.accentColorHex = profile.accentColorHex
             existing.pendingMessage = effectiveMsg
@@ -1383,6 +1488,7 @@ public final class StageStateMachine: @unchecked Sendable {
                 )
                 existing.freeHomeX = newSlot
                 existing.targetX = newSlot
+                existing.admittedAt = now
                 existing.phase = .entering(next: target)
                 existing.phaseEnteredAt = now
                 let anim: PetAnimationName = newSlot >= existing.x ? .runningRight : .runningLeft
@@ -1397,6 +1503,10 @@ public final class StageStateMachine: @unchecked Sendable {
                 applySteadyPhase(&existing, next: target, now: now)
                 bots[botId] = existing
             }
+            return
+        }
+
+        guard canAdmitUnderConcurrencyCap(botId: botId, isSimulated: isSimulated, now: now) else {
             return
         }
 
@@ -1444,6 +1554,7 @@ public final class StageStateMachine: @unchecked Sendable {
             frameElapsed: 0.0,
             bubble: nil,
             taskStartedAt: (target == .working || target == .reviewing) ? now : nil,
+            admittedAt: now,
             phaseEnteredAt: now,
             nextStrollAt: now + nextStrollPauseSec(for: botId),
             nextDutyWaveAt: nil,

@@ -527,4 +527,113 @@ struct OrcaPetStageCoreTests {
         }
         #expect(sm.bots.isEmpty, "Bot must exit cleanly once click bubble finishes")
     }
+
+    // MARK: - Burst & Replay Guard, Default Done Bubble Preservation, and Concurrency Cap
+
+    @Test("Standalone done event never summons absent or idle bots, while active working->done preserves default completion bubble")
+    func testDoneLifecycleGateAndPreservedCompletionBubble() throws {
+        var cfg = StageConfig.default
+        cfg.languageOverride = .zh
+        cfg.showDiscoveredBots = false
+        #expect(cfg.appearanceScope == .engaged)
+        #expect(cfg.engagedWindowSec == 600.0)
+        #expect(cfg.maxConcurrentPets == 3)
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: BotRegistry(scanImmediately: false))
+        let t0 = 20_000.0
+
+        // Absent bot receives standalone `.done` (e.g. session replay) -> MUST NOT be summoned
+        sm.handleAgentStatus(bot: "ghost-bot", state: .done, now: t0)
+        #expect(sm.bots["ghost-bot"] == nil)
+        #expect(sm.bots.isEmpty)
+
+        // Active bot transitions working -> done -> enters reviewing and keeps default zh completion bubble
+        sm.handleAgentStatus(bot: "active-bot", state: .working, now: t0 + 1.0)
+        #expect(sm.bots["active-bot"] != nil)
+        for step in 1...40 {
+            sm.tick(dt: 0.1, now: t0 + 1.0 + Double(step) * 0.1)
+        }
+        #expect(sm.bots["active-bot"]?.phase == .working)
+
+        sm.handleAgentStatus(bot: "active-bot", state: .done, now: t0 + 6.0)
+        let reviewing = try #require(sm.bots["active-bot"])
+        #expect(reviewing.phase == .reviewing)
+        let bubble = try #require(reviewing.bubble)
+        #expect(bubble.kind == .done)
+        #expect(!bubble.isFromTTS)
+        #expect(["好了。", "处理完了。"].contains(bubble.text))
+    }
+
+    @Test("maxConcurrentPets caps active pets and preserves focused, speaking/dragging, and earlier entrants")
+    func testMaxConcurrentPetsCapAndPriorityRetention() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        for slug in ["bot-1", "bot-2", "bot-3", "bot-4", "bot-5"] {
+            try writeBot(tmp, slug: slug, name: slug.uppercased())
+        }
+
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = false
+        cfg.maxConcurrentPets = 3
+        let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
+        let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: registry)
+
+        let t = 30_000.0
+        sm.handleAgentStatus(bot: "bot-1", state: .working, now: t)
+        sm.handleAgentStatus(bot: "bot-2", state: .working, now: t + 1.0)
+        sm.handleAgentStatus(bot: "bot-3", state: .working, now: t + 2.0)
+        #expect(sm.bots.values.filter { $0.phase != .leaving }.count == 3)
+
+        // 4th equal-priority bot is rejected so earlier entrants stay
+        sm.handleAgentStatus(bot: "bot-4", state: .working, now: t + 3.0)
+        #expect(sm.bots["bot-4"] == nil)
+        #expect(Set(sm.bots.keys) == Set(["bot-1", "bot-2", "bot-3"]))
+
+        // Focused bot has highest priority -> preempts latest lower-priority entrant (bot-3)
+        sm.handleWorkspaceChanged(bot: "bot-4")
+        sm.handleAgentStatus(bot: "bot-4", state: .working, now: t + 4.0)
+        #expect(sm.bots["bot-4"] != nil)
+        #expect(sm.bots["bot-3"]?.phase == .leaving)
+        #expect(sm.bots.values.filter { $0.phase != .leaving }.count == 3)
+
+        // Dragging bot-2 protects it; speaking TTS bot-5 preempts lower-priority bot-1 (leaving bot-4 focused & bot-2 dragging)
+        sm.beginDrag(botId: "bot-2", screenCenterX: 400, screenBottomY: 200, now: t + 5.0)
+        let ttsPayload = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "bot-5", text: "我有重要消息。", source: "mcp:bot-5", groupId: "grp-cap", at: t + 6.0)
+        )
+        sm.handleTTSStatus(ttsPayload, now: t + 6.0)
+        #expect(sm.bots["bot-5"] != nil)
+        #expect(sm.bots["bot-4"]?.phase != .leaving, "Focused bot must be retained")
+        #expect(sm.bots["bot-2"]?.isDragging == true, "Dragging bot must be retained")
+        #expect(sm.bots["bot-1"]?.phase == .leaving, "Lowest-priority idle/background entrant should be evicted")
+        #expect(sm.bots.values.filter { $0.phase != .leaving }.count == 3)
+
+        // Explicit showDiscoveredBots == true bypasses concurrency cap so all discovered residents appear
+        sm.endDrag(botId: "bot-2", screenCenterX: 400, screenBottomY: 200, now: t + 7.0)
+        var residentCfg = sm.config
+        residentCfg.showDiscoveredBots = true
+        sm.updateConfig(residentCfg, now: t + 8.0)
+        #expect(sm.bots.values.filter { $0.phase != .leaving }.count == 5)
+    }
+
+    @Test("Config patch round-trips appearanceScope, engagedWindowSec, and maxConcurrentPets")
+    func testAppearanceScopeAndConcurrencyConfigPatch() {
+        let patch = StageConfigPatch.fromJSONObject([
+            "appearance_scope": "focused",
+            "engaged_window_sec": 900,
+            "max_concurrent_pets": 5
+        ])
+        let updated = patch.apply(to: .default)
+        #expect(updated.appearanceScope == .focused)
+        #expect(updated.engagedWindowSec == 900.0)
+        #expect(updated.maxConcurrentPets == 5)
+
+        let json = updated.jsonObject()
+        #expect(json["appearance_scope"] as? String == "focused")
+        #expect(json["appearanceScope"] as? String == "focused")
+        #expect(json["engaged_window_sec"] as? Double == 900.0)
+        #expect(json["max_concurrent_pets"] as? Int == 5)
+    }
 }

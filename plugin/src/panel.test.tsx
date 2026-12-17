@@ -17,6 +17,9 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
     language: 'en',
     trackAllWorkspaces: false,
     showDiscoveredBots: false,
+    appearanceScope: 'engaged',
+    engagedWindowSec: 600,
+    maxConcurrentPets: 3,
     discoveredPetsCount: 2,
     usingProceduralFallback: false,
     ttsConfigured: false,
@@ -78,6 +81,15 @@ test('renders interactive pet stage panel and triggers resetPositions, demo, and
   const host = mockHost({
     requests: {
       'stage.status': () => state,
+      'stage.setAppearanceScope': ({ appearanceScope }) => {
+        triggered.push(`stage.setAppearanceScope:${appearanceScope}`)
+        state = createSnapshot({ appearanceScope })
+        return {
+          ok: true,
+          message: `Scope: ${appearanceScope}`,
+          snapshot: state
+        }
+      },
       'stage.resetPositions': () => {
         triggered.push('stage.resetPositions')
         state = createSnapshot({ hiddenBots: [], activeCount: 2 })
@@ -113,6 +125,7 @@ test('renders interactive pet stage panel and triggers resetPositions, demo, and
   assert.ok(view.find({ text: '2 .codex-pet' }))
   assert.ok(view.find({ text: '1 hidden' }))
   assert.ok(view.find({ text: 'Pinned' }))
+  assert.ok(view.find({ label: 'Appearance scope' }))
   assert.ok(view.find({ label: 'Atlas' }))
 
   await view.press({ text: 'Reset Positions' })
