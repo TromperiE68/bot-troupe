@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-A native macOS transparent 16-bit pixel pet overlay stage + [Orca](https://github.com/stablyai/orca) v2 bridge plugin that brings **any** Orca bot to life along the bottom edge of your Orca window.
+A native macOS interactive 16-bit pixel desktop pet stage + [Orca](https://github.com/stablyai/orca) v2 bridge plugin that brings **any** Orca bot to life around your Orca window.
 
 Works out of the box with **zero external assets** (built-in procedural 16-bit pixel sprites) and automatically discovers all `.codex-pet` sprite packs you import into Orca or place in `~/.config/orca-pet-stage/pets`.
 
@@ -12,15 +12,23 @@ Works out of the box with **zero external assets** (built-in procedural 16-bit p
 
 ## Features
 
-- **Multi-Bot Simultaneous Stage**: Multiple active Orca bots jog in from the nearest window edge, settle into non-overlapping slots, animate through `working` / `waiting` / `failed` / `review` states, and walk off cleanly when finished.
-- **Anchored & Click-Through**: Non-activating borderless `NSPanel` (`LSUIElement = true`, no Dock or Cmd+Tab icon) snapped to the bottom edge of Orca's main window with `ignoresMouseEvents = true`, automatic hiding when Orca is backgrounded or occluded, and **~0% CPU when idle**.
-- **Dynamic Bot Discovery**: Zero hardcoded character lists. Automatically scans `~/.orca/bots/*/bot.json` and accepts any newly created bot or (optionally) regular code workspaces (`trackAllWorkspaces: true`).
-- **Automatic `.codex-pet` Discovery + Built-In Fallback**:
-  1. Scans `config.petsDirs` (default `~/.config/orca-pet-stage/pets`)
-  2. Automatically scans Orca's native custom sidekicks folder (`~/Library/Application Support/orca/sidekicks/custom`)
-  3. Scans optional `ORCA_PET_ASSETS_DIR` (colon-separated paths)
-  4. Matches pets in priority order: explicit `botPets` binding (editable live from the Orca side panel) → smart name match → deterministic assignment → **built-in CoreGraphics 16-bit pixel companion** (all 9 animations in each bot's signature color).
-- **Retro 16-bit Speech Clouds & Open `/bubble` API**: Any external script, MCP tool, or TTS engine can push a speech cloud to `POST http://127.0.0.1:19882/bubble`, or configure optional `ttsStatusUrl` polling.
+- **Per-Pet Independent Floating Panels**: Each active pet owns its own tight borderless, non-activating `NSPanel` (`LSUIElement = true`, `canBecomeKey = false`, `canBecomeMain = false`, no Dock or Cmd+Tab icon). Empty screen space has zero window coverage—clicks, scrolling, and selections pass natively to Orca, and interacting with pets never steals keyboard focus from Orca's input box.
+- **Drag, Local Home Roam & Input-Bar Avoidance**:
+  - Left-click drag (> 5 pt threshold) picks up any pet with lifted sway feedback across displays.
+  - On drop, the pet strolls gently around its dropped home anchor (`±roamRadiusPt`, default `75 pt`), clamped to the current display's visible area and persisted in `~/.local/share/orca-pet-stage/state.json`.
+  - Unanchored pets patrol along an elevated baseline (`bottomSafeInset`, default `86 pt`) so they stay clear of Orca's bottom chat input area.
+- **Left-Click Reactions & Optional Local TTS**: Left-clicking a pet plays a cheerful hop animation, shows a concise retro speech cloud, and optionally speaks via `ttsSpeakUrl` (HTTP JSON POST) or a `ttsSpeakCommand` shell template—with per-pet cooldown (`clickCooldownSec`, default `3.5s`) and graceful silent fallback when unconfigured.
+- **Minimal Right-Click Menu (Auto zh/en)**:
+  - `Free Roam` / `自由走动` (shown only when anchored at a dropped spot)
+  - `Hide` / `隐藏这只`
+  - `Reset Positions` / `重置位置`
+  - `Close` / `关闭` (syncs with Orca's status bar toggle & side panel so you can reopen anytime)
+- **On-Demand Appearance by Default (+ Optional Always-On)**: By default (`showDiscoveredBots: false`), only active or speaking bots jog in from the nearest window edge, defer exit while you are dragging or clicking them, remember their dropped anchors across reappearances, and clear cleanly when idle (**~0% CPU**). Enable `showDiscoveredBots: true` (or set `dutyBot`) if you prefer pets to stay on screen continuously.
+- **Watchdog-Protected 16-bit Speech Clouds & Open `/bubble` API**: Retro speech bubbles render in independent click-through floating panels above each pet, accept external pushes via `POST http://127.0.0.1:19882/bubble` or optional `ttsStatusUrl` polling, and enforce a **hard TTL watchdog (`14s` max)** plus immediate TTS-offline self-healing so bubbles never freeze.
+- **Dynamic Bot Discovery & Automatic `.codex-pet` Fallback**:
+  1. Zero hardcoded character lists—automatically scans `~/.orca/bots/*/bot.json` and optionally tracks regular code workspaces (`trackAllWorkspaces: true`).
+  2. Automatically scans `config.petsDirs` (`~/.config/orca-pet-stage/pets`), Orca's custom sidekicks folder (`~/Library/Application Support/orca/sidekicks/custom`), `~/.orca/bots/stamps/pets`, `~/.orca/bots/*/*.codex-pet`, and optional `ORCA_PET_ASSETS_DIR`.
+  3. Matches skins in priority order: explicit `botPets` binding (editable live in the Orca side panel) → smart name match → deterministic assignment → **built-in CoreGraphics 16-bit pixel companion** (all 9 animations in each bot's signature color).
 
 ---
 
@@ -28,12 +36,12 @@ Works out of the box with **zero external assets** (built-in procedural 16-bit p
 
 ```mermaid
 flowchart LR
-    Orca["Orca IDE (v2 Plugin: orca-pet-stage)"] -->|"workspace & agent events<br/>POST /event, /config, /simulate"| HTTP["LocalHTTPServer<br/>127.0.0.1:19882"]
+    Orca["Orca IDE (v2 Plugin: orca-pet-stage)"] -->|"workspace & agent events<br/>POST /event, /config, /reset-positions"| HTTP["LocalHTTPServer<br/>127.0.0.1:19882"]
     External["External Scripts / MCP / TTS"] -->|"POST /bubble"| HTTP
-    TTS["Optional TTS Status URL"] -.->|"GET (only if configured)"| Core
-    HTTP --> Core["OrcaPetStageCore<br/>BotRegistry · PetResolver<br/>StageStateMachine · SlotAllocator"]
+    TTS["Optional Local TTS<br/>ttsStatusUrl / ttsSpeakUrl"] <-.->|"poll & click speak<br/>(only if configured)"| Core
+    HTTP --> Core["OrcaPetStageCore<br/>BotRegistry · PetResolver · InteractionCore<br/>StageStateMachine · PetPersistence"]
     Assets[".codex-pet Packs<br/>~/.config/orca-pet-stage/pets<br/>Orca sidekicks/custom"] --> Core
-    Core --> Overlay["Native macOS Overlay (NSPanel)<br/>Nearest-Neighbor Sprites + 16-bit Bubbles"]
+    Core --> Overlay["Per-Pet Floating NSPanels<br/>Drag · Local Roam · Click/Menu<br/>+ Click-Through 16-bit Bubble Panels"]
 ```
 
 ---
@@ -104,7 +112,10 @@ All fields are optional and hot-reloadable via `POST /config`:
   "dutyBot": null,
   "spriteScale": 1.0,
   "bubbleDurationSec": 7.0,
-  "language": "en",
+  "language": "auto",
+  "showDiscoveredBots": false,
+  "bottomSafeInset": 86.0,
+  "roamRadiusPt": 75.0,
   "petsDirs": [
     "~/.config/orca-pet-stage/pets"
   ],
@@ -120,22 +131,39 @@ All fields are optional and hot-reloadable via `POST /config`:
     "failed": ["Needs attention"]
   },
   "ttsStatusUrl": null,
+  "ttsSpeakUrl": null,
+  "ttsSpeakCommand": null,
+  "ttsSpeakEnabled": true,
+  "ttsSpeakEmotion": "neutral",
+  "clickCooldownSec": 3.5,
+  "clickPhrases": null,
+  "botClickPhrases": {},
   "trackAllWorkspaces": false
 }
 ```
 
 | Field | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Show or hide the floating stage overlay. |
+| `enabled` | `true` | Show or hide the floating pets (synced with right-click `Close` and Orca toggle). |
 | `dutyBot` | `null` | Optional bot ID to stay idling/waving when all bots are idle (`null` clears stage for ~0% CPU). |
 | `spriteScale` | `1.0` | Sprite scale factor (`0.5` – `2.0`). |
 | `bubbleDurationSec` | `7.0` | Completion speech bubble display duration in seconds (`3.0` – `15.0`). |
-| `language` | `"en"` | Default bubble tags & fallback messages (`"en"` or `"zh"`). |
+| `language` | `"auto"` | UI menu, bubble tags & fallback messages (`"auto"`, `"en"`, or `"zh"`). |
+| `showDiscoveredBots` | `false` | `false` = on-demand appearance (only active/speaking bots appear); `true` = keep all discovered bots on screen. |
+| `bottomSafeInset` | `86.0` | Vertical clearance above Orca's bottom edge (in pt) for unanchored pets so they avoid the chat input area. |
+| `roamRadiusPt` | `75.0` | Local home patrol radius (in pt) around a pet's dragged-and-dropped anchor. |
 | `petsDirs` | `["~/.config/orca-pet-stage/pets"]` | Extra directories scanned recursively (depth 1–2) for `pet.json`. |
 | `botPets` | `{}` | Explicit `botId -> petPackId \| dirName \| /abs/path \| "__procedural__"` overrides. |
 | `botColors` | `{}` | Optional `#RRGGBB` accent color overrides per bot. |
 | `statusMessages` | `{}` | Optional custom fallback message pools for `done`, `waiting`, `failed`. |
 | `ttsStatusUrl` | `null` | Optional external TTS JSON status endpoint to poll (zero requests when `null`). |
+| `ttsSpeakUrl` | `null` | Optional local HTTP POST endpoint to speak click phrases (e.g., local TTS queue `/enqueue`). |
+| `ttsSpeakCommand` | `null` | Optional shell command template for click speech (used if `ttsSpeakUrl` is unset). |
+| `ttsSpeakEnabled` | `true` | Toggle click-to-speak audio without removing `ttsSpeakUrl` / `ttsSpeakCommand`. |
+| `ttsSpeakEmotion` | `"neutral"` | Default emotion tag forwarded in click-speech requests. |
+| `clickCooldownSec` | `3.5` | Per-pet cooldown in seconds between left-click TTS reactions. |
+| `clickPhrases` | `null` | Optional custom list of default click reaction lines. |
+| `botClickPhrases` | `{}` | Optional per-bot custom click reaction line lists (`botId -> string[]`). |
 | `trackAllWorkspaces` | `false` | When `true`, regular code workspaces (outside `~/.orca/bots/*`) also appear on stage. |
 
 ### Environment Variables
@@ -156,11 +184,13 @@ The server strictly binds to IPv4 loopback (`127.0.0.1`).
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /health` | Liveness, PID, discovered bot/pet counts, render sleep state, active config. |
-| `GET /state` | Full snapshot: window frames, discovered bots & pets, active bots, bubbles. |
+| `GET /health` | Liveness, PID, discovered bot/pet counts, open pet window count, TTS status, render sleep state. |
+| `GET /state` | Full snapshot: window frames, discovered bots & pets, active bots, anchors, hidden bots, bubbles. |
 | `POST /event` | Push `agent.status`, `workspace.changed`, or `sync` events. |
-| `POST /bubble` | Show a retro speech cloud above any bot immediately (summons bot if absent). |
-| `POST /config` | Hot-patch and persist `config.json` fields (`enabled`, `dutyBot`, `botPets`, etc.). |
+| `POST /bubble` | Show a retro speech cloud above any bot immediately (summons bot if absent; hard TTL watchdog enforced). |
+| `POST /config` | Hot-patch and persist `config.json` fields (`enabled`, `showDiscoveredBots`, `dutyBot`, `botPets`, etc.). |
+| `POST /reset-positions` | Clear custom drag anchors and unhide hidden pets. |
+| `POST /pet/action` | Trigger per-pet actions (`free_roam`, `hide`, `show`, `click`). |
 | `POST /simulate` | Run stage simulations: `{"action":"demo"}`, `{"action":"clear"}`, or `{"action":"set","bots":[...]}`. |
 | `POST /reload` | Rescan `~/.orca/bots` and `.codex-pet` directories. |
 

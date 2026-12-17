@@ -168,10 +168,16 @@ public enum PetAssetLoader {
             .appendingPathComponent("Library/Application Support/orca/sidekicks/custom", isDirectory: true)
     }
 
+    public static var orcaStampsPetsDirectory: URL {
+        BotRegistry.defaultBotsDirectory
+            .appendingPathComponent("stamps/pets", isDirectory: true)
+    }
+
     /// Resolves pet scan directories in priority order:
     /// 1. `config.petsDirs` (default `~/.config/orca-pet-stage/pets`)
     /// 2. Orca native custom sidekicks directory (`~/Library/Application Support/orca/sidekicks/custom`)
-    /// 3. `ORCA_PET_ASSETS_DIR` environment variable (colon-separated or single path)
+    /// 3. Shared Orca bots stamps pets directory (`~/.orca/bots/stamps/pets`) and per-bot `.codex-pet` bundles (`~/.orca/bots/*/*.codex-pet`)
+    /// 4. `ORCA_PET_ASSETS_DIR` environment variable (colon-separated or single path)
     public static func defaultSearchDirectories(
         config: StageConfig = .default,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -182,6 +188,8 @@ public enum PetAssetLoader {
         let skipSystemDefault = (environment["ORCA_PET_STAGE_NO_DEFAULT_PETS"] == "1")
         if !skipSystemDefault {
             rawPaths.append(orcaCustomSidekicksDirectory.path)
+            rawPaths.append(orcaStampsPetsDirectory.path)
+            rawPaths.append(BotRegistry.defaultBotsDirectory.path)
         }
 
         if let envDirs = environment["ORCA_PET_ASSETS_DIR"], !envDirs.isEmpty {

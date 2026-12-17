@@ -14,8 +14,8 @@ public enum SlotAllocator {
     }
 
     public static func horizontalBounds(stageWidth: Double, spriteWidth: Double) -> (lo: Double, hi: Double) {
-        let preferredMargin = max(84.0, spriteWidth * 0.90)
-        let maxFeasibleMargin = max(20.0, stageWidth * 0.22)
+        let preferredMargin = max(64.0, spriteWidth * 0.72)
+        let maxFeasibleMargin = max(20.0, stageWidth * 0.16)
         let margin = min(preferredMargin, maxFeasibleMargin)
         let lo = margin
         let hi = max(lo, stageWidth - margin)
@@ -43,13 +43,12 @@ public enum SlotAllocator {
         // First bot on stage: pick a pleasant balanced position (deterministically varied by botId, avoiding extreme edges).
         if others.isEmpty {
             let bucket = Double(StableHash.fnv1a64(botId) % 9) / 8.0
-            let frac = 0.34 + bucket * 0.32
+            let frac = 0.25 + bucket * 0.50
             return (bounds.lo + span * frac).rounded()
         }
 
-        // Build candidate positions: evenly sampled grid + exact gap midpoints + boundary anchors.
         var candidates: [Double] = []
-        let gridSteps = 48
+        let gridSteps = 56
         candidates.reserveCapacity(gridSteps + others.count + 4)
         for i in 0...gridSteps {
             candidates.append(bounds.lo + span * (Double(i) / Double(gridSteps)))
@@ -61,7 +60,7 @@ public enum SlotAllocator {
         }
 
         let center = (bounds.lo + bounds.hi) * 0.5
-        let preferredSpacing = spriteWidth * 1.65
+        let preferredSpacing = spriteWidth * 1.45
 
         var bestX = center
         var bestScore = -Double.greatestFiniteMagnitude
@@ -72,12 +71,10 @@ public enum SlotAllocator {
                 let d = abs(x - ox)
                 if d < minDist { minDist = d }
             }
-            // Primary objective: guarantee generous non-overlapping spacing up to preferredSpacing,
-            // then favor harmonious interior placement rather than slamming into extreme corners.
             let cappedGap = min(minDist, preferredSpacing)
             let centerBias = 1.0 - (abs(x - center) / max(1.0, span * 0.5))
             let edgeClearance = min(x - bounds.lo, bounds.hi - x)
-            let score = cappedGap * 100.0 + min(minDist, preferredSpacing * 1.45) * 8.0 + centerBias * 38.0 + min(edgeClearance, 72.0) * 0.45
+            let score = cappedGap * 100.0 + min(minDist, preferredSpacing * 1.4) * 8.0 + centerBias * 28.0 + min(edgeClearance, 64.0) * 0.45
             if score > bestScore {
                 bestScore = score
                 bestX = x

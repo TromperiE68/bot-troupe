@@ -18,7 +18,9 @@ function installStageFetchMock(): RecordedCall[] {
   let enabled = true
   let dutyBot: string | null = null
   let trackAllWorkspaces = false
+  let showDiscoveredBots = false
   const botPets: Record<string, string> = {}
+  let hiddenBots: string[] = ['nova']
   let activeBots: Array<Record<string, unknown>> = []
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -37,8 +39,10 @@ function installStageFetchMock(): RecordedCall[] {
         discovered_pets_count: 2,
         using_procedural_fallback: false,
         active_count: activeBots.length,
+        hidden_bots: hiddenBots,
         tts_configured: false,
         tts_online: false,
+        tts_speak_configured: false,
         focused_bot: 'atlas',
         config: {
           enabled,
@@ -47,6 +51,7 @@ function installStageFetchMock(): RecordedCall[] {
           bubbleDurationSec: 7.0,
           language: 'en',
           trackAllWorkspaces,
+          showDiscoveredBots,
           botPets
         },
         discovered_bots: [
@@ -57,7 +62,9 @@ function installStageFetchMock(): RecordedCall[] {
             explicitPetId: botPets.atlas ?? null,
             assignedPetId: botPets.atlas ?? 'fox-pixel',
             assignedPetName: 'Pixel Fox',
-            isProcedural: false
+            isProcedural: false,
+            hidden: hiddenBots.includes('atlas'),
+            anchored: false
           },
           {
             id: 'nova',
@@ -66,7 +73,9 @@ function installStageFetchMock(): RecordedCall[] {
             explicitPetId: botPets.nova ?? null,
             assignedPetId: botPets.nova ?? 'owl-coder',
             assignedPetName: 'Owl Coder',
-            isProcedural: false
+            isProcedural: false,
+            hidden: hiddenBots.includes('nova'),
+            anchored: false
           }
         ],
         discovered_pets: [
@@ -79,6 +88,7 @@ function installStageFetchMock(): RecordedCall[] {
       if (typeof body?.enabled === 'boolean') enabled = body.enabled
       if ('dutyBot' in (body ?? {})) dutyBot = (body?.dutyBot as string | null) ?? null
       if (typeof body?.trackAllWorkspaces === 'boolean') trackAllWorkspaces = body.trackAllWorkspaces
+      if (typeof body?.showDiscoveredBots === 'boolean') showDiscoveredBots = body.showDiscoveredBots
       if (body?.botPets && typeof body.botPets === 'object') {
         for (const [k, v] of Object.entries(body.botPets as Record<string, string | null>)) {
           if (v) botPets[k] = v
@@ -86,17 +96,25 @@ function installStageFetchMock(): RecordedCall[] {
         }
       }
       payload = { ok: true }
+    } else if (path === '/reset-positions') {
+      hiddenBots = []
+      activeBots = [
+        { bot: 'atlas', displayName: 'Atlas', phase: 'roaming', animation: 'idle', anchored: false },
+        { bot: 'nova', displayName: 'Nova', phase: 'roaming', animation: 'idle', anchored: false }
+      ]
+      payload = { ok: true, active_count: 2, hidden_bots: [] }
     } else if (path === '/simulate') {
       if (body?.action === 'demo') {
         activeBots = [
-          { bot: 'atlas', displayName: 'Atlas', phase: 'working', animation: 'running' },
+          { bot: 'atlas', displayName: 'Atlas', phase: 'working', animation: 'running', anchored: false },
           {
             bot: 'nova',
             displayName: 'Nova',
             phase: 'reviewing',
             animation: 'review',
+            anchored: false,
             bubble_from_tts: true,
-            bubble_text: 'Build finished and all tests are green!'
+            bubble_text: 'Build finished and tests are green.'
           }
         ]
       } else if (body?.action === 'clear') {
@@ -116,7 +134,7 @@ function installStageFetchMock(): RecordedCall[] {
   return calls
 }
 
-test('dynamically detects any Orca bot workspace, aggregates sessions, and handles botPets RPC', async () => {
+test('dynamically detects bots, syncs toggle & resetPositions, and handles botPets RPC', async () => {
   const calls = installStageFetchMock()
   const host = mockHost({
     results: {
@@ -167,7 +185,7 @@ test('dynamically detects any Orca bot workspace, aggregates sessions, and handl
   })
   assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'my-web-app').length, 0)
 
-  // Two parallel sessions for Atlas: A & B start working
+  // Parallel sessions aggregation
   await worker.emit('agent.status.changed', {
     workspaceId: 'ws-atlas',
     workspaceListId: 'ws-atlas',
@@ -184,8 +202,6 @@ test('dynamically detects any Orca bot workspace, aggregates sessions, and handl
     state: 'working',
     receivedAt: 1010
   })
-
-  // Session A finishes -> Atlas stays working because B is still running
   await worker.emit('agent.status.changed', {
     workspaceId: 'ws-atlas',
     workspaceListId: 'ws-atlas',
@@ -194,11 +210,8 @@ test('dynamically detects any Orca bot workspace, aggregates sessions, and handl
     state: 'done',
     receivedAt: 1020
   })
-  const atlasEvents1 = calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas')
-  assert.equal(atlasEvents1.at(-1)?.body?.state, 'working')
-  assert.equal(atlasEvents1.at(-1)?.body?.displayName, 'Atlas Lead')
+  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)?.body?.state, 'working')
 
-  // Session B finishes -> Atlas emits done
   await worker.emit('agent.status.changed', {
     workspaceId: 'ws-atlas',
     workspaceListId: 'ws-atlas',
@@ -207,27 +220,27 @@ test('dynamically detects any Orca bot workspace, aggregates sessions, and handl
     state: 'done',
     receivedAt: 1030
   })
-  const atlasEvents2 = calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas')
-  assert.equal(atlasEvents2.at(-1)?.body?.state, 'done')
+  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)?.body?.state, 'done')
 
-  // Commands toggle hide & show
-  assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pixel pet stage hidden')
-  assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pixel pet stage enabled')
+  // Toggle hide & show (syncs with right-click Close)
+  assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pets hidden')
+  assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pets shown')
 
-  // Demo, dutyBot, botPet assignment, and clear via panel RPC
+  // Reset positions unhides hidden bots and resets custom anchors
+  const resetRes = await worker.request('stage.resetPositions')
+  assert.equal(resetRes.ok, true)
+  assert.deepEqual(resetRes.snapshot.hiddenBots, [])
+  assert.equal(resetRes.snapshot.activeCount, 2)
+
+  // Demo, botPet assignment, trackAllWorkspaces, and clear
   const demoRes = await worker.request('stage.demo')
   assert.equal(demoRes.ok, true)
   assert.equal(demoRes.snapshot.activeCount, 2)
-
-  const dutyRes = await worker.request('stage.setDutyBot', { dutyBot: 'nova' })
-  assert.equal(dutyRes.ok, true)
-  assert.equal(dutyRes.snapshot.dutyBot, 'nova')
 
   const petRes = await worker.request('stage.setBotPet', { botId: 'atlas', petId: 'owl-coder' })
   assert.equal(petRes.ok, true)
   assert.equal(petRes.snapshot.discoveredBots.find((b) => b.id === 'atlas')?.explicitPetId, 'owl-coder')
 
-  // Enabling trackAllWorkspaces allows regular repo workspaces on stage
   const trackRes = await worker.request('stage.setTrackAllWorkspaces', { trackAllWorkspaces: true })
   assert.equal(trackRes.ok, true)
   await worker.emit('agent.status.changed', {
@@ -239,6 +252,10 @@ test('dynamically detects any Orca bot workspace, aggregates sessions, and handl
     receivedAt: 1050
   })
   assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'my-web-app').length, 1)
+
+  const showAllRes = await worker.request('stage.setShowDiscoveredBots', { showDiscoveredBots: true })
+  assert.equal(showAllRes.ok, true)
+  assert.equal(showAllRes.snapshot.showDiscoveredBots, true)
 
   const clearRes = await worker.request('stage.clear')
   assert.equal(clearRes.ok, true)

@@ -8,14 +8,16 @@ APP_INSTALL_DIR="${HOME}/.local/share/orca-pet-stage"
 APP_BUNDLE="${APP_INSTALL_DIR}/OrcaPetStage.app"
 APP_MACOS_DIR="${APP_BUNDLE}/Contents/MacOS"
 APP_BIN="${APP_MACOS_DIR}/OrcaPetStage"
+STAGED_PLUGIN_DIR="${APP_INSTALL_DIR}/plugin"
 PLIST_LABEL="com.local.orca-pet-stage"
 PLIST_PATH="${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist"
 LOG_PATH="${HOME}/Library/Logs/orca-pet-stage.log"
 STAGE_PORT="${ORCA_PET_STAGE_PORT:-19882}"
 PLUGIN_ID="local.orca-pet-stage"
+PLUGINS_LOCK="${HOME}/Library/Application Support/orca/plugins/plugins.lock.json"
 UID_NUM="$(id -u)"
 
-echo "==> [1/4] Building OrcaPetStage (release)"
+echo "==> [1/5] Building OrcaPetStage (release)"
 (
   cd "${ROOT_DIR}/stage-app"
   swift build -c release
@@ -27,7 +29,7 @@ if [[ ! -x "${RELEASE_BIN}" ]]; then
   exit 1
 fi
 
-echo "==> [2/4] Packaging ${APP_BUNDLE}"
+echo "==> [2/5] Packaging ${APP_BUNDLE}"
 mkdir -p "${APP_MACOS_DIR}" "$(dirname "${PLIST_PATH}")" "$(dirname "${LOG_PATH}")"
 cp -f "${RELEASE_BIN}" "${APP_BIN}"
 chmod 755 "${APP_BIN}"
@@ -63,7 +65,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "==> [3/4] Installing and starting LaunchAgent ${PLIST_LABEL}"
+echo "==> [3/5] Installing and starting LaunchAgent ${PLIST_LABEL}"
 cat > "${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -132,8 +134,15 @@ mode = "built-in pixel fallback" if fallback else f"{pets} .codex-pet pack(s)"
 print(f"   Health OK: pid={pid}, bots={bots}, pets={mode}")
 ' "${HEALTH_JSON}"
 
-echo "==> [4/4] Validating, installing, and enabling Orca plugin ${PLUGIN_ID}"
-orca plugin validate "${ROOT_DIR}/plugin"
+echo "==> [4/5] Staging plugin to ${STAGED_PLUGIN_DIR} (zero worktree references)"
+rm -rf "${STAGED_PLUGIN_DIR}"
+mkdir -p "${STAGED_PLUGIN_DIR}"
+cp -f "${ROOT_DIR}/plugin/orca-plugin.json" "${STAGED_PLUGIN_DIR}/orca-plugin.json"
+cp -f "${ROOT_DIR}/plugin/tsconfig.json" "${STAGED_PLUGIN_DIR}/tsconfig.json"
+cp -R "${ROOT_DIR}/plugin/src" "${STAGED_PLUGIN_DIR}/src"
+
+echo "==> [5/5] Validating, installing, and enabling Orca plugin ${PLUGIN_ID}"
+orca plugin validate "${STAGED_PLUGIN_DIR}"
 
 install_or_approve() {
   local action="$1"
@@ -176,10 +185,31 @@ except Exception:
   return "${rc}"
 }
 
+CURRENT_SRC=""
+if [[ -f "${PLUGINS_LOCK}" ]]; then
+  CURRENT_SRC="$(python3 -c '
+import json, sys
+try:
+    lock = json.load(open(sys.argv[1]))
+    print(lock.get("plugins", {}).get(sys.argv[2], {}).get("source", {}).get("path", ""))
+except Exception:
+    print("")
+' "${PLUGINS_LOCK}" "${PLUGIN_ID}")"
+fi
+
 if orca plugin list 2>/dev/null | grep -q "${PLUGIN_ID}"; then
-  install_or_approve update "${PLUGIN_ID}" || install_or_approve install "${ROOT_DIR}/plugin"
+  if [[ "${CURRENT_SRC}" == "${STAGED_PLUGIN_DIR}" ]]; then
+    install_or_approve update "${PLUGIN_ID}" || {
+      orca plugin uninstall "${PLUGIN_ID}" >/dev/null 2>&1 || true
+      install_or_approve install "${STAGED_PLUGIN_DIR}"
+    }
+  else
+    orca plugin disable "${PLUGIN_ID}" >/dev/null 2>&1 || true
+    orca plugin uninstall "${PLUGIN_ID}" >/dev/null 2>&1 || true
+    install_or_approve install "${STAGED_PLUGIN_DIR}"
+  fi
 else
-  install_or_approve install "${ROOT_DIR}/plugin"
+  install_or_approve install "${STAGED_PLUGIN_DIR}"
 fi
 
 install_or_approve enable "${PLUGIN_ID}"

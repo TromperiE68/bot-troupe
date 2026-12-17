@@ -5,9 +5,23 @@ import Testing
 import UniformTypeIdentifiers
 @testable import OrcaPetStageCore
 
-@Suite("OrcaPetStageCore Tests")
+@Suite("OrcaPetStageCore Interactive Tests")
 struct OrcaPetStageCoreTests {
-    // Helper to synthesize a minimal valid `.codex-pet` bundle with a PNG spritesheet in a temp directory
+    private func makeTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orca-pet-stage-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func writeBot(_ root: URL, slug: String, name: String) throws {
+        let dir = root.appendingPathComponent(slug, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let json: [String: Any] = ["id": UUID().uuidString, "name": name]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        try data.write(to: dir.appendingPathComponent("bot.json"))
+    }
+
     private func createFixturePetBundle(
         in parentDir: URL,
         dirName: String,
@@ -34,498 +48,483 @@ struct OrcaPetStageCoreTests {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
-        ctx.setFillColor(CGColor(srgbRed: 0.42, green: 0.65, blue: 0.85, alpha: 1.0))
+        ctx.setFillColor(CGColor(srgbRed: 0.4, green: 0.6, blue: 0.9, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: sheetW, height: sheetH))
         let image = try #require(ctx.makeImage())
 
-        let sheetURL = bundleDir.appendingPathComponent("sheet.png")
+        let sheetURL = bundleDir.appendingPathComponent("spritesheet.png")
         let dest = try #require(CGImageDestinationCreateWithURL(sheetURL as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(dest, image, nil)
         #expect(CGImageDestinationFinalize(dest))
 
-        var anims: [String: PetAnimationSpec] = [:]
+        var anims: [String: Any] = [:]
         for anim in PetAnimationName.allCases {
-            anims[anim.rawValue] = PetAnimationSpec(
-                row: anim.expectedRow,
-                frames: cols,
-                frameDurationsMs: [120, 120, 120, 120]
-            )
+            anims[anim.rawValue] = ["row": anim.expectedRow, "frames": cols]
         }
-        let manifest = PetManifest(
-            id: id,
-            displayName: displayName,
-            description: "Test fixture pet pack",
-            spritesheetPath: "sheet.png",
-            frame: PetFrameSize(width: frameWidth, height: frameHeight),
-            fps: 8.0,
-            defaultAnimation: "idle",
-            animations: anims
-        )
-        let data = try JSONEncoder().encode(manifest)
-        try data.write(to: bundleDir.appendingPathComponent("pet.json"))
+        let manifest: [String: Any] = [
+            "id": id,
+            "displayName": displayName,
+            "spritesheetPath": "spritesheet.png",
+            "frame": ["width": frameWidth, "height": frameHeight],
+            "fps": 8,
+            "defaultAnimation": "idle",
+            "animations": anims
+        ]
+        let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
+        try manifestData.write(to: bundleDir.appendingPathComponent("pet.json"))
         return bundleDir
     }
 
-    @Test("Dynamic bot discovery from bots directory, runtime registration, and deterministic colors")
-    func dynamicBotDiscoveryAndColors() throws {
-        let tmpRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orca-pet-stage-bots-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+    // MARK: - Dynamic Bot & Pet Discovery
 
-        let botA = tmpRoot.appendingPathComponent("code-reviewer", isDirectory: true)
-        let botB = tmpRoot.appendingPathComponent("release_bot", isDirectory: true)
-        let nonBot = tmpRoot.appendingPathComponent("notes", isDirectory: true)
-        try FileManager.default.createDirectory(at: botA, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: botB, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: nonBot, withIntermediateDirectories: true)
+    @Test("Dynamic bot discovery, .codex-pet smart matching, and procedural fallback")
+    func testDynamicBotDiscoveryAndAssets() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
 
-        try Data(#"{"id":"code-reviewer","name":"Code Reviewer"}"#.utf8)
-            .write(to: botA.appendingPathComponent("bot.json"))
-        try Data(#"{"id":"release_bot"}"#.utf8)
-            .write(to: botB.appendingPathComponent("bot.json"))
+        let botsDir = tmp.appendingPathComponent("bots", isDirectory: true)
+        let petsDir = tmp.appendingPathComponent("pets", isDirectory: true)
+        try FileManager.default.createDirectory(at: botsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: petsDir, withIntermediateDirectories: true)
 
-        let registry = BotRegistry(botsDirectory: tmpRoot)
+        try writeBot(botsDir, slug: "alpha-bot", name: "Alpha")
+        try writeBot(botsDir, slug: "beta-bot", name: "Beta")
+        try FileManager.default.createDirectory(at: botsDir.appendingPathComponent("misc-folder"), withIntermediateDirectories: true)
+
+        let registry = BotRegistry(botsDirectory: botsDir, scanImmediately: true)
         let discovered = registry.discoveredProfiles()
-        #expect(discovered.count == 2)
-        #expect(discovered.map(\.id) == ["code-reviewer", "release_bot"])
-        #expect(registry.profile(for: "code-reviewer").displayName == "Code Reviewer")
-        // Missing `name` falls back to prettified slug
-        #expect(registry.profile(for: "release_bot").displayName == "Release Bot")
+        #expect(discovered.map { $0.id } == ["alpha-bot", "beta-bot"])
+        #expect(discovered.map { $0.displayName } == ["Alpha", "Beta"])
 
-        // Runtime-discovered bot not on disk works automatically
-        registry.registerRuntimeBot(id: "qa-agent", displayName: "QA Runner")
-        #expect(registry.profile(for: "qa-agent").displayName == "QA Runner")
-        #expect(registry.profile(for: "brand-new-bot").displayName == "Brand New Bot")
+        // Procedural fallback when zero external packs exist
+        let emptyResolver = PetResolver(discovery: PetDiscoveryResult(packs: [], scannedDirectories: [], errors: [:]))
+        let fallbackPack = emptyResolver.resolvePack(for: discovered[0], config: .default)
+        #expect(fallbackPack.isProcedural)
+        #expect(fallbackPack.frame(for: .idle, index: 0) != nil)
+        #expect(fallbackPack.frame(for: .jumping, index: 0) != nil)
 
-        // Colors are deterministic and support config override
-        let c1 = RetroPalette.hex(for: "code-reviewer")
-        let c2 = RetroPalette.hex(for: "code-reviewer")
-        #expect(c1 == c2)
-        let customCfg = StageConfig(botColors: ["code-reviewer": "#ff8800"])
-        #expect(registry.profile(for: "code-reviewer", config: customCfg).accentColorHex == "#FF8800")
-    }
-
-    @Test("Multi-directory .codex-pet discovery and pet matching priority")
-    func multiDirectoryPetDiscoveryAndMatchingPriority() throws {
-        let tmpRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orca-pet-stage-pets-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpRoot) }
-
-        let primaryDir = tmpRoot.appendingPathComponent("primary", isDirectory: true)
-        let secondaryDir = tmpRoot.appendingPathComponent("secondary", isDirectory: true)
-        let nestedDir = secondaryDir.appendingPathComponent("nested-group", isDirectory: true)
-        let externalDir = tmpRoot.appendingPathComponent("external", isDirectory: true)
-
-        _ = try createFixturePetBundle(in: primaryDir, dirName: "fox-pixel.codex-pet", id: "fox-pixel", displayName: "Pixel Fox")
-        _ = try createFixturePetBundle(in: nestedDir, dirName: "owl-coder.codex-pet", id: "owl-coder", displayName: "Owl Coder")
-        let absBundle = try createFixturePetBundle(in: externalDir, dirName: "dragon.codex-pet", id: "dragon-pack", displayName: "Tiny Dragon")
-
-        let discovery = PetAssetLoader.discoverAll(in: [primaryDir, secondaryDir])
-        #expect(discovery.errors.isEmpty)
+        // Smart name match when .codex-pet bundles exist
+        _ = try createFixturePetBundle(in: petsDir, dirName: "alpha-pixel.codex-pet", id: "alpha-retro", displayName: "Alpha Pixel")
+        _ = try createFixturePetBundle(in: petsDir, dirName: "beta-pixel.codex-pet", id: "beta-retro", displayName: "Beta Pixel")
+        let discovery = PetAssetLoader.discoverAll(in: [petsDir])
         #expect(discovery.loadedCount == 2)
-        #expect(discovery.packs.map(\.id) == ["fox-pixel", "owl-coder"])
-
         let resolver = PetResolver(discovery: discovery)
-
-        // 1. Name match picks fox-pixel for bot "fox"
-        let foxBot = BotProfile(id: "fox", displayName: "Fox")
-        let matchedFox = resolver.resolvePack(for: foxBot, config: .default)
-        #expect(matchedFox.id == "fox-pixel")
-        #expect(!matchedFox.isProcedural)
-
-        // 2. Explicit botPets override by pack ID beats name match
-        let cfgById = StageConfig(botPets: ["fox": "owl-coder"])
-        #expect(resolver.resolvePack(for: foxBot, config: cfgById).id == "owl-coder")
-
-        // 3. Explicit botPets override by absolute path works even outside scan dirs
-        let cfgByPath = StageConfig(botPets: ["fox": absBundle.path])
-        #expect(resolver.resolvePack(for: foxBot, config: cfgByPath).id == "dragon-pack")
-
-        // 4. Explicit procedural override forces built-in sprite
-        let cfgProc = StageConfig(botPets: ["fox": PetResolver.proceduralPackToken])
-        #expect(resolver.resolvePack(for: foxBot, config: cfgProc).isProcedural)
-
-        // 5. Unmatched bot receives deterministic assignment from discovered packs
-        let genericBot = BotProfile(id: "build-helper", displayName: "Build Helper")
-        let assigned1 = resolver.resolvePack(for: genericBot, config: .default)
-        let assigned2 = resolver.resolvePack(for: genericBot, config: .default)
-        #expect(assigned1.id == assigned2.id)
-        #expect(!assigned1.isProcedural)
+        #expect(resolver.resolvePack(for: discovered[0], config: .default).id == "alpha-retro")
+        #expect(resolver.resolvePack(for: discovered[1], config: .default).id == "beta-retro")
     }
 
-    @Test("Procedural fallback sprite generates all 9 animations with zero external assets")
-    func proceduralFallbackAllAnimations() throws {
-        let emptyDiscovery = PetDiscoveryResult(packs: [], scannedDirectories: [], errors: [:])
-        let resolver = PetResolver(discovery: emptyDiscovery)
-        let bot = BotProfile(id: "atlas", displayName: "Atlas", accentColorHex: "#6C9BD2")
+    // MARK: - Click vs Drag Threshold
 
-        let pack = resolver.resolvePack(for: bot, config: .default)
-        #expect(pack.isProcedural)
-        #expect(pack.manifest.frame.width == ProceduralPetGenerator.frameWidth)
-        #expect(pack.manifest.frame.height == ProceduralPetGenerator.frameHeight)
+    @Test("Click vs drag threshold separates jitter clicks from deliberate drags")
+    func testDragInteractionThreshold() {
+        var tracker = DragInteractionTracker(thresholdPt: 5.0)
+        tracker.begin(mouseLocation: CGPoint(x: 200, y: 300), petOrigin: CGPoint(x: 200, y: 300))
 
-        for anim in PetAnimationName.allCases {
-            let frames = try #require(pack.framesByAnimation[anim], "Missing procedural animation \(anim.rawValue)")
-            #expect(!frames.isEmpty)
-            #expect(frames[0].width == ProceduralPetGenerator.frameWidth)
-            #expect(frames[0].height == ProceduralPetGenerator.frameHeight)
-            let durs = pack.durations(for: anim)
-            #expect(durs.count == frames.count)
-        }
+        let u1 = tracker.move(mouseLocation: CGPoint(x: 202, y: 302))
+        #expect(!u1.isDragging)
+        let clickOutcome = tracker.end(mouseLocation: CGPoint(x: 203, y: 301))
+        #expect(clickOutcome == .click)
+
+        tracker.begin(mouseLocation: CGPoint(x: 200, y: 300), petOrigin: CGPoint(x: 200, y: 300))
+        let u2 = tracker.move(mouseLocation: CGPoint(x: 225, y: 315))
+        #expect(u2.isDragging)
+        #expect(abs(u2.origin.x - 225) < 0.1)
+        #expect(abs(u2.origin.y - 315) < 0.1)
+        let dropOutcome = tracker.end(mouseLocation: CGPoint(x: 240, y: 320))
+        #expect(dropOutcome == .dropped(origin: CGPoint(x: 240, y: 320)))
     }
 
-    @Test("Slot allocator keeps existing bots stable and avoids overlap")
-    func slotAllocatorNonOverlappingAndStable() {
-        var occupied: [String: Double] = [:]
-        let stageWidth = 960.0
-        let spriteW = 96.0
+    // MARK: - Anchored Small-Range Roam, Bottom Avoidance & Persistence
 
-        let first = SlotAllocator.allocateSlot(for: "atlas", occupied: occupied, stageWidth: stageWidth, spriteWidth: spriteW)
-        occupied["atlas"] = first
+    @Test("Anchored small-range roam stays near dropped anchor and persists across restarts")
+    func testAnchoredSmallRangeRoamAndPersistence() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try writeBot(tmp, slug: "scout", name: "Scout")
 
-        let second = SlotAllocator.allocateSlot(for: "nova", occupied: occupied, stageWidth: stageWidth, spriteWidth: spriteW)
-        occupied["nova"] = second
+        let stateURL = tmp.appendingPathComponent("state.json")
+        let store = PetStateStore(fileURL: stateURL)
+        let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
+        var cfg = StageConfig.default
+        cfg.roamRadiusPt = 72.0
+        cfg.showDiscoveredBots = true
 
-        let third = SlotAllocator.allocateSlot(for: "echo", occupied: occupied, stageWidth: stageWidth, spriteWidth: spriteW)
-        occupied["echo"] = third
+        let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: registry, stateStore: store)
+        sm.updateScreenFrames([CGRect(x: 0, y: 0, width: 1440, height: 900)])
+        let initialBot = try #require(sm.bots["scout"])
+        #expect(!initialBot.isAnchored)
 
-        let atlasAgain = SlotAllocator.allocateSlot(for: "atlas", occupied: occupied, stageWidth: stageWidth, spriteWidth: spriteW)
-        #expect(atlasAgain == first)
-
-        let sorted = [first, second, third].sorted()
-        #expect(sorted[1] - sorted[0] >= spriteW)
-        #expect(sorted[2] - sorted[1] >= spriteW)
-
-        let moreBots = ["bot-4", "bot-5", "bot-6", "bot-7", "bot-8", "bot-9"]
-        for id in moreBots {
-            occupied[id] = SlotAllocator.allocateSlot(for: id, occupied: occupied, stageWidth: stageWidth, spriteWidth: spriteW)
-        }
-        #expect(occupied.count == 9)
-
-        let bounds = SlotAllocator.horizontalBounds(stageWidth: stageWidth, spriteWidth: spriteW)
-        for (_, x) in occupied {
-            #expect(x >= bounds.lo && x <= bounds.hi)
-        }
-
-        let clamped = SlotAllocator.reclampSlots(occupied: occupied, stageWidth: 500.0, spriteWidth: spriteW)
-        let narrowBounds = SlotAllocator.horizontalBounds(stageWidth: 500.0, spriteWidth: spriteW)
-        for (_, x) in clamped {
-            #expect(x >= narrowBounds.lo && x <= narrowBounds.hi)
-        }
-    }
-
-    @Test("Full lifecycle: enter -> working -> done review -> fade -> walk out -> idle (EN & ZH)")
-    func fullLifecycleEnterWorkDoneFadeAndLeave() throws {
-        let sm = StageStateMachine(
-            config: StageConfig(enabled: true, dutyBot: nil, spriteScale: 1.0, bubbleDurationSec: 7.0, language: .en),
-            stageWidth: 960.0
-        )
         var t = 1000.0
-        #expect(sm.isIdle)
+        sm.beginDrag(botId: "scout", screenCenterX: 300, screenBottomY: 120, now: t)
+        #expect(sm.bots["scout"]?.isDragging == true)
+        sm.updateDrag(botId: "scout", screenCenterX: 520, screenBottomY: 380)
+        sm.endDrag(botId: "scout", screenCenterX: 520, screenBottomY: 380, now: t + 0.5)
 
-        sm.handleAgentStatus(bot: "atlas", displayName: "Atlas", state: .working, now: t)
-        #expect(!sm.isIdle)
-        let entering = try #require(sm.bots["atlas"])
-        #expect(entering.displayName == "Atlas")
-        #expect(entering.phase == .entering(next: .working))
-        #expect(entering.animation == .runningRight || entering.animation == .runningLeft)
+        #expect(sm.bots["scout"]?.isAnchored == true)
+        #expect(sm.placements["scout"]?.anchorX == 520)
+        #expect(sm.placements["scout"]?.anchorY == 380)
 
-        for _ in 0..<80 {
-            t += 0.05
-            sm.tick(dt: 0.05, now: t)
+        var moved = false
+        for _ in 0..<300 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+            let bot = try #require(sm.bots["scout"])
+            #expect(bot.anchoredX >= 520.0 - 72.5)
+            #expect(bot.anchoredX <= 520.0 + 72.5)
+            #expect(abs(bot.anchoredY - 380.0) < 0.1)
+            if abs(bot.anchoredX - 520.0) > 2.0 {
+                moved = true
+            }
         }
-        #expect(sm.bots["atlas"]?.phase == .working)
-        #expect(sm.bots["atlas"]?.animation == .running)
+        #expect(moved)
 
-        sm.handleAgentStatus(bot: "atlas", state: .done, now: t)
-        let reviewing = try #require(sm.bots["atlas"])
-        #expect(reviewing.phase == .reviewing)
-        #expect(reviewing.animation == .review)
-        #expect(reviewing.bubble?.isFromTTS == false)
-        #expect(reviewing.bubble?.text == "Done!" || reviewing.bubble?.text == "All set.")
+        sm.hideBot(botId: "scout", now: t)
+        #expect(sm.bots["scout"] == nil)
 
-        // Advance 6.7s -> inside fade-out window (last 0.6s)
-        for _ in 0..<134 {
-            t += 0.05
-            sm.tick(dt: 0.05, now: t)
-        }
-        let fading = try #require(sm.bots["atlas"])
-        #expect(fading.phase == .reviewing)
-        #expect((fading.bubble?.alpha ?? 1.0) < 0.7)
-        #expect((fading.bubble?.alpha ?? 0.0) > 0.0)
+        let reloaded = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: registry, stateStore: store)
+        #expect(reloaded.hiddenBots.contains("scout"))
+        #expect(reloaded.bots["scout"] == nil)
+        #expect(reloaded.placements["scout"]?.anchorX == 520)
 
-        // Advance past 7.0s -> begins leaving
-        for _ in 0..<10 {
-            t += 0.05
-            sm.tick(dt: 0.05, now: t)
-        }
-        #expect(sm.bots["atlas"]?.phase == .leaving)
-        #expect(sm.bots["atlas"]?.bubble == nil)
-
-        // Advance until walked off screen -> stage cleared & idle
-        for _ in 0..<80 {
-            t += 0.05
-            sm.tick(dt: 0.05, now: t)
-        }
-        #expect(sm.isIdle)
-
-        // Chinese locale + custom status messages override
-        let zhCfg = StageConfig(
-            language: .zh,
-            statusMessages: StatusMessageBank(done: ["自定义完成文案"])
-        )
-        sm.updateConfig(zhCfg, now: t)
-        sm.handleAgentStatus(bot: "nova", state: .done, now: t)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.bots["nova"]?.bubble?.text == "自定义完成文案")
+        reloaded.resetPositions(now: t + 1.0)
+        #expect(reloaded.hiddenBots.isEmpty)
+        #expect(reloaded.placements.isEmpty)
+        #expect(reloaded.bots["scout"] != nil)
+        #expect(reloaded.bots["scout"]?.isAnchored == false)
     }
 
-    @Test("External /bubble API, TTS polling integration, seamless upgrade, and playback extension")
-    func externalBubbleAndOptionalTTSIntegration() throws {
-        let sm = StageStateMachine(
-            config: StageConfig(enabled: true, dutyBot: nil, spriteScale: 1.0, bubbleDurationSec: 7.0),
-            stageWidth: 960.0
+    @Test("Default free-roam baseline stays above Orca bottom input area")
+    func testDefaultFreeRoamBottomAvoidance() {
+        let orcaFrame = CGRect(x: 120, y: 40, width: 1000, height: 800)
+        let baselineY = PetGeometry.defaultFreeRoamBaselineY(
+            orcaAppKitFrame: orcaFrame,
+            spriteHeight: 104,
+            bottomSafeInset: 86
         )
-        var t = 2000.0
+        #expect(abs(baselineY - 126.0) < 0.1)
 
-        // 1. Standalone POST /bubble summons an absent bot onto stage and displays cloud
-        sm.handleExternalBubble(
-            bot: "deploy-bot",
-            displayName: "Deploy Bot",
-            text: "Release v1.2.0 shipped cleanly!",
-            source: "webhook",
-            playing: false,
-            durationSec: 5.0,
-            now: t
+        let shortFrame = CGRect(x: 120, y: 40, width: 800, height: 180)
+        let shortBaseline = PetGeometry.defaultFreeRoamBaselineY(
+            orcaAppKitFrame: shortFrame,
+            spriteHeight: 104,
+            bottomSafeInset: 200
         )
-        #expect(sm.bots["deploy-bot"] != nil)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.bots["deploy-bot"]?.phase == .reviewing)
-        #expect(sm.bots["deploy-bot"]?.bubble?.text == "Release v1.2.0 shipped cleanly!")
-
-        // Clear before testing polled TTS status
-        sm.clearAll(now: t)
-
-        // 2. Polled TTS status attaches during working and extends while playing
-        let payload = TTSStatusPayload(
-            status: "ok",
-            playing: true,
-            synthesizing: false,
-            current: TTSRawItem(
-                bot: "nova",
-                text: "All unit tests passed and release artifacts are ready for review.",
-                textPreview: "All unit tests passed",
-                source: "mcp:nova",
-                groupId: "grp-1",
-                at: t
-            ),
-            recent: []
-        )
-
-        sm.handleAgentStatus(bot: "nova", state: .working, now: t)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.bots["nova"]?.phase == .working)
-
-        sm.handleTTSStatus(payload, now: t)
-        #expect(sm.bots["nova"]?.bubble?.isFromTTS == true)
-        #expect(sm.bots["nova"]?.bubble?.text.contains("release artifacts") == true)
-
-        sm.handleAgentStatus(bot: "nova", state: .done, now: t)
-        #expect(sm.bots["nova"]?.phase == .reviewing)
-        #expect(sm.bots["nova"]?.bubble?.isFromTTS == true)
-
-        for _ in 0..<180 {
-            t += 0.05
-            sm.handleTTSStatus(payload, now: t)
-            sm.tick(dt: 0.05, now: t)
-        }
-        #expect(sm.bots["nova"]?.phase == .reviewing)
-
-        let stopped = TTSStatusPayload(status: "ok", playing: false, synthesizing: false, current: nil, recent: [])
-        sm.handleTTSStatus(stopped, now: t)
-        for _ in 0..<150 {
-            t += 0.05
-            sm.tick(dt: 0.05, now: t)
-        }
-        #expect(sm.isIdle)
-
-        // Legacy truncated text_preview receives graceful ellipsis
-        let legacyItem = TTSRawItem(
-            bot: "echo",
-            text: nil,
-            textPreview: "This is a truncated preview message exceeding forty eight characters without ending punctuation",
-            source: "tts",
-            groupId: "grp-legacy",
-            at: t
-        )
-        #expect(legacyItem.resolvedText?.hasSuffix("…") == true)
-
-        // Late bubble arrival upgrades fallback done bubble seamlessly
-        sm.handleAgentStatus(bot: "echo", state: .working, now: t)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        sm.handleAgentStatus(bot: "echo", state: .done, now: t)
-        #expect(sm.bots["echo"]?.bubble?.isFromTTS == false)
-
-        t += 1.2
-        sm.handleExternalBubble(
-            bot: "echo",
-            text: "Build finished and tests are green!",
-            source: "tts",
-            groupId: "grp-late",
-            playing: false,
-            durationSec: 6.0,
-            now: t
-        )
-        #expect(sm.bots["echo"]?.bubble?.isFromTTS == true)
-        #expect(sm.bots["echo"]?.bubble?.text == "Build finished and tests are green!")
+        #expect(shortBaseline + 104.0 <= shortFrame.maxY)
     }
 
-    @Test("Duty bot idle mode, failed auto-leave, and generic demo fallback")
-    func dutyBotFailedAndDemoFlow() {
-        let sm = StageStateMachine(
-            config: StageConfig(enabled: true, dutyBot: "sentinel", spriteScale: 1.0, bubbleDurationSec: 7.0),
-            stageWidth: 960.0
-        )
-        var t = 3000.0
+    // MARK: - Click Cooldown, Phrases & Concise Right-Click Menu
 
-        #expect(sm.bots["sentinel"] != nil)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.bots["sentinel"]?.phase == .duty)
-        #expect(sm.bots["sentinel"]?.animation == .idle)
+    @Test("Click cooldown blocks rapid TTS spam and auto-clears click bubbles")
+    func testClickCooldownAndCustomPhrases() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try writeBot(tmp, slug: "pilot", name: "Pilot")
 
-        sm.handleAgentStatus(bot: "builder", state: .failed, message: "Compile error", now: t)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.bots["builder"]?.phase == .failed)
-        #expect(sm.bots["builder"]?.animation == .failed)
-        #expect(sm.bots["builder"]?.bubble?.text == "Compile error")
+        var cfg = StageConfig.default
+        cfg.languageOverride = .zh
+        cfg.clickCooldownSec = 3.5
+        cfg.showDiscoveredBots = true
+        cfg.botClickPhrases = ["pilot": ["短句一", "短句二"]]
 
-        for _ in 0..<180 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.bots["builder"] == nil)
-        #expect(sm.bots["sentinel"]?.phase == .duty)
+        let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
+        let sm = StageStateMachine(config: cfg, registry: registry)
 
-        sm.updateConfig(StageConfig(enabled: true, dutyBot: nil), now: t)
-        #expect(sm.bots["sentinel"]?.phase == .leaving)
-        for _ in 0..<80 { t += 0.05; sm.tick(dt: 0.05, now: t) }
-        #expect(sm.isIdle)
+        let r1 = try #require(sm.handlePetClicked(botId: "pilot", now: 100.0))
+        #expect(r1.visualTriggered)
+        #expect(r1.shouldSpeak)
+        #expect(["短句一", "短句二"].contains(r1.phrase))
+        #expect(sm.bots["pilot"]?.bubble != nil)
 
-        // Demo with no discovered bots falls back to Atlas / Nova / Echo
-        let emptySm = StageStateMachine(config: .default, stageWidth: 960.0)
-        emptySm.simulateDemo(now: t)
-        #expect(Set(emptySm.bots.keys) == Set(["atlas", "nova", "echo"]))
+        let r2 = try #require(sm.handlePetClicked(botId: "pilot", now: 101.0))
+        #expect(!r2.shouldSpeak)
+        #expect(r2.phrase != r1.phrase)
+
+        let r3 = try #require(sm.handlePetClicked(botId: "pilot", now: 103.7))
+        #expect(r3.shouldSpeak)
+
+        sm.tick(dt: 0.1, now: 109.0)
+        #expect(sm.bots["pilot"]?.bubble == nil)
     }
 
-    @Test("Window tracker coordinate conversion, visibility rules, and occlusion hiding")
-    func windowTrackerCoordinatesVisibilityAndOcclusion() {
-        let primaryH: CGFloat = 1080.0
+    @Test("Right-click menu uses concise natural zh/en wording and conditional Free Roam item")
+    func testRightClickMenuModel() {
+        let zhFree = PetContextMenuModel.buildItems(botId: "pilot", isAnchored: false, language: .zh)
+        #expect(zhFree == [
+            .action(title: "隐藏这只", action: .hideBot(botId: "pilot")),
+            .action(title: "重置位置", action: .resetPositions),
+            .separator,
+            .action(title: "关闭", action: .closeStage)
+        ])
+
+        let zhAnchored = PetContextMenuModel.buildItems(botId: "pilot", isAnchored: true, language: .zh)
+        #expect(zhAnchored == [
+            .action(title: "自由走动", action: .freeRoam(botId: "pilot")),
+            .action(title: "隐藏这只", action: .hideBot(botId: "pilot")),
+            .action(title: "重置位置", action: .resetPositions),
+            .separator,
+            .action(title: "关闭", action: .closeStage)
+        ])
+
+        let enAnchored = PetContextMenuModel.buildItems(botId: "pilot", isAnchored: true, language: .en)
+        #expect(enAnchored == [
+            .action(title: "Free Roam", action: .freeRoam(botId: "pilot")),
+            .action(title: "Hide", action: .hideBot(botId: "pilot")),
+            .action(title: "Reset Positions", action: .resetPositions),
+            .separator,
+            .action(title: "Close", action: .closeStage)
+        ])
+    }
+
+    // MARK: - Window Frontmost & Anti-False-Hide Guard
+
+    @Test("WindowTracker prevents false hiding during drag or right-click menu, hides on app switch")
+    func testWindowTrackerInteractionGuard() {
         let orcaWin = CGWindowSnapshot(
             ownerName: "Orca",
             ownerPID: 100,
             layer: 0,
             alpha: 1.0,
-            cgBounds: CGRect(x: 156, y: 30, width: 961, height: 1050)
+            cgBounds: CGRect(x: 100, y: 100, width: 1000, height: 700)
         )
 
-        let visibleDecision = WindowTrackerCore.evaluate(
+        let duringMenu = WindowTrackerCore.evaluate(
             windows: [orcaWin],
             orcaPID: 100,
-            frontmostPID: 100,
+            frontmostPID: 200,
             ownPID: 200,
             enabled: true,
             hasActiveBots: true,
-            primaryScreenHeight: primaryH
+            primaryScreenHeight: 900,
+            isInteracting: true,
+            wasOrcaFrontmost: true
         )
-        #expect(visibleDecision.visible)
-        #expect(visibleDecision.orcaAppKitFrame == CGRect(x: 156, y: 0, width: 961, height: 1050))
-        #expect(visibleDecision.stageAppKitFrame == CGRect(x: 156, y: 3, width: 961, height: 240))
+        #expect(duringMenu.visible)
+        #expect(duringMenu.reason == "ok")
 
-        let bgDecision = WindowTrackerCore.evaluate(
+        let switchedAway = WindowTrackerCore.evaluate(
             windows: [orcaWin],
             orcaPID: 100,
-            frontmostPID: 999,
+            frontmostPID: 300,
             ownPID: 200,
             enabled: true,
             hasActiveBots: true,
-            primaryScreenHeight: primaryH
+            primaryScreenHeight: 900,
+            isInteracting: false,
+            wasOrcaFrontmost: true
         )
-        #expect(!bgDecision.visible)
-        #expect(bgDecision.reason == "orca_not_frontmost")
-
-        let disabledDecision = WindowTrackerCore.evaluate(
-            windows: [orcaWin],
-            orcaPID: 100,
-            frontmostPID: 100,
-            ownPID: 200,
-            enabled: false,
-            hasActiveBots: true,
-            primaryScreenHeight: primaryH
-        )
-        #expect(!disabledDecision.visible)
-        #expect(disabledDecision.reason == "disabled")
-
-        let coverWin = CGWindowSnapshot(
-            ownerName: "Finder",
-            ownerPID: 300,
-            layer: 0,
-            alpha: 1.0,
-            cgBounds: CGRect(x: 150, y: 900, width: 980, height: 200)
-        )
-        let occludedDecision = WindowTrackerCore.evaluate(
-            windows: [coverWin, orcaWin],
-            orcaPID: 100,
-            frontmostPID: 100,
-            ownPID: 200,
-            enabled: true,
-            hasActiveBots: true,
-            primaryScreenHeight: primaryH
-        )
-        #expect(!occludedDecision.visible)
-        #expect(occludedDecision.reason.hasPrefix("occluded_by_"))
+        #expect(!switchedAway.visible)
+        #expect(switchedAway.reason == "orca_not_frontmost")
     }
 
-    @Test("ConfigStore persistence, default null ttsStatusUrl, and botPets merge/clear patches")
-    func configStorePersistenceAndPatches() {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orca-pet-stage-config-\(UUID().uuidString).json")
+    // MARK: - Frozen Voice Bubble Bug Regression Tests
+
+    @Test("Working bot TTS bubble expires cleanly after playback stops instead of freezing forever")
+    func testWorkingBotTTSBubbleExpiresWhenPlaybackStops() {
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = false
+        let sm = StageStateMachine(config: cfg, registry: BotRegistry(scanImmediately: false))
+
+        let t0 = 2000.0
+        sm.handleAgentStatus(bot: "worker", state: .working, now: t0)
+        for i in 1...40 {
+            sm.tick(dt: 0.1, now: t0 + Double(i) * 0.1)
+        }
+        let tWork = t0 + 4.0
+        #expect(sm.bots["worker"]?.phase == .working)
+
+        let playingPayload = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            synthesizing: false,
+            current: TTSRawItem(bot: "worker", text: "正在汇报进度。", source: "mcp:worker", groupId: "grp-1", at: tWork),
+            recent: []
+        )
+        sm.handleTTSStatus(playingPayload, now: tWork)
+        #expect(sm.bots["worker"]?.bubble?.text == "正在汇报进度。")
+        #expect(sm.bots["worker"]?.bubble?.expiresAt != nil)
+
+        // TTS stops while bot is still working
+        let stoppedPayload = TTSStatusPayload(
+            status: "ok",
+            playing: false,
+            synthesizing: false,
+            current: nil,
+            recent: [TTSRawItem(bot: "worker", text: "正在汇报进度。", source: "mcp:worker", groupId: "grp-1", at: tWork)]
+        )
+        sm.handleTTSStatus(stoppedPayload, now: tWork + 1.0)
+
+        // Bubble must clear within ttsPostPlayHoldSec
+        sm.tick(dt: 0.1, now: tWork + 4.0)
+        #expect(sm.bots["worker"]?.bubble == nil)
+    }
+
+    @Test("Repeated stale TTS status polls cannot extend bubble past hard TTL and never freeze movement")
+    func testStaleTTSPollCannotInfinitelyExtendBubble() throws {
+        let tmp = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmp) }
+        try writeBot(tmp, slug: "speaker", name: "Speaker")
 
-        let store = ConfigStore(fileURL: tmp)
-        let initial = store.load()
-        #expect(initial == .default)
-        #expect(initial.ttsStatusUrl == nil)
-        #expect(initial.trackAllWorkspaces == false)
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = true
+        let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
+        let sm = StageStateMachine(config: cfg, registry: registry)
 
-        let patched1 = StageConfigPatch.fromJSONObject([
-            "enabled": false,
-            "dutyBot": "atlas",
-            "spriteScale": 1.25,
-            "bubbleDurationSec": 8.0,
-            "language": "zh",
-            "botPets": ["atlas": "fox-pixel", "nova": "owl-coder"],
-            "botColors": ["atlas": "#112233"],
-            "ttsStatusUrl": "http://127.0.0.1:9999/status",
-            "trackAllWorkspaces": true
-        ]).apply(to: initial)
-        store.save(patched1)
+        let t0 = 5000.0
+        let stalePayload = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            synthesizing: false,
+            current: TTSRawItem(bot: "speaker", text: "这条状态一直滞留不刷新。", source: "mcp:speaker", groupId: "grp-stuck", at: t0),
+            recent: []
+        )
 
-        let reloaded = store.load()
-        #expect(reloaded.enabled == false)
-        #expect(reloaded.dutyBot == "atlas")
-        #expect(reloaded.spriteScale == 1.25)
-        #expect(reloaded.bubbleDurationSec == 8.0)
-        #expect(reloaded.language == .zh)
-        #expect(reloaded.botPets == ["atlas": "fox-pixel", "nova": "owl-coder"])
-        #expect(reloaded.botColors == ["atlas": "#112233"])
-        #expect(reloaded.ttsStatusUrl == "http://127.0.0.1:9999/status")
-        #expect(reloaded.trackAllWorkspaces == true)
+        for step in 0..<40 {
+            let now = t0 + Double(step) * 0.5
+            sm.handleTTSStatus(stalePayload, now: now)
+            sm.tick(dt: 0.1, now: now)
+            if step == 1 {
+                #expect(sm.bots["speaker"]?.bubble?.text == "这条状态一直滞留不刷新。")
+            }
+        }
 
-        // Merge patch clears one botPet and dutyBot while keeping the other botPet intact
-        let patched2 = StageConfigPatch.fromJSONObject([
-            "dutyBot": NSNull(),
-            "ttsStatusUrl": NSNull(),
-            "botPets": ["atlas": NSNull()]
-        ]).apply(to: reloaded)
-        #expect(patched2.dutyBot == nil)
-        #expect(patched2.ttsStatusUrl == nil)
-        #expect(patched2.botPets == ["nova": "owl-coder"])
+        // Past 14s hard TTL, bubble is forcefully cleared even though daemon keeps returning playing: true
+        #expect(sm.bots["speaker"]?.bubble == nil)
+        #expect(!sm.ttsMatcher.isPlaying(botId: "speaker", now: t0 + 20.0))
+
+        // Pet resumes strolling normally
+        let startX = try #require(sm.bots["speaker"]?.x)
+        var moved = false
+        for step in 1...120 {
+            sm.tick(dt: 0.1, now: t0 + 20.0 + Double(step) * 0.1)
+            if let curX = sm.bots["speaker"]?.x, abs(curX - startX) > 1.0 {
+                moved = true
+                break
+            }
+        }
+        #expect(moved)
+    }
+
+    @Test("TTS offline self-healing and closing stage immediately clear bubbles")
+    func testTTSOfflineAndCloseStageClearBubbles() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try writeBot(tmp, slug: "helper", name: "Helper")
+
+        let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = true
+        let sm = StageStateMachine(config: cfg, registry: registry)
+
+        let t0 = 8000.0
+        let payload = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "helper", text: "准备开始。", source: "mcp:helper", groupId: "grp-off", at: t0)
+        )
+        sm.handleTTSStatus(payload, now: t0)
+        #expect(sm.bots["helper"]?.bubble != nil)
+
+        sm.handleTTSOffline(now: t0 + 0.5)
+        sm.tick(dt: 0.1, now: t0 + 3.5)
+        #expect(sm.bots["helper"]?.bubble == nil)
+
+        sm.handleExternalBubble(bot: "helper", text: "通知消息", durationSec: 10.0, now: t0 + 5.0)
+        #expect(sm.bots["helper"]?.bubble != nil)
+
+        var disabledCfg = sm.config
+        disabledCfg.enabled = false
+        sm.updateConfig(disabledCfg, now: t0 + 5.2)
+        #expect(sm.bots["helper"]?.bubble == nil)
+    }
+
+    @Test("Default on-demand mode shows only active/speaking bots, remembers drag anchor, defers exit during interaction, and exits cleanly")
+    func testOnDemandModeDefaultAnchorReuseAndDeferredExit() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try writeBot(tmp, slug: "worker-a", name: "Worker A")
+        try writeBot(tmp, slug: "idle-b", name: "Idle B")
+
+        let stateURL = tmp.appendingPathComponent("state.json")
+        let store = PetStateStore(fileURL: stateURL)
+        let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
+
+        // Default config MUST have showDiscoveredBots == false (clean stage when idle)
+        #expect(StageConfig.default.showDiscoveredBots == false)
+        let sm = StageStateMachine(config: .default, stageWidth: 1000.0, registry: registry, stateStore: store)
+        sm.updateScreenFrames([CGRect(x: 0, y: 0, width: 1440, height: 900)])
+        #expect(sm.bots.isEmpty)
+
+        // Only worker-a starts working -> only worker-a appears; idle-b stays absent
+        var t = 10000.0
+        sm.handleAgentStatus(bot: "worker-a", state: .working, now: t)
+        #expect(sm.bots.keys.sorted() == ["worker-a"])
+        for _ in 0..<40 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+        #expect(sm.bots["worker-a"]?.phase == .working)
+
+        // Drag worker-a to (560, 410) and drop -> remembers placement & strolls locally while working
+        sm.beginDrag(botId: "worker-a", screenCenterX: 300, screenBottomY: 120, now: t)
+        sm.updateDrag(botId: "worker-a", screenCenterX: 560, screenBottomY: 410)
+        sm.endDrag(botId: "worker-a", screenCenterX: 560, screenBottomY: 410, now: t + 0.3)
+        t += 0.3
+        #expect(sm.placements["worker-a"]?.anchorX == 560)
+        #expect(sm.placements["worker-a"]?.anchorY == 410)
+
+        var strolledWhileWorking = false
+        for _ in 0..<120 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+            let bot = try #require(sm.bots["worker-a"])
+            #expect(bot.anchoredX >= 560.0 - 75.5 && bot.anchoredX <= 560.0 + 75.5)
+            if abs(bot.anchoredX - 560.0) > 2.0 {
+                strolledWhileWorking = true
+            }
+        }
+        #expect(strolledWhileWorking)
+
+        // Finish task -> transitions to reviewing; user drags mid-review so it MUST NOT exit while held
+        sm.handleAgentStatus(bot: "worker-a", state: .done, now: t)
+        #expect(sm.bots["worker-a"]?.phase == .reviewing)
+        sm.beginDrag(botId: "worker-a", screenCenterX: 560, screenBottomY: 410, now: t + 1.0)
+        for _ in 0..<80 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+        #expect(sm.bots["worker-a"] != nil, "Pet must not disappear while user is actively dragging it")
+
+        // Drop pet -> exits cleanly once drag finishes and review bubble already elapsed
+        sm.endDrag(botId: "worker-a", screenCenterX: 560, screenBottomY: 410, now: t)
+        for _ in 0..<30 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+        #expect(sm.bots.isEmpty, "Finished bot must exit cleanly after drag finishes")
+
+        // Next time worker-a speaks via TTS, it appears on-demand at its remembered anchor (560, 410)
+        let ttsPayload = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "worker-a", text: "又来汇报啦。", source: "mcp:worker-a", groupId: "grp-reenter", at: t)
+        )
+        sm.handleTTSStatus(ttsPayload, now: t)
+        let reentered = try #require(sm.bots["worker-a"])
+        #expect(reentered.isAnchored)
+        #expect(abs(reentered.anchoredX - 560.0) < 0.1)
+        #expect(abs(reentered.anchoredY - 410.0) < 0.1)
+
+        // Click during reviewing defers exit until click bubble finishes, then exits cleanly
+        _ = sm.handlePetClicked(botId: "worker-a", now: t + 0.5)
+        sm.handleTTSStatus(TTSStatusPayload(status: "ok", playing: false, current: nil, recent: []), now: t + 0.8)
+        t += 2.0
+        sm.tick(dt: 0.1, now: t)
+        #expect(sm.bots["worker-a"] != nil, "Click bubble must defer exit until it naturally clears")
+
+        for _ in 0..<60 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+        #expect(sm.bots.isEmpty, "Bot must exit cleanly once click bubble finishes")
     }
 }

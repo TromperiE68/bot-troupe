@@ -170,15 +170,24 @@ public enum StageLanguage: String, Codable, Equatable, Sendable {
 
     public init(fuzzy raw: String?) {
         guard let raw else {
-            self = .en
+            self = Self.systemPreferred()
             return
         }
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasPrefix("zh") {
+        if lower.isEmpty || lower == "auto" || lower == "system" {
+            self = Self.systemPreferred()
+        } else if lower.hasPrefix("zh") {
             self = .zh
         } else {
             self = .en
         }
+    }
+
+    public static func systemPreferred(preferredLanguages: [String] = Locale.preferredLanguages) -> StageLanguage {
+        if let first = preferredLanguages.first?.lowercased(), first.hasPrefix("zh") {
+            return .zh
+        }
+        return .en
     }
 }
 
@@ -223,15 +232,15 @@ public struct StatusMessageBank: Codable, Equatable, Sendable {
         let defaults: [String]
         let overrides: [String]?
         switch kind {
-        case .done, .tts:
+        case .done, .tts, .chat:
             overrides = done
-            defaults = language == .zh ? ["已完成", "处理完毕"] : ["Done!", "All set."]
+            defaults = language == .zh ? ["好了。", "处理完了。"] : ["Done.", "All set."]
         case .waiting:
             overrides = waiting
-            defaults = language == .zh ? ["等你确认"] : ["Waiting for you"]
+            defaults = language == .zh ? ["等你确认。"] : ["Waiting on you."]
         case .failed:
             overrides = failed
-            defaults = language == .zh ? ["运行出错"] : ["Needs attention"]
+            defaults = language == .zh ? ["出了点问题。"] : ["Something went wrong."]
         }
 
         let pool = (overrides?.isEmpty == false) ? overrides! : defaults
@@ -284,18 +293,24 @@ public final class BotRegistry: @unchecked Sendable {
                 guard let botId = BotIdNormalizer.normalize(entry.lastPathComponent) else { continue }
 
                 var displayName = BotIdNormalizer.defaultDisplayName(for: botId)
+                var accentColorHex: String? = nil
                 if let data = try? Data(contentsOf: botJsonURL),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let rawName = obj["name"] as? String {
-                    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        displayName = trimmed
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let rawName = obj["name"] as? String {
+                        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            displayName = trimmed
+                        }
+                    }
+                    if let rawColor = obj["avatarColor"] as? String, BotRGB(hexString: rawColor) != nil {
+                        accentColorHex = rawColor
                     }
                 }
 
                 found[botId] = BotProfile(
                     id: botId,
                     displayName: displayName,
+                    accentColorHex: accentColorHex,
                     source: "filesystem"
                 )
             }
@@ -318,8 +333,9 @@ public final class BotRegistry: @unchecked Sendable {
             resolvedName = BotIdNormalizer.defaultDisplayName(for: botId)
         }
 
+        let existingColor = discoveredById[botId]?.accentColorHex ?? runtimeById[botId]?.accentColorHex
         let source = discoveredById[botId] != nil ? "filesystem" : "runtime"
-        let profile = BotProfile(id: botId, displayName: resolvedName, source: source)
+        let profile = BotProfile(id: botId, displayName: resolvedName, accentColorHex: existingColor, source: source)
         if discoveredById[botId] != nil {
             if let trimmed, !trimmed.isEmpty {
                 discoveredById[botId] = profile

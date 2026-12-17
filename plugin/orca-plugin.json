@@ -3,7 +3,7 @@
   "id": "orca-pet-stage",
   "name": "Orca Pet Stage",
   "version": "0.2.0",
-  "description": "Floating native 16-bit pixel pet stage for Orca bots with automatic .codex-pet discovery, multi-bot layout, and speech bubbles.",
+  "description": "Interactive native macOS 16-bit pixel desktop pets for Orca bots with automatic .codex-pet discovery, dragging, click reactions, and speech bubbles.",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -36,15 +36,19 @@
     "commands": [
       {
         "id": "orca-pet-stage.toggle",
-        "title": "Toggle Pixel Pet Stage"
+        "title": "Toggle Pixel Pets"
+      },
+      {
+        "id": "orca-pet-stage.resetPositions",
+        "title": "Reset Pet Positions"
       },
       {
         "id": "orca-pet-stage.demo",
-        "title": "Demo Multi-Bot Stage"
+        "title": "Demo Pet Stage"
       },
       {
         "id": "orca-pet-stage.clear",
-        "title": "Clear Stage"
+        "title": "Clear Stage Bubbles"
       }
     ],
     "statusBarItems": [
@@ -52,9 +56,9 @@
         "id": "pet-stage-toggle",
         "alignment": "right",
         "icon": "bot",
-        "text": "Pet Stage",
+        "text": "Pets",
         "command": "orca-pet-stage.toggle",
-        "tooltip": "Toggle the floating pixel pet stage"
+        "tooltip": "Toggle floating pixel pets"
       }
     ],
     "panels": [

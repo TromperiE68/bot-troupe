@@ -6,6 +6,8 @@ export interface DiscoveredBot {
   assignedPetId: string
   assignedPetName: string
   isProcedural: boolean
+  hidden: boolean
+  anchored: boolean
 }
 
 export interface DiscoveredPet {
@@ -21,6 +23,7 @@ export interface StageActiveBot {
   petPackId: string | null
   phase: string
   animation: string
+  anchored: boolean
   bubbleText: string | null
   bubbleKind: string | null
   bubbleFromTTS: boolean
@@ -36,12 +39,15 @@ export interface StagePanelSnapshot {
   bubbleDurationSec: number
   language: 'en' | 'zh'
   trackAllWorkspaces: boolean
+  showDiscoveredBots: boolean
   discoveredPetsCount: number
   usingProceduralFallback: boolean
   ttsConfigured: boolean
   ttsOnline: boolean
+  ttsSpeakConfigured: boolean
   focusedBot: string | null
   activeCount: number
+  hiddenBots: string[]
   activeBots: StageActiveBot[]
   discoveredBots: DiscoveredBot[]
   discoveredPets: DiscoveredPet[]
@@ -57,9 +63,11 @@ declare module 'orca' {
   interface PluginRequests {
     'stage.status': { output: StagePanelSnapshot }
     'stage.toggle': { input?: { enabled?: boolean }; output: StageActionResult }
+    'stage.resetPositions': { output: StageActionResult }
     'stage.setDutyBot': { input: { dutyBot: string | null }; output: StageActionResult }
     'stage.setBotPet': { input: { botId: string; petId: string | null }; output: StageActionResult }
     'stage.setTrackAllWorkspaces': { input: { trackAllWorkspaces: boolean }; output: StageActionResult }
+    'stage.setShowDiscoveredBots': { input: { showDiscoveredBots: boolean }; output: StageActionResult }
     'stage.demo': { output: StageActionResult }
     'stage.clear': { output: StageActionResult }
     'stage.reload': { output: StageActionResult }

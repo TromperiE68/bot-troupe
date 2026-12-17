@@ -5,30 +5,58 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var dutyBot: String?
     public var spriteScale: Double
     public var bubbleDurationSec: Double
-    public var language: StageLanguage
+    /// Explicit language override (`"en"` or `"zh"`). When `nil`, resolves automatically from system locale.
+    public var languageOverride: StageLanguage?
     public var petsDirs: [String]
     public var botPets: [String: String]
     public var botColors: [String: String]
     public var statusMessages: StatusMessageBank
     public var ttsStatusUrl: String?
+    public var ttsSpeakUrl: String?
+    public var ttsSpeakCommand: String?
+    public var ttsSpeakEnabled: Bool
+    public var ttsSpeakEmotion: String
+    public var clickCooldownSec: Double
+    public var clickPhrases: [String]?
+    public var botClickPhrases: [String: [String]]
     public var trackAllWorkspaces: Bool
+    /// When `true`, all discovered bots in `~/.orca/bots/*/bot.json` roam on screen as interactive desktop pets.
+    public var showDiscoveredBots: Bool
+    /// Default bottom safety margin (pt) above Orca's bottom edge so free-roaming pets avoid the chat input box.
+    public var bottomSafeInset: Double
+    /// Horizontal roam radius (pt) around a user-dropped home anchor.
+    public var roamRadiusPt: Double
 
     public static let defaultPetsDirs: [String] = [
         "~/.config/orca-pet-stage/pets"
     ]
+
+    public var language: StageLanguage {
+        languageOverride ?? StageLanguage.systemPreferred()
+    }
 
     public static let `default` = StageConfig(
         enabled: true,
         dutyBot: nil,
         spriteScale: 1.0,
         bubbleDurationSec: 7.0,
-        language: .en,
+        languageOverride: nil,
         petsDirs: defaultPetsDirs,
         botPets: [:],
         botColors: [:],
         statusMessages: .empty,
         ttsStatusUrl: nil,
-        trackAllWorkspaces: false
+        ttsSpeakUrl: nil,
+        ttsSpeakCommand: nil,
+        ttsSpeakEnabled: true,
+        ttsSpeakEmotion: "neutral",
+        clickCooldownSec: 3.5,
+        clickPhrases: nil,
+        botClickPhrases: [:],
+        trackAllWorkspaces: false,
+        showDiscoveredBots: false,
+        bottomSafeInset: 86.0,
+        roamRadiusPt: 75.0
     )
 
     public init(
@@ -36,22 +64,34 @@ public struct StageConfig: Codable, Equatable, Sendable {
         dutyBot: String? = nil,
         spriteScale: Double = 1.0,
         bubbleDurationSec: Double = 7.0,
-        language: StageLanguage = .en,
+        languageOverride: StageLanguage? = nil,
+        language: StageLanguage? = nil,
         petsDirs: [String] = StageConfig.defaultPetsDirs,
         botPets: [String: String] = [:],
         botColors: [String: String] = [:],
         statusMessages: StatusMessageBank = .empty,
         ttsStatusUrl: String? = nil,
-        trackAllWorkspaces: Bool = false
+        ttsSpeakUrl: String? = nil,
+        ttsSpeakCommand: String? = nil,
+        ttsSpeakEnabled: Bool = true,
+        ttsSpeakEmotion: String = "neutral",
+        clickCooldownSec: Double = 3.5,
+        clickPhrases: [String]? = nil,
+        botClickPhrases: [String: [String]] = [:],
+        trackAllWorkspaces: Bool = false,
+        showDiscoveredBots: Bool = false,
+        bottomSafeInset: Double = 86.0,
+        roamRadiusPt: Double = 75.0
     ) {
         self.enabled = enabled
         self.dutyBot = BotIdNormalizer.normalize(dutyBot)
         self.spriteScale = Self.clampScale(spriteScale)
         self.bubbleDurationSec = Self.clampBubbleDuration(bubbleDurationSec)
-        self.language = language
+        self.languageOverride = languageOverride ?? language
         self.petsDirs = petsDirs
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+
         var normalizedPets: [String: String] = [:]
         for (rawBot, rawPet) in botPets {
             guard let botId = BotIdNormalizer.normalize(rawBot) else { continue }
@@ -71,9 +111,38 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.botColors = normalizedColors
 
         self.statusMessages = statusMessages
-        let trimmedURL = ttsStatusUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.ttsStatusUrl = (trimmedURL?.isEmpty == false) ? trimmedURL : nil
+        let trimmedStatus = ttsStatusUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ttsStatusUrl = (trimmedStatus?.isEmpty == false) ? trimmedStatus : nil
+        let trimmedSpeak = ttsSpeakUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ttsSpeakUrl = (trimmedSpeak?.isEmpty == false) ? trimmedSpeak : nil
+        let trimmedCmd = ttsSpeakCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ttsSpeakCommand = (trimmedCmd?.isEmpty == false) ? trimmedCmd : nil
+        self.ttsSpeakEnabled = ttsSpeakEnabled
+        let trimmedEmotion = ttsSpeakEmotion.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ttsSpeakEmotion = trimmedEmotion.isEmpty ? "neutral" : trimmedEmotion
+        self.clickCooldownSec = Self.clampClickCooldown(clickCooldownSec)
+        self.clickPhrases = Self.cleanPhraseList(clickPhrases)
+
+        var normalizedBotPhrases: [String: [String]] = [:]
+        for (rawBot, phrases) in botClickPhrases {
+            guard let botId = BotIdNormalizer.normalize(rawBot),
+                  let cleaned = Self.cleanPhraseList(phrases) else { continue }
+            normalizedBotPhrases[botId] = cleaned
+        }
+        self.botClickPhrases = normalizedBotPhrases
+
         self.trackAllWorkspaces = trackAllWorkspaces
+        self.showDiscoveredBots = showDiscoveredBots
+        self.bottomSafeInset = Self.clampBottomSafeInset(bottomSafeInset)
+        self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
+    }
+
+    public static func cleanPhraseList(_ list: [String]?) -> [String]? {
+        guard let list else { return nil }
+        let cleaned = list
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     public static func clampScale(_ value: Double) -> Double {
@@ -84,12 +153,40 @@ public struct StageConfig: Codable, Equatable, Sendable {
         min(max(value, 3.0), 15.0)
     }
 
+    public static func clampClickCooldown(_ value: Double) -> Double {
+        min(max(value, 0.5), 15.0)
+    }
+
+    public static func clampBottomSafeInset(_ value: Double) -> Double {
+        min(max(value, 0.0), 260.0)
+    }
+
+    public static func clampRoamRadius(_ value: Double) -> Double {
+        min(max(value, 24.0), 240.0)
+    }
+
     public func effectiveTTSStatusURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         if let env = environment["ORCA_PET_STAGE_TTS_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !env.isEmpty {
             return env
         }
         return ttsStatusUrl
+    }
+
+    public func effectiveTTSSpeakURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        if let env = environment["ORCA_PET_STAGE_TTS_SPEAK_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        return ttsSpeakUrl
+    }
+
+    public func effectiveTTSSpeakCommand(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        if let env = environment["ORCA_PET_STAGE_TTS_SPEAK_COMMAND"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        return ttsSpeakCommand
     }
 
     public func jsonObject() -> [String: Any] {
@@ -102,6 +199,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "bubble_duration_sec": bubbleDurationSec,
             "bubbleDurationSec": bubbleDurationSec,
             "language": language.rawValue,
+            "language_override": languageOverride?.rawValue as Any? ?? NSNull(),
             "pets_dirs": petsDirs,
             "petsDirs": petsDirs,
             "bot_pets": botPets,
@@ -112,8 +210,28 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "statusMessages": statusMessages.jsonObject(),
             "tts_status_url": ttsStatusUrl as Any? ?? NSNull(),
             "ttsStatusUrl": ttsStatusUrl as Any? ?? NSNull(),
+            "tts_speak_url": ttsSpeakUrl as Any? ?? NSNull(),
+            "ttsSpeakUrl": ttsSpeakUrl as Any? ?? NSNull(),
+            "tts_speak_command": ttsSpeakCommand as Any? ?? NSNull(),
+            "ttsSpeakCommand": ttsSpeakCommand as Any? ?? NSNull(),
+            "tts_speak_enabled": ttsSpeakEnabled,
+            "ttsSpeakEnabled": ttsSpeakEnabled,
+            "tts_speak_emotion": ttsSpeakEmotion,
+            "ttsSpeakEmotion": ttsSpeakEmotion,
+            "click_cooldown_sec": clickCooldownSec,
+            "clickCooldownSec": clickCooldownSec,
+            "click_phrases": clickPhrases as Any? ?? NSNull(),
+            "clickPhrases": clickPhrases as Any? ?? NSNull(),
+            "bot_click_phrases": botClickPhrases,
+            "botClickPhrases": botClickPhrases,
             "track_all_workspaces": trackAllWorkspaces,
-            "trackAllWorkspaces": trackAllWorkspaces
+            "trackAllWorkspaces": trackAllWorkspaces,
+            "show_discovered_bots": showDiscoveredBots,
+            "showDiscoveredBots": showDiscoveredBots,
+            "bottom_safe_inset": bottomSafeInset,
+            "bottomSafeInset": bottomSafeInset,
+            "roam_radius_pt": roamRadiusPt,
+            "roamRadiusPt": roamRadiusPt
         ]
     }
 }
@@ -128,38 +246,68 @@ public struct StageConfigPatch: Sendable {
     public var dutyBot: OptionalPatch<String>
     public var spriteScale: Double?
     public var bubbleDurationSec: Double?
-    public var language: StageLanguage?
+    public var languageOverride: OptionalPatch<StageLanguage>
     public var petsDirs: [String]?
     public var botPetsUpdates: [String: String?]?
     public var botColorsUpdates: [String: String?]?
     public var statusMessages: StatusMessageBank?
     public var ttsStatusUrl: OptionalPatch<String>
+    public var ttsSpeakUrl: OptionalPatch<String>
+    public var ttsSpeakCommand: OptionalPatch<String>
+    public var ttsSpeakEnabled: Bool?
+    public var ttsSpeakEmotion: String?
+    public var clickCooldownSec: Double?
+    public var clickPhrases: OptionalPatch<[String]>
+    public var botClickPhrasesUpdates: [String: [String]?]?
     public var trackAllWorkspaces: Bool?
+    public var showDiscoveredBots: Bool?
+    public var bottomSafeInset: Double?
+    public var roamRadiusPt: Double?
 
     public init(
         enabled: Bool? = nil,
         dutyBot: OptionalPatch<String> = .unchanged,
         spriteScale: Double? = nil,
         bubbleDurationSec: Double? = nil,
-        language: StageLanguage? = nil,
+        languageOverride: OptionalPatch<StageLanguage> = .unchanged,
         petsDirs: [String]? = nil,
         botPetsUpdates: [String: String?]? = nil,
         botColorsUpdates: [String: String?]? = nil,
         statusMessages: StatusMessageBank? = nil,
         ttsStatusUrl: OptionalPatch<String> = .unchanged,
-        trackAllWorkspaces: Bool? = nil
+        ttsSpeakUrl: OptionalPatch<String> = .unchanged,
+        ttsSpeakCommand: OptionalPatch<String> = .unchanged,
+        ttsSpeakEnabled: Bool? = nil,
+        ttsSpeakEmotion: String? = nil,
+        clickCooldownSec: Double? = nil,
+        clickPhrases: OptionalPatch<[String]> = .unchanged,
+        botClickPhrasesUpdates: [String: [String]?]? = nil,
+        trackAllWorkspaces: Bool? = nil,
+        showDiscoveredBots: Bool? = nil,
+        bottomSafeInset: Double? = nil,
+        roamRadiusPt: Double? = nil
     ) {
         self.enabled = enabled
         self.dutyBot = dutyBot
         self.spriteScale = spriteScale
         self.bubbleDurationSec = bubbleDurationSec
-        self.language = language
+        self.languageOverride = languageOverride
         self.petsDirs = petsDirs
         self.botPetsUpdates = botPetsUpdates
         self.botColorsUpdates = botColorsUpdates
         self.statusMessages = statusMessages
         self.ttsStatusUrl = ttsStatusUrl
+        self.ttsSpeakUrl = ttsSpeakUrl
+        self.ttsSpeakCommand = ttsSpeakCommand
+        self.ttsSpeakEnabled = ttsSpeakEnabled
+        self.ttsSpeakEmotion = ttsSpeakEmotion
+        self.clickCooldownSec = clickCooldownSec
+        self.clickPhrases = clickPhrases
+        self.botClickPhrasesUpdates = botClickPhrasesUpdates
         self.trackAllWorkspaces = trackAllWorkspaces
+        self.showDiscoveredBots = showDiscoveredBots
+        self.bottomSafeInset = bottomSafeInset
+        self.roamRadiusPt = roamRadiusPt
     }
 
     public static func fromJSONObject(_ obj: [String: Any]) -> StageConfigPatch {
@@ -172,8 +320,7 @@ public struct StageConfigPatch: Sendable {
             if raw == nil || raw is NSNull {
                 patch.dutyBot = .set(nil)
             } else if let str = raw as? String {
-                let normalized = BotIdNormalizer.normalize(str)
-                patch.dutyBot = .set(normalized)
+                patch.dutyBot = .set(BotIdNormalizer.normalize(str))
             }
         }
         if let scale = (obj["sprite_scale"] ?? obj["spriteScale"]) as? NSNumber {
@@ -182,8 +329,18 @@ public struct StageConfigPatch: Sendable {
         if let dur = (obj["bubble_duration_sec"] ?? obj["bubbleDurationSec"]) as? NSNumber {
             patch.bubbleDurationSec = dur.doubleValue
         }
-        if let lang = obj["language"] as? String {
-            patch.language = StageLanguage(fuzzy: lang)
+        if obj.keys.contains("language") {
+            let raw = obj["language"]
+            if raw == nil || raw is NSNull {
+                patch.languageOverride = .set(nil)
+            } else if let lang = raw as? String {
+                let lower = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lower.isEmpty || lower == "auto" || lower == "system" {
+                    patch.languageOverride = .set(nil)
+                } else {
+                    patch.languageOverride = .set(StageLanguage(fuzzy: lower))
+                }
+            }
         }
         if let dirs = (obj["pets_dirs"] ?? obj["petsDirs"]) as? [String] {
             patch.petsDirs = dirs
@@ -236,8 +393,67 @@ public struct StageConfigPatch: Sendable {
                 patch.ttsStatusUrl = .set(trimmed.isEmpty ? nil : trimmed)
             }
         }
+        if obj.keys.contains("tts_speak_url") || obj.keys.contains("ttsSpeakUrl") {
+            let raw = obj["tts_speak_url"] ?? obj["ttsSpeakUrl"]
+            if raw == nil || raw is NSNull {
+                patch.ttsSpeakUrl = .set(nil)
+            } else if let str = raw as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                patch.ttsSpeakUrl = .set(trimmed.isEmpty ? nil : trimmed)
+            }
+        }
+        if obj.keys.contains("tts_speak_command") || obj.keys.contains("ttsSpeakCommand") {
+            let raw = obj["tts_speak_command"] ?? obj["ttsSpeakCommand"]
+            if raw == nil || raw is NSNull {
+                patch.ttsSpeakCommand = .set(nil)
+            } else if let str = raw as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                patch.ttsSpeakCommand = .set(trimmed.isEmpty ? nil : trimmed)
+            }
+        }
+        if let speakEnabled = (obj["tts_speak_enabled"] ?? obj["ttsSpeakEnabled"]) as? Bool {
+            patch.ttsSpeakEnabled = speakEnabled
+        }
+        if let emotion = (obj["tts_speak_emotion"] ?? obj["ttsSpeakEmotion"]) as? String {
+            let trimmed = emotion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                patch.ttsSpeakEmotion = trimmed
+            }
+        }
+        if let cd = (obj["click_cooldown_sec"] ?? obj["clickCooldownSec"]) as? NSNumber {
+            patch.clickCooldownSec = cd.doubleValue
+        }
+        if obj.keys.contains("click_phrases") || obj.keys.contains("clickPhrases") {
+            let raw = obj["click_phrases"] ?? obj["clickPhrases"]
+            if raw == nil || raw is NSNull {
+                patch.clickPhrases = .set(nil)
+            } else if let arr = raw as? [String] {
+                patch.clickPhrases = .set(StageConfig.cleanPhraseList(arr))
+            }
+        }
+        if let rawBotPhrases = (obj["bot_click_phrases"] ?? obj["botClickPhrases"]) as? [String: Any] {
+            var updates: [String: [String]?] = [:]
+            for (rawBot, rawVal) in rawBotPhrases {
+                guard let botId = BotIdNormalizer.normalize(rawBot) else { continue }
+                if rawVal is NSNull {
+                    updates.updateValue(nil, forKey: botId)
+                } else if let arr = rawVal as? [String] {
+                    updates.updateValue(StageConfig.cleanPhraseList(arr), forKey: botId)
+                }
+            }
+            patch.botClickPhrasesUpdates = updates
+        }
         if let trackAll = (obj["track_all_workspaces"] ?? obj["trackAllWorkspaces"]) as? Bool {
             patch.trackAllWorkspaces = trackAll
+        }
+        if let showDiscovered = (obj["show_discovered_bots"] ?? obj["showDiscoveredBots"]) as? Bool {
+            patch.showDiscoveredBots = showDiscovered
+        }
+        if let inset = (obj["bottom_safe_inset"] ?? obj["bottomSafeInset"]) as? NSNumber {
+            patch.bottomSafeInset = inset.doubleValue
+        }
+        if let radius = (obj["roam_radius_pt"] ?? obj["roamRadiusPt"]) as? NSNumber {
+            patch.roamRadiusPt = radius.doubleValue
         }
         return patch
     }
@@ -251,7 +467,10 @@ public struct StageConfigPatch: Sendable {
         }
         if let spriteScale { next.spriteScale = StageConfig.clampScale(spriteScale) }
         if let bubbleDurationSec { next.bubbleDurationSec = StageConfig.clampBubbleDuration(bubbleDurationSec) }
-        if let language { next.language = language }
+        switch languageOverride {
+        case .unchanged: break
+        case .set(let lang): next.languageOverride = lang
+        }
         if let petsDirs { next.petsDirs = petsDirs }
         if let botPetsUpdates {
             for (botId, petOpt) in botPetsUpdates {
@@ -276,7 +495,34 @@ public struct StageConfigPatch: Sendable {
         case .unchanged: break
         case .set(let url): next.ttsStatusUrl = url
         }
+        switch ttsSpeakUrl {
+        case .unchanged: break
+        case .set(let url): next.ttsSpeakUrl = url
+        }
+        switch ttsSpeakCommand {
+        case .unchanged: break
+        case .set(let cmd): next.ttsSpeakCommand = cmd
+        }
+        if let ttsSpeakEnabled { next.ttsSpeakEnabled = ttsSpeakEnabled }
+        if let ttsSpeakEmotion { next.ttsSpeakEmotion = ttsSpeakEmotion }
+        if let clickCooldownSec { next.clickCooldownSec = StageConfig.clampClickCooldown(clickCooldownSec) }
+        switch clickPhrases {
+        case .unchanged: break
+        case .set(let list): next.clickPhrases = StageConfig.cleanPhraseList(list)
+        }
+        if let botClickPhrasesUpdates {
+            for (botId, phrasesOpt) in botClickPhrasesUpdates {
+                if let cleaned = StageConfig.cleanPhraseList(phrasesOpt) {
+                    next.botClickPhrases[botId] = cleaned
+                } else {
+                    next.botClickPhrases.removeValue(forKey: botId)
+                }
+            }
+        }
         if let trackAllWorkspaces { next.trackAllWorkspaces = trackAllWorkspaces }
+        if let showDiscoveredBots { next.showDiscoveredBots = showDiscoveredBots }
+        if let bottomSafeInset { next.bottomSafeInset = StageConfig.clampBottomSafeInset(bottomSafeInset) }
+        if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }
         return next
     }
 }
@@ -312,19 +558,31 @@ public final class ConfigStore: @unchecked Sendable {
     public func save(_ config: StageConfig) {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "enabled": config.enabled,
             "dutyBot": config.dutyBot as Any? ?? NSNull(),
             "spriteScale": config.spriteScale,
             "bubbleDurationSec": config.bubbleDurationSec,
-            "language": config.language.rawValue,
+            "language": config.languageOverride?.rawValue ?? "auto",
             "petsDirs": config.petsDirs,
             "botPets": config.botPets,
             "botColors": config.botColors,
             "statusMessages": config.statusMessages.jsonObject(),
             "ttsStatusUrl": config.ttsStatusUrl as Any? ?? NSNull(),
-            "trackAllWorkspaces": config.trackAllWorkspaces
+            "ttsSpeakUrl": config.ttsSpeakUrl as Any? ?? NSNull(),
+            "ttsSpeakCommand": config.ttsSpeakCommand as Any? ?? NSNull(),
+            "ttsSpeakEnabled": config.ttsSpeakEnabled,
+            "ttsSpeakEmotion": config.ttsSpeakEmotion,
+            "clickCooldownSec": config.clickCooldownSec,
+            "botClickPhrases": config.botClickPhrases,
+            "trackAllWorkspaces": config.trackAllWorkspaces,
+            "showDiscoveredBots": config.showDiscoveredBots,
+            "bottomSafeInset": config.bottomSafeInset,
+            "roamRadiusPt": config.roamRadiusPt
         ]
+        if let phrases = config.clickPhrases {
+            payload["clickPhrases"] = phrases
+        }
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: fileURL, options: .atomic)
         }
