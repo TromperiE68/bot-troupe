@@ -1,5 +1,25 @@
 import Foundation
 
+public enum AppearanceScope: String, Codable, Equatable, Sendable, CaseIterable {
+    case engaged
+    case focused
+    case all
+
+    public init?(fuzzy raw: String?) {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "engaged", "recent", "recent_and_focused", "recent-and-focused":
+            self = .engaged
+        case "focused", "focused_only", "focused-only", "current":
+            self = .focused
+        case "all", "all_activity", "all-activity", "background":
+            self = .all
+        default:
+            return nil
+        }
+    }
+}
+
 public struct StageConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var dutyBot: String?
@@ -22,6 +42,12 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var trackAllWorkspaces: Bool
     /// When `true`, all discovered bots in `~/.orca/bots/*/bot.json` roam on screen as interactive desktop pets.
     public var showDiscoveredBots: Bool
+    /// Controls which bots may appear automatically on stage (`engaged` by default).
+    public var appearanceScope: AppearanceScope
+    /// Rolling engagement window (seconds) for `engaged` scope (default 600s = 10 min).
+    public var engagedWindowSec: Double
+    /// Maximum number of concurrent non-resident pets on stage (default 3).
+    public var maxConcurrentPets: Int
     /// Default bottom safety margin (pt) above Orca's bottom edge so free-roaming pets avoid the chat input box.
     public var bottomSafeInset: Double
     /// Horizontal roam radius (pt) around a user-dropped home anchor.
@@ -55,6 +81,9 @@ public struct StageConfig: Codable, Equatable, Sendable {
         botClickPhrases: [:],
         trackAllWorkspaces: false,
         showDiscoveredBots: false,
+        appearanceScope: .engaged,
+        engagedWindowSec: 600.0,
+        maxConcurrentPets: 3,
         bottomSafeInset: 86.0,
         roamRadiusPt: 75.0
     )
@@ -80,6 +109,9 @@ public struct StageConfig: Codable, Equatable, Sendable {
         botClickPhrases: [String: [String]] = [:],
         trackAllWorkspaces: Bool = false,
         showDiscoveredBots: Bool = false,
+        appearanceScope: AppearanceScope = .engaged,
+        engagedWindowSec: Double = 600.0,
+        maxConcurrentPets: Int = 3,
         bottomSafeInset: Double = 86.0,
         roamRadiusPt: Double = 75.0
     ) {
@@ -133,6 +165,9 @@ public struct StageConfig: Codable, Equatable, Sendable {
 
         self.trackAllWorkspaces = trackAllWorkspaces
         self.showDiscoveredBots = showDiscoveredBots
+        self.appearanceScope = appearanceScope
+        self.engagedWindowSec = Self.clampEngagedWindowSec(engagedWindowSec)
+        self.maxConcurrentPets = Self.clampMaxConcurrentPets(maxConcurrentPets)
         self.bottomSafeInset = Self.clampBottomSafeInset(bottomSafeInset)
         self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
     }
@@ -163,6 +198,14 @@ public struct StageConfig: Codable, Equatable, Sendable {
 
     public static func clampRoamRadius(_ value: Double) -> Double {
         min(max(value, 24.0), 240.0)
+    }
+
+    public static func clampEngagedWindowSec(_ value: Double) -> Double {
+        min(max(value, 30.0), 7200.0)
+    }
+
+    public static func clampMaxConcurrentPets(_ value: Int) -> Int {
+        min(max(value, 1), 20)
     }
 
     public func effectiveTTSStatusURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
@@ -228,6 +271,12 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "trackAllWorkspaces": trackAllWorkspaces,
             "show_discovered_bots": showDiscoveredBots,
             "showDiscoveredBots": showDiscoveredBots,
+            "appearance_scope": appearanceScope.rawValue,
+            "appearanceScope": appearanceScope.rawValue,
+            "engaged_window_sec": engagedWindowSec,
+            "engagedWindowSec": engagedWindowSec,
+            "max_concurrent_pets": maxConcurrentPets,
+            "maxConcurrentPets": maxConcurrentPets,
             "bottom_safe_inset": bottomSafeInset,
             "bottomSafeInset": bottomSafeInset,
             "roam_radius_pt": roamRadiusPt,
@@ -261,6 +310,9 @@ public struct StageConfigPatch: Sendable {
     public var botClickPhrasesUpdates: [String: [String]?]?
     public var trackAllWorkspaces: Bool?
     public var showDiscoveredBots: Bool?
+    public var appearanceScope: AppearanceScope?
+    public var engagedWindowSec: Double?
+    public var maxConcurrentPets: Int?
     public var bottomSafeInset: Double?
     public var roamRadiusPt: Double?
 
@@ -284,6 +336,9 @@ public struct StageConfigPatch: Sendable {
         botClickPhrasesUpdates: [String: [String]?]? = nil,
         trackAllWorkspaces: Bool? = nil,
         showDiscoveredBots: Bool? = nil,
+        appearanceScope: AppearanceScope? = nil,
+        engagedWindowSec: Double? = nil,
+        maxConcurrentPets: Int? = nil,
         bottomSafeInset: Double? = nil,
         roamRadiusPt: Double? = nil
     ) {
@@ -306,6 +361,9 @@ public struct StageConfigPatch: Sendable {
         self.botClickPhrasesUpdates = botClickPhrasesUpdates
         self.trackAllWorkspaces = trackAllWorkspaces
         self.showDiscoveredBots = showDiscoveredBots
+        self.appearanceScope = appearanceScope
+        self.engagedWindowSec = engagedWindowSec
+        self.maxConcurrentPets = maxConcurrentPets
         self.bottomSafeInset = bottomSafeInset
         self.roamRadiusPt = roamRadiusPt
     }
@@ -449,6 +507,16 @@ public struct StageConfigPatch: Sendable {
         if let showDiscovered = (obj["show_discovered_bots"] ?? obj["showDiscoveredBots"]) as? Bool {
             patch.showDiscoveredBots = showDiscovered
         }
+        if let rawScope = (obj["appearance_scope"] ?? obj["appearanceScope"]) as? String,
+           let parsedScope = AppearanceScope(fuzzy: rawScope) {
+            patch.appearanceScope = parsedScope
+        }
+        if let engagedWin = (obj["engaged_window_sec"] ?? obj["engagedWindowSec"]) as? NSNumber {
+            patch.engagedWindowSec = engagedWin.doubleValue
+        }
+        if let maxPets = (obj["max_concurrent_pets"] ?? obj["maxConcurrentPets"]) as? NSNumber {
+            patch.maxConcurrentPets = maxPets.intValue
+        }
         if let inset = (obj["bottom_safe_inset"] ?? obj["bottomSafeInset"]) as? NSNumber {
             patch.bottomSafeInset = inset.doubleValue
         }
@@ -521,6 +589,9 @@ public struct StageConfigPatch: Sendable {
         }
         if let trackAllWorkspaces { next.trackAllWorkspaces = trackAllWorkspaces }
         if let showDiscoveredBots { next.showDiscoveredBots = showDiscoveredBots }
+        if let appearanceScope { next.appearanceScope = appearanceScope }
+        if let engagedWindowSec { next.engagedWindowSec = StageConfig.clampEngagedWindowSec(engagedWindowSec) }
+        if let maxConcurrentPets { next.maxConcurrentPets = StageConfig.clampMaxConcurrentPets(maxConcurrentPets) }
         if let bottomSafeInset { next.bottomSafeInset = StageConfig.clampBottomSafeInset(bottomSafeInset) }
         if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }
         return next
@@ -577,6 +648,9 @@ public final class ConfigStore: @unchecked Sendable {
             "botClickPhrases": config.botClickPhrases,
             "trackAllWorkspaces": config.trackAllWorkspaces,
             "showDiscoveredBots": config.showDiscoveredBots,
+            "appearanceScope": config.appearanceScope.rawValue,
+            "engagedWindowSec": config.engagedWindowSec,
+            "maxConcurrentPets": config.maxConcurrentPets,
             "bottomSafeInset": config.bottomSafeInset,
             "roamRadiusPt": config.roamRadiusPt
         ]

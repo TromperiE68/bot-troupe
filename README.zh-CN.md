@@ -23,7 +23,10 @@
   - `隐藏这只` / `Hide`
   - `重置位置` / `Reset Positions`
   - `关闭` / `Close`（与 Orca 状态栏开关及侧边面板同步，随时可重新开启）
-- **默认按需出场 + 可选常驻**：默认（`showDiscoveredBots: false`）仅在 Bot 干活或说话时从最近窗口边缘慢跑登场；交互（拖拽/点击）期间暂缓退场，并记住拖拽锚点供下次出场复用，全员空闲后干净清场（**~0% CPU 占用**）。如需常驻桌面，可开启 `showDiscoveredBots: true` 或指定 `dutyBot`。
+- **默认按需免打扰出场 + 可选常驻**：
+  - 默认（`showDiscoveredBots: false`、`appearanceScope: "engaged"`）仅在当前聚焦或最近互动过（`engagedWindowSec` 窗口内，默认 `600s` = 10 分钟）的 Bot，以及正在 TTS 播报或手动置顶的 Bot 干活时从最近窗口边缘慢跑登场——避免静默后台巡检、定时任务或未访问工作区刷屏。可随时在侧边面板一键切换 `仅最近互动`（`engaged`）、`仅当前窗口`（`focused`）与 `全部后台`（`all`）。
+  - 严格的生命周期防重放门禁（活跃会话追踪、3 秒启动静默期、终态 outcome 与时间戳新鲜度过滤、`group-*` 群目录过滤，以及 Swift 侧禁止无前置工作态的孤立 `done` 唤出）可防止 Orca 重启或插件重载时出现群宠扎堆弹窗，同时保留真实 `working → done` 的默认完成气泡。
+  - 可配置同屏上限 `maxConcurrentPets`（默认 `3`，开启 `showDiscoveredBots: true` 时不限制），按“当前聚焦 > 正在交互/说话 > 先入场”的优先级防拥挤；交互期间暂缓退场、记住拖拽锚点，全员空闲后干净清场（**~0% CPU 占用**）。如需常驻桌面，可开启 `showDiscoveredBots: true` 或指定 `dutyBot`。
 - **防冻结复古 16-bit 气泡与开放 `/bubble` 接口**：气泡渲染在宠物上方独立的点击穿透浮窗中，支持通过 `POST http://127.0.0.1:19882/bubble` 推送或配置 `ttsStatusUrl` 轮询，并内置**硬超时看门狗（最长 `14s`）**与 TTS 断线自愈，杜绝气泡卡死冻结。
 - **动态 Bot 发现与 `.codex-pet` 自动回退**：
   1. 零硬编码角色列表——自动扫描 `~/.orca/bots/*/bot.json`，并支持按需开启追踪普通代码工作区（`trackAllWorkspaces: true`）。
@@ -114,6 +117,9 @@ cd orca-pet-stage
   "bubbleDurationSec": 7.0,
   "language": "auto",
   "showDiscoveredBots": false,
+  "appearanceScope": "engaged",
+  "engagedWindowSec": 600,
+  "maxConcurrentPets": 3,
   "bottomSafeInset": 86.0,
   "roamRadiusPt": 75.0,
   "petsDirs": [
@@ -150,6 +156,9 @@ cd orca-pet-stage
 | `bubbleDurationSec` | `7.0` | 完成状态气泡显示时长，单位秒（`3.0` – `15.0`）。 |
 | `language` | `"auto"` | 右键菜单、气泡标签与回退文案语言（`"auto"`、`"en"` 或 `"zh"`）。 |
 | `showDiscoveredBots` | `false` | `false` = 默认按需出场（仅活跃或说话中的 Bot 现身）；`true` = 全部已发现 Bot 常驻桌面。 |
+| `appearanceScope` | `"engaged"` | 按需出场过滤范围：`"engaged"`（当前聚焦 + `engagedWindowSec` 内互动过的 Bot）、`"focused"`（仅当前窗口）或 `"all"`（全部后台活动）。 |
+| `engagedWindowSec` | `600` | `appearanceScope: "engaged"` 使用的近期互动时间窗，单位秒（`60` – `7200`）。 |
+| `maxConcurrentPets` | `3` | 同屏活跃桌宠数量上限（`1` – `12`，`showDiscoveredBots: true` 时跳过），按聚焦、交互/说话、先入场排序。 |
 | `bottomSafeInset` | `86.0` | 未固定位置桌宠距 Orca 窗口底边的抬高留白（单位 pt），避免遮挡底部输入框。 |
 | `roamRadiusPt` | `75.0` | 桌宠拖拽落点后的小范围溜达半径（单位 pt）。 |
 | `petsDirs` | `["~/.config/orca-pet-stage/pets"]` | 额外递归扫描（深度 1–2）`pet.json` 的目录列表。 |

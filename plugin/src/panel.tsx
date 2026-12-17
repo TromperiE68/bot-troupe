@@ -19,7 +19,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { StagePanelSnapshot } from './protocol'
+import type { AppearanceScope, StagePanelSnapshot } from './protocol'
 
 const snapshot = atom<StagePanelSnapshot | null>('orcaPetStageSnapshot', null)
 const busy = atom<boolean>(false)
@@ -105,6 +105,20 @@ async function handleShowAllChange(checked: boolean): Promise<void> {
   }
 }
 
+async function handleAppearanceScopeChange(val: string): Promise<void> {
+  const scope: AppearanceScope = val === 'focused' || val === 'all' ? val : 'engaged'
+  set(busy, true)
+  try {
+    const res = await plugin.request('stage.setAppearanceScope', { appearanceScope: scope })
+    set(snapshot, res.snapshot)
+    set(notice, res.message)
+  } catch {
+    set(notice, 'Failed to update appearance scope')
+  } finally {
+    set(busy, false)
+  }
+}
+
 async function handleBotPetChange(botId: string, val: string): Promise<void> {
   const petId: string | null = val === '__auto__' ? null : val
   set(busy, true)
@@ -171,6 +185,11 @@ export default function PetStagePanel() {
   }
 
   const zh = state.language === 'zh'
+  const scopeOptions = [
+    { value: 'engaged', label: zh ? '仅最近互动' : 'Recent & Focused' },
+    { value: 'focused', label: zh ? '仅当前窗口' : 'Focused Only' },
+    { value: 'all', label: zh ? '全部后台' : 'All Activity' }
+  ]
   const petOptions = [
     { value: '__auto__', label: zh ? '自动匹配' : 'Auto' },
     ...state.discoveredPets.map((pet) => ({
@@ -215,6 +234,16 @@ export default function PetStagePanel() {
             checked={state.enabled}
             disabled={isBusy || !state.stageOnline}
             onChange={handleToggle}
+          />
+
+          <Select
+            label={zh ? '出场范围' : 'Appearance scope'}
+            value={state.appearanceScope}
+            options={scopeOptions}
+            disabled={isBusy || !state.stageOnline}
+            onChange={(val) => {
+              void handleAppearanceScopeChange(val)
+            }}
           />
 
           <Switch

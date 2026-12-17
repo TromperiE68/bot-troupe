@@ -1,5 +1,8 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  AppearanceScope,
   DiscoveredBot,
   DiscoveredPet,
   StageActionResult,
@@ -11,8 +14,34 @@ const STAGE_BASE_URL = (process.env.ORCA_PET_STAGE_URL || 'http://127.0.0.1:1988
 const HTTP_TIMEOUT_MS = 1000
 const RECONCILE_POLL_MS = 10000
 const STATUS_POLL_MS = 2000
+const STARTUP_GRACE_MS = 3000
+const STALE_DONE_THRESHOLD_MS = 60_000
+const DEFAULT_ENGAGED_WINDOW_SEC = 600
+const DEFAULT_MAX_CONCURRENT_PETS = 3
 
 const GENERIC_BOT_PATH_RE = /[\\/]\.orca[\\/]bots[\\/]([^\\/]+)(?:[\\/]|$)/i
+const IGNORED_DONE_OUTCOMES = new Set(['cancellation', 'interruption', 'superseded', 'unconfirmed'])
+
+let clockFn: () => number = () => Date.now()
+
+export function setClockForTesting(fn: (() => number) | null): void {
+  clockFn = fn ?? (() => Date.now())
+}
+
+function currentTimeMs(): number {
+  return clockFn()
+}
+
+export function normalizeAppearanceScope(raw: string | null | undefined): AppearanceScope {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (lower === 'focused' || lower === 'focused_only' || lower === 'focused-only') {
+    return 'focused'
+  }
+  if (lower === 'all' || lower === 'all_activity' || lower === 'all-activity') {
+    return 'all'
+  }
+  return 'engaged'
+}
 
 type EffectiveBotState = 'working' | 'waiting' | 'failed' | 'done' | 'idle'
 
@@ -44,6 +73,14 @@ interface StageStateResponse {
   tts_configured?: boolean
   tts_online?: boolean
   tts_speak_configured?: boolean
+  tts_playing?: boolean
+  tts_current?: {
+    bot?: string
+    is_playing?: boolean
+  } | null
+  appearance_scope?: string
+  engaged_window_sec?: number
+  max_concurrent_pets?: number
   config?: {
     enabled?: boolean
     duty_bot?: string | null
@@ -57,6 +94,12 @@ interface StageStateResponse {
     trackAllWorkspaces?: boolean
     show_discovered_bots?: boolean
     showDiscoveredBots?: boolean
+    appearance_scope?: string
+    appearanceScope?: string
+    engaged_window_sec?: number
+    engagedWindowSec?: number
+    max_concurrent_pets?: number
+    maxConcurrentPets?: number
   }
   discovered_bots?: Array<{
     id?: string
@@ -126,6 +169,13 @@ export function extractBotFromWorkspace(
   if (botMatch) {
     const botId = normalizeBotId(botMatch[1])
     if (!botId) return null
+    // Exclude Orca bot-group directories (e.g. ~/.orca/bots/group-*) which are not individual bots.
+    if (botId.startsWith('group-')) return null
+    // When the matched directory exists locally, require a valid bot.json so helper/asset folders are skipped.
+    const botRootDir = pathStr.slice(0, botMatch.index + botMatch[0].length).replace(/[\\/]+$/, '')
+    if (botRootDir && existsSync(botRootDir) && !existsSync(join(botRootDir, 'bot.json'))) {
+      return null
+    }
     const rawName = (ws.name ?? '').trim()
     const displayName = rawName && rawName.toLowerCase() !== botId ? rawName : prettifyBotName(botId)
     return { botId, displayName, isOrcaBot: true }
@@ -204,17 +254,64 @@ async function fetchStageJson<T>(
   }
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   cleanup()
 
   const workspaceBotMap = new Map<string, WorkspaceBotIdentity>()
   const botDisplayNames = new Map<string, string>()
   const botSessions = new Map<string, Map<string, SessionStateRecord>>()
+  const lastEngagedAt = new Map<string, number>()
+  const emittedActiveBots = new Set<string>()
+  const activatedAt = currentTimeMs()
   let workspaceMapLoaded = false
   let trackAllWorkspaces = process.env.ORCA_PET_STAGE_TRACK_ALL === '1'
+  let showDiscoveredBots = false
+  let dutyBot: string | null = null
+  let activeTtsBot: string | null = null
+  let appearanceScope: AppearanceScope = 'engaged'
+  let engagedWindowSec = DEFAULT_ENGAGED_WINDOW_SEC
+  let maxConcurrentPets = DEFAULT_MAX_CONCURRENT_PETS
   let focusedBot: string | null = null
   let lastSnapshot: StagePanelSnapshot = buildOfflineSnapshot(null)
   let disposed = false
+
+  function markBotEngaged(botId: string | null, nowMs: number = currentTimeMs()): void {
+    if (!botId) return
+    lastEngagedAt.set(botId, nowMs)
+  }
+
+  function isBotEligibleForScope(botId: string, nowMs: number = currentTimeMs()): boolean {
+    if (showDiscoveredBots) return true
+    if (dutyBot && botId === dutyBot) return true
+    if (activeTtsBot && botId === activeTtsBot) return true
+    if (appearanceScope === 'all') return true
+    if (focusedBot && botId === focusedBot) return true
+    if (appearanceScope === 'engaged') {
+      const engagedAt = lastEngagedAt.get(botId)
+      if (engagedAt !== undefined && nowMs - engagedAt <= engagedWindowSec * 1000) {
+        return true
+      }
+    }
+    return false
+  }
+
+  async function dismissIneligibleBots(nowMs: number = currentTimeMs()): Promise<void> {
+    for (const botId of Array.from(emittedActiveBots)) {
+      if (!isBotEligibleForScope(botId, nowMs)) {
+        emittedActiveBots.delete(botId)
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot: botId,
+            displayName: botDisplayNames.get(botId) ?? prettifyBotName(botId),
+            state: 'idle',
+            timestamp: nowMs / 1000
+          }
+        })
+      }
+    }
+  }
 
   function buildOfflineSnapshot(focused: string | null): StagePanelSnapshot {
     return {
@@ -222,12 +319,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       visible: false,
       visibilityReason: 'stage_offline',
       enabled: true,
-      dutyBot: null,
+      dutyBot,
       spriteScale: 1.0,
       bubbleDurationSec: 7.0,
       language: 'en',
       trackAllWorkspaces,
-      showDiscoveredBots: false,
+      showDiscoveredBots,
+      appearanceScope,
+      engagedWindowSec,
+      maxConcurrentPets,
       discoveredPetsCount: 0,
       usingProceduralFallback: true,
       ttsConfigured: false,
@@ -249,7 +349,18 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const cfg = stateJson.config
     const enabled = cfg?.enabled ?? true
-    const dutyBot = normalizeBotId(cfg?.dutyBot ?? cfg?.duty_bot ?? null)
+    dutyBot = normalizeBotId(cfg?.dutyBot ?? cfg?.duty_bot ?? null)
+    showDiscoveredBots = Boolean(cfg?.showDiscoveredBots ?? cfg?.show_discovered_bots ?? showDiscoveredBots)
+    appearanceScope = normalizeAppearanceScope(
+      cfg?.appearanceScope ?? cfg?.appearance_scope ?? stateJson.appearance_scope ?? appearanceScope
+    )
+    engagedWindowSec = Number(
+      cfg?.engagedWindowSec ?? cfg?.engaged_window_sec ?? stateJson.engaged_window_sec ?? engagedWindowSec
+    )
+    maxConcurrentPets = Number(
+      cfg?.maxConcurrentPets ?? cfg?.max_concurrent_pets ?? stateJson.max_concurrent_pets ?? maxConcurrentPets
+    )
+    activeTtsBot = stateJson.tts_playing ? normalizeBotId(stateJson.tts_current?.bot) : null
     const nextTrackAll = Boolean(cfg?.trackAllWorkspaces ?? cfg?.track_all_workspaces ?? trackAllWorkspaces)
     if (nextTrackAll !== trackAllWorkspaces) {
       trackAllWorkspaces = nextTrackAll
@@ -341,7 +452,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       bubbleDurationSec: Number(cfg?.bubbleDurationSec ?? cfg?.bubble_duration_sec ?? 7.0),
       language: cfg?.language === 'zh' ? 'zh' : 'en',
       trackAllWorkspaces,
-      showDiscoveredBots: Boolean(cfg?.showDiscoveredBots ?? cfg?.show_discovered_bots ?? false),
+      showDiscoveredBots,
+      appearanceScope,
+      engagedWindowSec,
+      maxConcurrentPets,
       discoveredPetsCount,
       usingProceduralFallback: Boolean(stateJson.using_procedural_fallback ?? discoveredPetsCount === 0),
       ttsConfigured: Boolean(stateJson.tts_configured),
@@ -471,9 +585,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const now = Date.now()
+    const now = currentTimeMs()
     for (const [botId, group] of groupedWorkspaces.entries()) {
       const sessions = new Map<string, SessionStateRecord>()
+      let hadQueryError = false
       for (const wsId of group.wsIds) {
         try {
           const res = await orca.host.call('agents.list', { workspaceId: wsId })
@@ -493,18 +608,45 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           }
         } catch {
-          // Ignore individual workspace errors.
+          hadQueryError = true
         }
       }
-      botSessions.set(botId, sessions)
-      const agg = aggregateBotSessions(sessions)
-      if (agg.state !== 'idle') {
+      // Preserve previously known active sessions if agents.list transiently failed,
+      // and preserve any newer live events that arrived while agents.list was in flight.
+      const prevSessions = botSessions.get(botId)
+      const effectiveSessions = hadQueryError ? new Map(prevSessions ?? sessions) : sessions
+      if (!hadQueryError && prevSessions) {
+        for (const [key, rec] of prevSessions.entries()) {
+          if (rec.updatedAt >= now && !effectiveSessions.has(key)) {
+            effectiveSessions.set(key, rec)
+          }
+        }
+      }
+      botSessions.set(botId, effectiveSessions)
+      const agg = aggregateBotSessions(effectiveSessions)
+      const eligible = isBotEligibleForScope(botId, now)
+      if (agg.state !== 'idle' && eligible) {
+        emittedActiveBots.add(botId)
         syncEntries.push({
           bot: botId,
           displayName: group.displayName,
           state: agg.state,
           message: agg.message
         })
+      } else if (!eligible && emittedActiveBots.has(botId)) {
+        emittedActiveBots.delete(botId)
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot: botId,
+            displayName: group.displayName,
+            state: 'idle',
+            timestamp: now / 1000
+          }
+        })
+      } else if (agg.state === 'idle') {
+        emittedActiveBots.delete(botId)
       }
     }
 
@@ -638,6 +780,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       method: 'POST',
       body: { showDiscoveredBots: nextVal }
     })
+    showDiscoveredBots = nextVal
+    if (!nextVal) {
+      await dismissIneligibleBots()
+    }
     const snapshot = await refreshSnapshot(true)
     const zh = snapshot.language === 'zh'
     const ok = Boolean(res?.ok)
@@ -648,6 +794,31 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? (zh ? '已开启全员常驻' : 'Keep all on stage enabled')
           : (zh ? '已改为按需出场' : 'On-demand appearance enabled')
         : (zh ? '更新失败' : 'Update failed'),
+      snapshot
+    }
+  }
+
+  async function setAppearanceScope(nextScopeRaw: AppearanceScope): Promise<StageActionResult> {
+    const nextScope = normalizeAppearanceScope(nextScopeRaw)
+    const res = await fetchStageJson<{ ok?: boolean }>('/config', {
+      method: 'POST',
+      body: { appearanceScope: nextScope }
+    })
+    appearanceScope = nextScope
+    await dismissIneligibleBots()
+    await reconcileAllBots()
+    const snapshot = await refreshSnapshot(true)
+    const zh = snapshot.language === 'zh'
+    const ok = Boolean(res?.ok)
+    const label =
+      nextScope === 'engaged'
+        ? (zh ? '仅最近互动' : 'Recent & Focused')
+        : nextScope === 'focused'
+          ? (zh ? '仅当前窗口' : 'Focused Only')
+          : (zh ? '全部后台' : 'All Activity')
+    return {
+      ok,
+      message: ok ? (zh ? `出场范围：${label}` : `Scope: ${label}`) : (zh ? '更新失败' : 'Update failed'),
       snapshot
     }
   }
@@ -726,6 +897,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('stage.setBotPet', async (input) => setBotPet(input.botId, input.petId))
   orca.panels.handle('stage.setTrackAllWorkspaces', async (input) => setTrackAllWorkspaces(Boolean(input.trackAllWorkspaces)))
   orca.panels.handle('stage.setShowDiscoveredBots', async (input) => setShowDiscoveredBots(Boolean(input.showDiscoveredBots)))
+  orca.panels.handle('stage.setAppearanceScope', async (input) => setAppearanceScope(input.appearanceScope))
   orca.panels.handle('stage.demo', async () => runDemo())
   orca.panels.handle('stage.clear', async () => clearStage())
   orca.panels.handle('stage.reload', async () => reloadStageAssets())
@@ -733,8 +905,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Events
   const subWorkspace = orca.events.on('workspace.changed', async ({ context }) => {
     if (disposed) return
+    const nowMs = currentTimeMs()
+    const prevFocused = focusedBot
+    if (prevFocused) {
+      markBotEngaged(prevFocused, nowMs)
+    }
     const identity = await resolveIdentityForWorkspaceId(context?.workspaceId)
     focusedBot = identity?.botId ?? null
+    if (focusedBot) {
+      markBotEngaged(focusedBot, nowMs)
+    }
     await fetchStageJson('/event', {
       method: 'POST',
       body: {
@@ -744,6 +924,25 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspace_id: context?.workspaceId ?? null
       }
     })
+    if (appearanceScope === 'focused') {
+      await dismissIneligibleBots(nowMs)
+    }
+    if (focusedBot) {
+      const agg = aggregateBotSessions(botSessions.get(focusedBot))
+      if (agg.state === 'working' || agg.state === 'waiting') {
+        emittedActiveBots.add(focusedBot)
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot: focusedBot,
+            displayName: identity?.displayName ?? botDisplayNames.get(focusedBot) ?? prettifyBotName(focusedBot),
+            state: agg.state,
+            timestamp: nowMs / 1000
+          }
+        })
+      }
+    }
     await refreshSnapshot(true)
   })
   activeDisposables.push(subWorkspace)
@@ -770,55 +969,121 @@ export default function activate(orca: OrcaWorkerApi): void {
     const displayName = identity.displayName
     const sessionKey = payload.sessionId || payload.terminalId || payload.paneKey || 'default'
     const sessions = getOrCreateSessions(bot)
-    const now = payload.receivedAt || Date.now()
+    const wallNow = currentTimeMs()
+    const eventNow = payload.receivedAt || wallNow
     const outcome = payload.mainAgent?.outcome
+    const stateStartedAt = payload.mainAgent?.stateStartedAt
+    const inStartupGrace = wallNow - activatedAt < STARTUP_GRACE_MS
+    const isStaleDone =
+      typeof stateStartedAt === 'number' &&
+      Number.isFinite(stateStartedAt) &&
+      eventNow - stateStartedAt > STALE_DONE_THRESHOLD_MS
 
-    let incoming: EffectiveBotState
-    if (payload.state === 'working') {
-      incoming = 'working'
-    } else if (payload.state === 'waiting' || payload.state === 'blocked') {
-      incoming = 'waiting'
-    } else if (payload.state === 'done' && outcome === 'failure') {
-      incoming = 'failed'
-    } else {
-      incoming = 'done'
+    if (focusedBot === bot) {
+      markBotEngaged(bot, wallNow)
+    }
+    const eligible = isBotEligibleForScope(bot, wallNow)
+    const hadSession = sessions.has(sessionKey)
+
+    if (payload.state === 'working' || payload.state === 'waiting' || payload.state === 'blocked') {
+      const incoming: EffectiveBotState = payload.state === 'working' ? 'working' : 'waiting'
+      sessions.set(sessionKey, { state: incoming, updatedAt: eventNow })
+      if (eligible) {
+        const agg = aggregateBotSessions(sessions)
+        emittedActiveBots.add(bot)
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot,
+            displayName,
+            session_id: payload.sessionId ?? null,
+            state: agg.state,
+            timestamp: eventNow / 1000
+          }
+        })
+        await refreshSnapshot(true)
+      }
+      return
     }
 
-    const hadSession = sessions.has(sessionKey)
-    if (incoming === 'working' || incoming === 'waiting') {
-      sessions.set(sessionKey, { state: incoming, updatedAt: now })
-      const agg = aggregateBotSessions(sessions)
-      await fetchStageJson('/event', {
-        method: 'POST',
-        body: {
-          type: 'agent.status',
-          bot,
-          displayName,
-          session_id: payload.sessionId ?? null,
-          state: agg.state,
-          timestamp: now / 1000
+    // Terminal / non-active transitions (`done` with success/failure/cancelled/etc.)
+    sessions.delete(sessionKey)
+    const agg = aggregateBotSessions(sessions)
+
+    if (outcome === 'failure') {
+      const allowFailed = hadSession && !inStartupGrace && !isStaleDone && (eligible || emittedActiveBots.has(bot))
+      if (allowFailed) {
+        const stateToEmit = agg.state === 'working' ? 'working' : 'failed'
+        if (stateToEmit !== 'working') {
+          emittedActiveBots.delete(bot)
         }
-      })
-    } else if (incoming === 'failed') {
-      sessions.delete(sessionKey)
-      const agg = aggregateBotSessions(sessions)
-      const stateToEmit = agg.state === 'working' ? 'working' : 'failed'
-      await fetchStageJson('/event', {
-        method: 'POST',
-        body: {
-          type: 'agent.status',
-          bot,
-          displayName,
-          session_id: payload.sessionId ?? null,
-          state: stateToEmit,
-          outcome: 'failure',
-          timestamp: now / 1000
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot,
+            displayName,
+            session_id: payload.sessionId ?? null,
+            state: stateToEmit,
+            outcome: 'failure',
+            timestamp: eventNow / 1000
+          }
+        })
+        await refreshSnapshot(true)
+      } else if (hadSession && emittedActiveBots.has(bot)) {
+        if (agg.state === 'idle') {
+          emittedActiveBots.delete(bot)
         }
-      })
-    } else {
-      sessions.delete(sessionKey)
-      const agg = aggregateBotSessions(sessions)
-      if (agg.state === 'idle') {
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot,
+            displayName,
+            session_id: payload.sessionId ?? null,
+            state: agg.state,
+            timestamp: eventNow / 1000
+          }
+        })
+        await refreshSnapshot(true)
+      }
+      return
+    }
+
+    // Explicitly ignore non-success terminal outcomes (cancellation/interruption/superseded/unconfirmed)
+    if (outcome && IGNORED_DONE_OUTCOMES.has(outcome)) {
+      if (hadSession && emittedActiveBots.has(bot)) {
+        if (agg.state === 'idle') {
+          emittedActiveBots.delete(bot)
+        }
+        await fetchStageJson('/event', {
+          method: 'POST',
+          body: {
+            type: 'agent.status',
+            bot,
+            displayName,
+            session_id: payload.sessionId ?? null,
+            state: agg.state,
+            timestamp: eventNow / 1000
+          }
+        })
+        await refreshSnapshot(true)
+      }
+      return
+    }
+
+    // Strict lifecycle gate for normal `done`:
+    // Must have observed this session active, past startup grace period, with fresh timestamp, and eligible.
+    const allowDone =
+      hadSession &&
+      !inStartupGrace &&
+      !isStaleDone &&
+      (eligible || emittedActiveBots.has(bot))
+
+    if (agg.state === 'idle') {
+      if (allowDone) {
+        emittedActiveBots.delete(bot)
         await fetchStageJson('/event', {
           method: 'POST',
           body: {
@@ -828,10 +1093,12 @@ export default function activate(orca: OrcaWorkerApi): void {
             session_id: payload.sessionId ?? null,
             state: 'done',
             outcome: outcome ?? 'success',
-            timestamp: now / 1000
+            timestamp: eventNow / 1000
           }
         })
-      } else if (hadSession) {
+        await refreshSnapshot(true)
+      } else if (hadSession && emittedActiveBots.has(bot)) {
+        emittedActiveBots.delete(bot)
         await fetchStageJson('/event', {
           method: 'POST',
           body: {
@@ -839,31 +1106,44 @@ export default function activate(orca: OrcaWorkerApi): void {
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
-            state: agg.state,
-            timestamp: now / 1000
+            state: 'idle',
+            timestamp: eventNow / 1000
           }
         })
+        await refreshSnapshot(true)
       }
+    } else if (hadSession && (eligible || emittedActiveBots.has(bot))) {
+      await fetchStageJson('/event', {
+        method: 'POST',
+        body: {
+          type: 'agent.status',
+          bot,
+          displayName,
+          session_id: payload.sessionId ?? null,
+          state: agg.state,
+          timestamp: eventNow / 1000
+        }
+      })
+      await refreshSnapshot(true)
     }
-
-    await refreshSnapshot(true)
   })
   activeDisposables.push(subAgent)
 
-  // Initial sync on activation
-  void (async () => {
-    await refreshSnapshot(false)
-    await refreshWorkspaceMap()
-    try {
-      const ctx = await orca.host.call('workspace.readContext')
-      const identity = await resolveIdentityForWorkspaceId(ctx?.workspaceId)
-      focusedBot = identity?.botId ?? null
-    } catch {
-      // Ignore.
+  // Initial sync on activation (awaited so config, focused bot, and initial reconcile are ready)
+  await refreshSnapshot(false)
+  await refreshWorkspaceMap()
+  try {
+    const ctx = await orca.host.call('workspace.readContext')
+    const identity = await resolveIdentityForWorkspaceId(ctx?.workspaceId)
+    focusedBot = identity?.botId ?? null
+    if (focusedBot) {
+      markBotEngaged(focusedBot, currentTimeMs())
     }
-    await reconcileAllBots()
-    await refreshSnapshot(true)
-  })()
+  } catch {
+    // Ignore.
+  }
+  await reconcileAllBots()
+  await refreshSnapshot(true)
 
   // Periodic 2s status bar & panel sync (immediately reflects right-click Close / Hide / Reset)
   statusTimer = setInterval(() => {

@@ -23,7 +23,10 @@ Works out of the box with **zero external assets** (built-in procedural 16-bit p
   - `Hide` / `隐藏这只`
   - `Reset Positions` / `重置位置`
   - `Close` / `关闭` (syncs with Orca's status bar toggle & side panel so you can reopen anytime)
-- **On-Demand Appearance by Default (+ Optional Always-On)**: By default (`showDiscoveredBots: false`), only active or speaking bots jog in from the nearest window edge, defer exit while you are dragging or clicking them, remember their dropped anchors across reappearances, and clear cleanly when idle (**~0% CPU**). Enable `showDiscoveredBots: true` (or set `dutyBot`) if you prefer pets to stay on screen continuously.
+- **On-Demand, Noise-Free Appearance (+ Optional Always-On)**:
+  - By default (`showDiscoveredBots: false`, `appearanceScope: "engaged"`), only bots you are actively focusing or interacted with recently (within `engagedWindowSec`, default `600s` = 10 min), plus any bot currently speaking via TTS or explicitly pinned, jog in from the nearest window edge—keeping silent background maintenance, cron patrols, and unvisited handoffs from flooding the screen. Switch anytime in the side panel between `Recent & Focused`, `Focused Only`, and `All Activity`.
+  - Strict lifecycle replay guards (active session tracking, 3s startup grace period, terminal outcome & timestamp freshness filtering, `group-*` directory filtering, and Swift-side no-phantom-`done` summon) prevent burst popups during Orca restarts or plugin reloads while preserving default completion bubbles for real `working → done` transitions.
+  - Configurable `maxConcurrentPets` (default `3`, bypassed when `showDiscoveredBots: true`) caps on-stage congestion while prioritizing the focused bot, dragging/speaking bots, and earlier entrants. Pets defer exit while you interact with them, remember dropped anchors across reappearances, and clear cleanly when idle (**~0% CPU**). Enable `showDiscoveredBots: true` (or set `dutyBot`) if you prefer pets to stay on screen continuously.
 - **Watchdog-Protected 16-bit Speech Clouds & Open `/bubble` API**: Retro speech bubbles render in independent click-through floating panels above each pet, accept external pushes via `POST http://127.0.0.1:19882/bubble` or optional `ttsStatusUrl` polling, and enforce a **hard TTL watchdog (`14s` max)** plus immediate TTS-offline self-healing so bubbles never freeze.
 - **Dynamic Bot Discovery & Automatic `.codex-pet` Fallback**:
   1. Zero hardcoded character lists—automatically scans `~/.orca/bots/*/bot.json` and optionally tracks regular code workspaces (`trackAllWorkspaces: true`).
@@ -114,6 +117,9 @@ All fields are optional and hot-reloadable via `POST /config`:
   "bubbleDurationSec": 7.0,
   "language": "auto",
   "showDiscoveredBots": false,
+  "appearanceScope": "engaged",
+  "engagedWindowSec": 600,
+  "maxConcurrentPets": 3,
   "bottomSafeInset": 86.0,
   "roamRadiusPt": 75.0,
   "petsDirs": [
@@ -150,6 +156,9 @@ All fields are optional and hot-reloadable via `POST /config`:
 | `bubbleDurationSec` | `7.0` | Completion speech bubble display duration in seconds (`3.0` – `15.0`). |
 | `language` | `"auto"` | UI menu, bubble tags & fallback messages (`"auto"`, `"en"`, or `"zh"`). |
 | `showDiscoveredBots` | `false` | `false` = on-demand appearance (only active/speaking bots appear); `true` = keep all discovered bots on screen. |
+| `appearanceScope` | `"engaged"` | On-demand event filter: `"engaged"` (focused + recently interacted bots within `engagedWindowSec`), `"focused"` (focused workspace only), or `"all"` (all background bot activity). |
+| `engagedWindowSec` | `600` | Engagement recency window in seconds (`60` – `7200`) used when `appearanceScope` is `"engaged"`. |
+| `maxConcurrentPets` | `3` | Maximum active pets shown concurrently (`1` – `12`, bypassed when `showDiscoveredBots: true`); prioritizes focused, dragging/speaking, and earlier entrants. |
 | `bottomSafeInset` | `86.0` | Vertical clearance above Orca's bottom edge (in pt) for unanchored pets so they avoid the chat input area. |
 | `roamRadiusPt` | `75.0` | Local home patrol radius (in pt) around a pet's dragged-and-dropped anchor. |
 | `petsDirs` | `["~/.config/orca-pet-stage/pets"]` | Extra directories scanned recursively (depth 1–2) for `pet.json`. |

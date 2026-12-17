@@ -1,3 +1,5 @@
+export type AppearanceScope = 'engaged' | 'focused' | 'all'
+
 export interface DiscoveredBot {
   id: string
   displayName: string
@@ -40,6 +42,9 @@ export interface StagePanelSnapshot {
   language: 'en' | 'zh'
   trackAllWorkspaces: boolean
   showDiscoveredBots: boolean
+  appearanceScope: AppearanceScope
+  engagedWindowSec: number
+  maxConcurrentPets: number
   discoveredPetsCount: number
   usingProceduralFallback: boolean
   ttsConfigured: boolean
@@ -68,6 +73,7 @@ declare module 'orca' {
     'stage.setBotPet': { input: { botId: string; petId: string | null }; output: StageActionResult }
     'stage.setTrackAllWorkspaces': { input: { trackAllWorkspaces: boolean }; output: StageActionResult }
     'stage.setShowDiscoveredBots': { input: { showDiscoveredBots: boolean }; output: StageActionResult }
+    'stage.setAppearanceScope': { input: { appearanceScope: AppearanceScope }; output: StageActionResult }
     'stage.demo': { output: StageActionResult }
     'stage.clear': { output: StageActionResult }
     'stage.reload': { output: StageActionResult }
