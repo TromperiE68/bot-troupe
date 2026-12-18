@@ -24,7 +24,7 @@
   - `重置位置` / `Reset Positions`
   - `关闭` / `Close`（与 Orca 状态栏开关及侧边面板同步，随时可重新开启）
 - **默认按需免打扰出场 + 可选常驻**：
-  - 默认（`showDiscoveredBots: false`、`appearanceScope: "engaged"`）仅在当前聚焦或最近互动过（`engagedWindowSec` 窗口内，默认 `600s` = 10 分钟）的 Bot，以及正在 TTS 播报或手动置顶的 Bot 干活时从最近窗口边缘慢跑登场——避免静默后台巡检、定时任务或未访问工作区刷屏。可随时在侧边面板一键切换 `仅最近互动`（`engaged`）、`仅当前窗口`（`focused`）与 `全部后台`（`all`）。
+  - 默认（`showDiscoveredBots: false`、`appearanceScope: "engaged"`）仅允许当前聚焦、最近互动过（`engagedWindowSec` 窗口内，默认 `600s` = 10 分钟）或显式置顶（`dutyBot`）的 Bot 从最近窗口边缘慢跑登场——该作用域会统一覆盖 Agent 事件、TTS 轮询、外部 `/bubble` 推送与启动同步，避免静默后台巡检、定时任务或未访问工作区刷屏。可随时在侧边面板一键切换 `仅最近互动`（`engaged`）、`仅当前窗口`（`focused`）与 `全部后台`（`all`）。
   - 严格的生命周期防重放门禁（活跃会话追踪、3 秒启动静默期、终态 outcome 与时间戳新鲜度过滤、`group-*` 群目录过滤，以及 Swift 侧禁止无前置工作态的孤立 `done` 唤出）可防止 Orca 重启或插件重载时出现群宠扎堆弹窗，同时保留真实 `working → done` 的默认完成气泡。
   - 可配置同屏上限 `maxConcurrentPets`（默认 `3`，开启 `showDiscoveredBots: true` 时不限制），按“当前聚焦 > 正在交互/说话 > 先入场”的优先级防拥挤；交互期间暂缓退场、记住拖拽锚点，全员空闲后干净清场（**~0% CPU 占用**）。如需常驻桌面，可开启 `showDiscoveredBots: true` 或指定 `dutyBot`。
 - **防冻结复古 16-bit 气泡与开放 `/bubble` 接口**：气泡渲染在宠物上方独立的点击穿透浮窗中，支持通过 `POST http://127.0.0.1:19882/bubble` 推送或配置 `ttsStatusUrl` 轮询，并内置**硬超时看门狗（最长 `14s`）**与 TTS 断线自愈，杜绝气泡卡死冻结。

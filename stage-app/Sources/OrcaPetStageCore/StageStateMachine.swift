@@ -236,6 +236,8 @@ public final class StageStateMachine: @unchecked Sendable {
     public let clickCooldownGate: ClickCooldownGate
     public let clickPhraseBank: ClickPhraseBank
     public private(set) var focusedBot: String?
+    public private(set) var engagedAtByBot: [String: Double] = [:]
+    private var hasScopeContext: Bool = false
 
     private let stateStore: PetStateStore?
     private var frameDurationsProvider: (String, PetAnimationName) -> [Double]
@@ -384,6 +386,9 @@ public final class StageStateMachine: @unchecked Sendable {
         }
 
         reconcileResidentAndDutyBots(now: now)
+        if !next.showDiscoveredBots && hasScopeContext {
+            dismissIneligibleBots(now: now)
+        }
         enforceConcurrencyCap(now: now)
         reclampAllSlots()
     }
@@ -399,13 +404,73 @@ public final class StageStateMachine: @unchecked Sendable {
         reconcileResidentAndDutyBots(now: now)
     }
 
-    public func handleWorkspaceChanged(bot rawBotId: String?, displayName: String? = nil) {
-        guard let botId = BotIdNormalizer.normalize(rawBotId) else {
-            focusedBot = nil
-            return
+    public func isBotEligibleForScope(_ rawBotId: String, now: Double) -> Bool {
+        guard let botId = BotIdNormalizer.normalize(rawBotId) else { return false }
+        if config.showDiscoveredBots { return true }
+        if config.dutyBot == botId { return true }
+        switch config.appearanceScope {
+        case .all:
+            return true
+        case .focused:
+            return focusedBot == botId
+        case .engaged:
+            if focusedBot == botId { return true }
+            if let engagedAt = engagedAtByBot[botId], now - engagedAt <= config.engagedWindowSec {
+                return true
+            }
+            return false
         }
-        registry.registerRuntimeBot(id: botId, displayName: displayName)
-        focusedBot = botId
+    }
+
+    public func activeEngagedBotIds(now: Double) -> [String] {
+        var ids = Set<String>()
+        if let focusedBot {
+            ids.insert(focusedBot)
+        }
+        for (botId, engagedAt) in engagedAtByBot where now - engagedAt <= config.engagedWindowSec {
+            ids.insert(botId)
+        }
+        return ids.sorted()
+    }
+
+    private func pruneExpiredEngagements(now: Double) {
+        let window = config.engagedWindowSec
+        engagedAtByBot = engagedAtByBot.filter { now - $0.value <= window }
+    }
+
+    private func dismissIneligibleBots(now: Double) {
+        guard !config.showDiscoveredBots, config.appearanceScope != .all else { return }
+        for (botId, state) in bots {
+            if state.isSimulated || state.isResident || state.phase == .leaving { continue }
+            if config.dutyBot == botId { continue }
+            if !isBotEligibleForScope(botId, now: now) {
+                beginLeaving(for: botId, now: now)
+            }
+        }
+    }
+
+    public func handleWorkspaceChanged(
+        bot rawBotId: String?,
+        displayName: String? = nil,
+        now: Double = Date().timeIntervalSince1970
+    ) {
+        hasScopeContext = true
+        let nextBot = BotIdNormalizer.normalize(rawBotId)
+        let changed = (nextBot != focusedBot)
+        if changed, let prev = focusedBot {
+            engagedAtByBot[prev] = now
+        }
+        focusedBot = nextBot
+        if let nextBot {
+            registry.registerRuntimeBot(id: nextBot, displayName: displayName)
+            if changed || engagedAtByBot[nextBot] == nil {
+                engagedAtByBot[nextBot] = now
+            }
+        }
+        pruneExpiredEngagements(now: now)
+        if config.appearanceScope == .focused {
+            dismissIneligibleBots(now: now)
+        }
     }
 
     @discardableResult
@@ -431,9 +496,16 @@ public final class StageStateMachine: @unchecked Sendable {
             effectiveState = state
         }
 
-        // Strict lifecycle gate: never summon an absent/idle bot from a standalone `.done` event.
-        if effectiveState == .done && !isSimulated {
+        // Strict lifecycle gate: never summon an absent/idle bot from standalone `.done` or `.failed` events.
+        if (effectiveState == .done || effectiveState == .failed) && !isSimulated {
             guard let existing = bots[botId], Self.isActiveWorkPhase(existing.phase) else {
+                return botId
+            }
+        }
+
+        // Defense-in-depth scope gate when workspace focus/engagement context is synchronized.
+        if hasScopeContext && !isSimulated && effectiveState != .idle && bots[botId] == nil {
+            if !isBotEligibleForScope(botId, now: now) {
                 return botId
             }
         }
@@ -474,11 +546,50 @@ public final class StageStateMachine: @unchecked Sendable {
     public func handleSync(
         entries: [(bot: String, displayName: String?, state: AgentEventState, message: String?)],
         focusedBot rawFocused: String? = nil,
+        focusedBotProvided: Bool = false,
+        engagedBots: [String: Double]? = nil,
         now: Double
     ) {
-        if let normalizedFocus = BotIdNormalizer.normalize(rawFocused) {
-            self.focusedBot = normalizedFocus
+        if focusedBotProvided {
+            hasScopeContext = true
+            let nextFocused = BotIdNormalizer.normalize(rawFocused)
+            if nextFocused != focusedBot {
+                if let prev = focusedBot {
+                    engagedAtByBot[prev] = max(engagedAtByBot[prev] ?? 0, now)
+                }
+                focusedBot = nextFocused
+                if let nextFocused, engagedAtByBot[nextFocused] == nil {
+                    engagedAtByBot[nextFocused] = now
+                }
+            }
+        } else if let normalizedFocus = BotIdNormalizer.normalize(rawFocused) {
+            hasScopeContext = true
+            focusedBot = normalizedFocus
+            if engagedAtByBot[normalizedFocus] == nil {
+                engagedAtByBot[normalizedFocus] = now
+            }
         }
+
+        if let engagedBots {
+            hasScopeContext = true
+            var merged: [String: Double] = [:]
+            for (rawId, ts) in engagedBots {
+                guard let botId = BotIdNormalizer.normalize(rawId), ts.isFinite else { continue }
+                if now - ts <= config.engagedWindowSec {
+                    merged[botId] = max(merged[botId] ?? 0, ts)
+                }
+            }
+            // Preserve newer direct Swift-side user interactions (drag/click) within the engagement window
+            for (botId, localTs) in engagedAtByBot where now - localTs <= config.engagedWindowSec {
+                if let syncedTs = merged[botId] {
+                    merged[botId] = max(syncedTs, localTs)
+                } else if localTs > now - min(config.engagedWindowSec, 60.0), bots[botId] != nil {
+                    merged[botId] = localTs
+                }
+            }
+            engagedAtByBot = merged
+        }
+        pruneExpiredEngagements(now: now)
 
         var activeMap: [String: (AgentEventState, String?, String?)] = [:]
         for entry in entries {
@@ -508,11 +619,14 @@ public final class StageStateMachine: @unchecked Sendable {
             let isStillBusy = syncedState == .working || syncedState == .waiting || syncedState == .blocked
             if !isStillBusy {
                 switch existing.phase {
-                case .working, .entering(next: .working):
-                    handleAgentStatus(bot: botId, state: .done, message: nil, now: now)
-                case .waiting, .entering(next: .waiting):
+                case .working, .entering(next: .working), .waiting, .entering(next: .waiting):
+                    // Never fabricate a `.done` ("finished") bubble from periodic sync reconciliation:
+                    // genuine completions arrive via live `agent.status.changed`; omission from `sync`
+                    // occurs on cancellation, scope expiry, or plugin reload and must exit quietly.
                     if shouldBeResident(botId: botId) {
                         enterOrTransition(botId: botId, to: .roaming, message: nil, isSimulated: false, now: now)
+                    } else if config.dutyBot == botId && !hasNonDutyActiveBots(excluding: botId) {
+                        enterOrTransition(botId: botId, to: .duty, message: nil, isSimulated: false, now: now)
                     } else {
                         beginLeaving(for: botId, now: now)
                     }
@@ -520,6 +634,9 @@ public final class StageStateMachine: @unchecked Sendable {
                     break
                 }
             }
+        }
+        if hasScopeContext {
+            dismissIneligibleBots(now: now)
         }
         reconcileResidentAndDutyBots(now: now)
     }
@@ -545,6 +662,7 @@ public final class StageStateMachine: @unchecked Sendable {
         playing: Bool = false,
         durationSec: Double? = nil,
         summonIfAbsent: Bool = true,
+        forceSummon: Bool = false,
         isSimulated: Bool = false,
         now: Double
     ) -> TTSUtterance? {
@@ -585,7 +703,7 @@ public final class StageStateMachine: @unchecked Sendable {
                 alpha: 1.0
             )
             bots[botId] = state
-        } else if summonIfAbsent {
+        } else if summonIfAbsent && (isSimulated || forceSummon || isBotEligibleForScope(botId, now: now)) {
             enterOrTransition(botId: botId, to: .reviewing, message: utt.text, isSimulated: isSimulated, now: now)
             if var state = bots[botId], var bubble = state.bubble {
                 bubble.expiresAt = min(now + hold, hardEnd)
@@ -601,6 +719,7 @@ public final class StageStateMachine: @unchecked Sendable {
 
     public func beginDrag(botId: String, screenCenterX: Double, screenBottomY: Double, now: Double) {
         guard var state = bots[botId] else { return }
+        engagedAtByBot[botId] = now
         // If this bot was already walking off when grabbed, restore to a calm steady state until drop
         if state.phase == .leaving {
             state.phase = .reviewing
@@ -634,6 +753,7 @@ public final class StageStateMachine: @unchecked Sendable {
 
     public func endDrag(botId: String, screenCenterX: Double, screenBottomY: Double, now: Double) {
         guard var state = bots[botId] else { return }
+        engagedAtByBot[botId] = now
         let clamped = PetGeometry.clampAnchor(
             centerX: screenCenterX,
             bottomY: screenBottomY,
@@ -670,6 +790,7 @@ public final class StageStateMachine: @unchecked Sendable {
               !state.isDragging else {
             return nil
         }
+        engagedAtByBot[botId] = now
 
         let phrase = clickPhraseBank.nextPhrase(for: botId, config: config)
         let allowVisual = clickCooldownGate.allowVisualReaction(botId: botId, now: now)
@@ -844,6 +965,10 @@ public final class StageStateMachine: @unchecked Sendable {
     public func tick(dt: Double, now: Double) -> Bool {
         let safeDt = min(max(dt, 0.0), 0.2)
         ttsMatcher.prune(now: now)
+        if hasScopeContext && !config.showDiscoveredBots && config.appearanceScope != .all {
+            pruneExpiredEngagements(now: now)
+            dismissIneligibleBots(now: now)
+        }
 
         var toRemove: [String] = []
 
@@ -1705,12 +1830,14 @@ public final class StageStateMachine: @unchecked Sendable {
     }
 
     private func syncTTSIntoActiveBots(now: Double, preferredDurationByBot: [String: Double] = [:]) {
-        // On-demand appearance: if an absent bot actively starts speaking via TTS, summon it cleanly for the speech bubble
+        // On-demand appearance: if an absent bot actively starts speaking via TTS,
+        // only summon it when allowed by appearanceScope (engaged / focused / all / duty / resident).
         if let playingUtt = ttsMatcher.currentPlaying,
            playingUtt.isPlaying,
            playingUtt.source != "pet-click",
            !hiddenBots.contains(playingUtt.botId),
            bots[playingUtt.botId] == nil,
+           isBotEligibleForScope(playingUtt.botId, now: now),
            ttsMatcher.bestUtterance(for: playingUtt.botId, taskStartedAt: nil, now: now)?.dedupKey == playingUtt.dedupKey {
             let firstSeen = ttsMatcher.firstSeenAt(for: playingUtt.dedupKey) ?? now
             let hardEnd = firstSeen + Self.maxBubbleHardTTLSec

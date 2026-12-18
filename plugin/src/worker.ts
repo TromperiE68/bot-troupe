@@ -59,6 +59,7 @@ interface SessionStateRecord {
   state: EffectiveBotState
   message?: string
   updatedAt: number
+  emitted: boolean
 }
 
 interface StageStateResponse {
@@ -267,10 +268,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let trackAllWorkspaces = process.env.ORCA_PET_STAGE_TRACK_ALL === '1'
   let showDiscoveredBots = false
   let dutyBot: string | null = null
-  let activeTtsBot: string | null = null
   let appearanceScope: AppearanceScope = 'engaged'
   let engagedWindowSec = DEFAULT_ENGAGED_WINDOW_SEC
   let maxConcurrentPets = DEFAULT_MAX_CONCURRENT_PETS
+  let focusedWorkspaceId: string | null = null
   let focusedBot: string | null = null
   let lastSnapshot: StagePanelSnapshot = buildOfflineSnapshot(null)
   let disposed = false
@@ -280,10 +281,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     lastEngagedAt.set(botId, nowMs)
   }
 
+  function pruneExpiredEngagements(nowMs: number = currentTimeMs()): void {
+    const windowMs = engagedWindowSec * 1000
+    for (const [botId, engagedAt] of lastEngagedAt.entries()) {
+      if (nowMs - engagedAt > windowMs) {
+        lastEngagedAt.delete(botId)
+      }
+    }
+  }
+
+  function getActiveEngagedBotsSec(nowMs: number = currentTimeMs()): Record<string, number> {
+    pruneExpiredEngagements(nowMs)
+    const out: Record<string, number> = {}
+    for (const [botId, engagedAt] of lastEngagedAt.entries()) {
+      out[botId] = engagedAt / 1000
+    }
+    if (focusedBot && !(focusedBot in out)) {
+      out[focusedBot] = nowMs / 1000
+    }
+    return out
+  }
+
   function isBotEligibleForScope(botId: string, nowMs: number = currentTimeMs()): boolean {
     if (showDiscoveredBots) return true
     if (dutyBot && botId === dutyBot) return true
-    if (activeTtsBot && botId === activeTtsBot) return true
     if (appearanceScope === 'all') return true
     if (focusedBot && botId === focusedBot) return true
     if (appearanceScope === 'engaged') {
@@ -360,7 +381,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     maxConcurrentPets = Number(
       cfg?.maxConcurrentPets ?? cfg?.max_concurrent_pets ?? stateJson.max_concurrent_pets ?? maxConcurrentPets
     )
-    activeTtsBot = stateJson.tts_playing ? normalizeBotId(stateJson.tts_current?.bot) : null
     const nextTrackAll = Boolean(cfg?.trackAllWorkspaces ?? cfg?.track_all_workspaces ?? trackAllWorkspaces)
     if (nextTrackAll !== trackAllWorkspaces) {
       trackAllWorkspaces = nextTrackAll
@@ -587,6 +607,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const now = currentTimeMs()
     for (const [botId, group] of groupedWorkspaces.entries()) {
+      const prevSessions = botSessions.get(botId)
+      const eligible = isBotEligibleForScope(botId, now)
       const sessions = new Map<string, SessionStateRecord>()
       let hadQueryError = false
       for (const wsId of group.wsIds) {
@@ -601,9 +623,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
                   ? 'waiting'
                   : 'idle'
             if (normalized !== 'idle') {
+              const prevEmitted = prevSessions?.get(key)?.emitted ?? false
               sessions.set(key, {
                 state: normalized,
-                updatedAt: agent.stateStartedAt || now
+                updatedAt: agent.stateStartedAt || now,
+                emitted: eligible || prevEmitted
               })
             }
           }
@@ -613,7 +637,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       // Preserve previously known active sessions if agents.list transiently failed,
       // and preserve any newer live events that arrived while agents.list was in flight.
-      const prevSessions = botSessions.get(botId)
       const effectiveSessions = hadQueryError ? new Map(prevSessions ?? sessions) : sessions
       if (!hadQueryError && prevSessions) {
         for (const [key, rec] of prevSessions.entries()) {
@@ -624,8 +647,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       botSessions.set(botId, effectiveSessions)
       const agg = aggregateBotSessions(effectiveSessions)
-      const eligible = isBotEligibleForScope(botId, now)
       if (agg.state !== 'idle' && eligible) {
+        for (const rec of effectiveSessions.values()) {
+          rec.emitted = true
+        }
         emittedActiveBots.add(botId)
         syncEntries.push({
           bot: botId,
@@ -650,11 +675,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    // Dismiss any previously emitted bots whose workspace is no longer tracked (e.g. trackAllWorkspaces toggled off)
+    await dismissIneligibleBots(now)
+
     await fetchStageJson('/event', {
       method: 'POST',
       body: {
         type: 'sync',
         focused_bot: focusedBot,
+        engaged_bots: getActiveEngagedBotsSec(now),
         bots: syncEntries
       }
     })
@@ -902,16 +931,55 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('stage.clear', async () => clearStage())
   orca.panels.handle('stage.reload', async () => reloadStageAssets())
 
+  // Initial state hydration BEFORE subscribing to live host events so initial
+  // workspace.changed / agent.status.changed cannot race with config & focus loading.
+  const initialSnap = await refreshSnapshot(false)
+  for (const active of initialSnap.activeBots) {
+    emittedActiveBots.add(active.bot)
+  }
+  await refreshWorkspaceMap()
+  try {
+    const ctx = await orca.host.call('workspace.readContext')
+    focusedWorkspaceId = ctx?.workspaceId ?? null
+    const identity = await resolveIdentityForWorkspaceId(focusedWorkspaceId)
+    focusedBot = identity?.botId ?? null
+    const initNow = currentTimeMs()
+    if (focusedBot) {
+      markBotEngaged(focusedBot, initNow)
+    }
+    await fetchStageJson('/event', {
+      method: 'POST',
+      body: {
+        type: 'workspace.changed',
+        bot: focusedBot,
+        displayName: identity?.displayName ?? null,
+        workspace_id: focusedWorkspaceId
+      }
+    })
+  } catch {
+    // Ignore.
+  }
+
   // Events
   const subWorkspace = orca.events.on('workspace.changed', async ({ context }) => {
     if (disposed) return
     const nowMs = currentTimeMs()
+    const nextWorkspaceId = context?.workspaceId ?? null
+    const identity = await resolveIdentityForWorkspaceId(nextWorkspaceId)
+    const nextBot = identity?.botId ?? null
+
+    // Orca also emits `workspace.changed` when terminals open/close/rename in the same workspace.
+    // Ignore no-op focus echoes so background terminal churn does not refresh engagement timers.
+    if (nextWorkspaceId === focusedWorkspaceId && nextBot === focusedBot) {
+      return
+    }
+
     const prevFocused = focusedBot
-    if (prevFocused) {
+    if (prevFocused && prevFocused !== nextBot) {
       markBotEngaged(prevFocused, nowMs)
     }
-    const identity = await resolveIdentityForWorkspaceId(context?.workspaceId)
-    focusedBot = identity?.botId ?? null
+    focusedWorkspaceId = nextWorkspaceId
+    focusedBot = nextBot
     if (focusedBot) {
       markBotEngaged(focusedBot, nowMs)
     }
@@ -921,15 +989,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         type: 'workspace.changed',
         bot: focusedBot,
         displayName: identity?.displayName ?? null,
-        workspace_id: context?.workspaceId ?? null
+        workspace_id: focusedWorkspaceId
       }
     })
     if (appearanceScope === 'focused') {
       await dismissIneligibleBots(nowMs)
     }
     if (focusedBot) {
-      const agg = aggregateBotSessions(botSessions.get(focusedBot))
+      const focusedSessions = botSessions.get(focusedBot)
+      const agg = aggregateBotSessions(focusedSessions)
       if (agg.state === 'working' || agg.state === 'waiting') {
+        if (focusedSessions) {
+          for (const rec of focusedSessions.values()) {
+            rec.emitted = true
+          }
+        }
         emittedActiveBots.add(focusedBot)
         await fetchStageJson('/event', {
           method: 'POST',
@@ -979,15 +1053,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       Number.isFinite(stateStartedAt) &&
       eventNow - stateStartedAt > STALE_DONE_THRESHOLD_MS
 
-    if (focusedBot === bot) {
-      markBotEngaged(bot, wallNow)
-    }
     const eligible = isBotEligibleForScope(bot, wallNow)
-    const hadSession = sessions.has(sessionKey)
+    const prevRecord = sessions.get(sessionKey)
+    const hadSession = prevRecord !== undefined
+    const wasSessionEmitted = prevRecord?.emitted === true
 
     if (payload.state === 'working' || payload.state === 'waiting' || payload.state === 'blocked') {
       const incoming: EffectiveBotState = payload.state === 'working' ? 'working' : 'waiting'
-      sessions.set(sessionKey, { state: incoming, updatedAt: eventNow })
+      sessions.set(sessionKey, {
+        state: incoming,
+        updatedAt: eventNow,
+        emitted: eligible || wasSessionEmitted
+      })
       if (eligible) {
         const agg = aggregateBotSessions(sessions)
         emittedActiveBots.add(bot)
@@ -1012,7 +1089,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const agg = aggregateBotSessions(sessions)
 
     if (outcome === 'failure') {
-      const allowFailed = hadSession && !inStartupGrace && !isStaleDone && (eligible || emittedActiveBots.has(bot))
+      const allowFailed =
+        hadSession && wasSessionEmitted && !inStartupGrace && !isStaleDone && (eligible || emittedActiveBots.has(bot))
       if (allowFailed) {
         const stateToEmit = agg.state === 'working' ? 'working' : 'failed'
         if (stateToEmit !== 'working') {
@@ -1074,9 +1152,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     // Strict lifecycle gate for normal `done`:
-    // Must have observed this session active, past startup grace period, with fresh timestamp, and eligible.
+    // Must have observed AND emitted this session while active, past startup grace, fresh timestamp, and eligible.
     const allowDone =
       hadSession &&
+      wasSessionEmitted &&
       !inStartupGrace &&
       !isStaleDone &&
       (eligible || emittedActiveBots.has(bot))
@@ -1112,7 +1191,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         })
         await refreshSnapshot(true)
       }
-    } else if (hadSession && (eligible || emittedActiveBots.has(bot))) {
+    } else if (hadSession && wasSessionEmitted && (eligible || emittedActiveBots.has(bot))) {
       await fetchStageJson('/event', {
         method: 'POST',
         body: {
@@ -1129,19 +1208,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
   activeDisposables.push(subAgent)
 
-  // Initial sync on activation (awaited so config, focused bot, and initial reconcile are ready)
-  await refreshSnapshot(false)
-  await refreshWorkspaceMap()
-  try {
-    const ctx = await orca.host.call('workspace.readContext')
-    const identity = await resolveIdentityForWorkspaceId(ctx?.workspaceId)
-    focusedBot = identity?.botId ?? null
-    if (focusedBot) {
-      markBotEngaged(focusedBot, currentTimeMs())
-    }
-  } catch {
-    // Ignore.
-  }
   await reconcileAllBots()
   await refreshSnapshot(true)
 
