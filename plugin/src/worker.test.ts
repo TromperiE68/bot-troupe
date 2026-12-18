@@ -24,6 +24,7 @@ function installStageFetchMock(initial?: {
   maxConcurrentPets?: number
   ttsPlaying?: boolean
   ttsBot?: string | null
+  initialActiveBots?: Array<Record<string, unknown>>
 }): RecordedCall[] {
   const calls: RecordedCall[] = []
   let enabled = true
@@ -37,7 +38,7 @@ function installStageFetchMock(initial?: {
   const ttsBot = initial?.ttsBot ?? null
   const botPets: Record<string, string> = {}
   let hiddenBots: string[] = ['nova']
-  let activeBots: Array<Record<string, unknown>> = []
+  let activeBots: Array<Record<string, unknown>> = initial?.initialActiveBots ? [...initial.initialActiveBots] : []
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -646,6 +647,157 @@ test('reconcileAllBots preserves active session when agents.list transiently fai
   const lastSync = calls.filter((c) => c.path === '/event' && c.body?.type === 'sync').at(-1)
   const syncedBots = (lastSync?.body?.bots as Array<{ bot: string; state: string }>) ?? []
   assert.equal(syncedBots.some((b) => b.bot === 'atlas' && b.state === 'working'), true)
+
+  await worker.deactivate()
+})
+
+test('blocks background TTS bypass, same-workspace terminal churn refresh, and unemitted session terminal events', async () => {
+  let fakeNow = 3_000_000
+  main.setClockForTesting(() => fakeNow)
+
+  // Unvisited background bot `echo` is currently playing TTS — must NOT bypass `engaged` scope!
+  const calls = installStageFetchMock({
+    appearanceScope: 'engaged',
+    engagedWindowSec: 600,
+    ttsPlaying: true,
+    ttsBot: 'echo'
+  })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
+          { id: 'ws-nova', kind: 'folder', name: 'Nova', path: '/home/dev/.orca/bots/nova', branch: null, hostId: 'local' },
+          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-atlas',
+        branch: '',
+        displayName: 'Atlas',
+        terminals: []
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  fakeNow += 4000
+
+  // 1) Background `echo` speaking via TTS must still be blocked in `engaged` scope
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-echo',
+    workspaceListId: 'ws-echo',
+    paneKey: 'pane-echo-tts',
+    sessionId: 'sess-echo-tts',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-echo',
+    workspaceListId: 'ws-echo',
+    paneKey: 'pane-echo-tts',
+    sessionId: 'sess-echo-tts',
+    state: 'done',
+    receivedAt: fakeNow + 100,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 95 }
+  })
+  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo').length, 0)
+
+  // 2) No-op workspace.changed for same workspace (terminal open/close/rename) does not emit redundant events
+  const wsCallsBefore = calls.filter((c) => c.path === '/event' && c.body?.type === 'workspace.changed').length
+  await worker.emit('workspace.changed', {
+    context: { workspaceId: 'ws-atlas', branch: '', displayName: 'Atlas', terminals: [{ id: 't-1', title: 'bg' }] }
+  })
+  assert.equal(
+    calls.filter((c) => c.path === '/event' && c.body?.type === 'workspace.changed').length,
+    wsCallsBefore
+  )
+
+  // 3) Background session started while bot was ineligible must NOT emit `done` or `failed`
+  //    even if `echo` later receives a terminal event after scope widens without ever being emitted as active.
+  fakeNow += 200
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-echo',
+    workspaceListId: 'ws-echo',
+    paneKey: 'pane-echo-bg',
+    sessionId: 'sess-echo-unemitted',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  // Simulate config changing on stage directly (e.g. from another panel/HTTP call) without emitting `echo`
+  await fetch('http://127.0.0.1:19882/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ appearanceScope: 'all' })
+  })
+  await worker.request('stage.status')
+  fakeNow += 100
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-echo',
+    workspaceListId: 'ws-echo',
+    paneKey: 'pane-echo-bg',
+    sessionId: 'sess-echo-unemitted',
+    state: 'done',
+    receivedAt: fakeNow,
+    mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: fakeNow - 5 }
+  })
+  assert.equal(
+    calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo' && (c.body?.state === 'done' || c.body?.state === 'failed')).length,
+    0
+  )
+
+  await worker.deactivate()
+})
+
+test('activation syncs initial workspace, sends engaged_bots, and dismisses stale ineligible active bots on reload', async () => {
+  let fakeNow = 4_000_000
+  main.setClockForTesting(() => fakeNow)
+
+  // Simulate plugin reload when Stage still had a stale unengaged bot `echo` active on screen
+  const calls = installStageFetchMock({
+    appearanceScope: 'engaged',
+    engagedWindowSec: 600,
+    initialActiveBots: [
+      { bot: 'echo', displayName: 'Echo', phase: 'working', animation: 'running', anchored: false }
+    ]
+  })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
+          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-atlas',
+        branch: '',
+        displayName: 'Atlas',
+        terminals: []
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  // Activation must post initial workspace.changed for atlas, dismiss stale `echo`, and include engaged_bots in sync
+  assert.equal(
+    calls.some((c) => c.path === '/event' && c.body?.type === 'workspace.changed' && c.body?.bot === 'atlas'),
+    true
+  )
+  assert.equal(
+    calls.some((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'echo' && c.body?.state === 'idle'),
+    true
+  )
+  const syncCall = calls.filter((c) => c.path === '/event' && c.body?.type === 'sync').at(-1)
+  assert.ok(syncCall)
+  const engagedMap = (syncCall.body?.engaged_bots as Record<string, number>) ?? {}
+  assert.equal('atlas' in engagedMap, true)
+  assert.equal('echo' in engagedMap, false)
 
   await worker.deactivate()
 })

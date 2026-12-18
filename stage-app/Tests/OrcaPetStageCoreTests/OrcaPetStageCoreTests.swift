@@ -574,6 +574,7 @@ struct OrcaPetStageCoreTests {
 
         var cfg = StageConfig.default
         cfg.showDiscoveredBots = false
+        cfg.appearanceScope = .all
         cfg.maxConcurrentPets = 3
         let registry = BotRegistry(botsDirectory: tmp, scanImmediately: true)
         let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: registry)
@@ -635,5 +636,113 @@ struct OrcaPetStageCoreTests {
         #expect(json["appearanceScope"] as? String == "focused")
         #expect(json["engaged_window_sec"] as? Double == 900.0)
         #expect(json["max_concurrent_pets"] as? Int == 5)
+    }
+
+    @Test("TTS polling and external bubbles strictly respect engaged and focused appearance scopes")
+    func testTTSAndBubbleRespectEngagedAndFocusedScopes() throws {
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = false
+        cfg.appearanceScope = .engaged
+        cfg.engagedWindowSec = 600.0
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: BotRegistry(scanImmediately: false))
+        let t0 = 40_000.0
+        sm.handleWorkspaceChanged(bot: "alpha", displayName: "Alpha", now: t0)
+
+        // Unengaged background bot speaking via TTS (e.g. scheduled cron reminder) MUST NOT summon
+        let bgTTS = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "cron-bot", text: "Background reminder", source: "cli", groupId: "grp-cron-1", at: t0 + 1.0)
+        )
+        sm.handleTTSStatus(bgTTS, now: t0 + 1.0)
+        #expect(sm.bots["cron-bot"] == nil, "Unengaged background TTS bot must not be summoned in engaged scope")
+
+        // Unengaged external /bubble with default summonIfAbsent: true MUST NOT summon
+        _ = sm.handleExternalBubble(bot: "cron-bot", text: "External ping", source: "bubble", summonIfAbsent: true, now: t0 + 2.0)
+        #expect(sm.bots["cron-bot"] == nil, "Unengaged external bubble must not summon in engaged scope")
+
+        // Focused bot speaking via TTS IS summoned
+        let focusedTTS = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "alpha", text: "Focused reply", source: "mcp:alpha", groupId: "grp-alpha-1", at: t0 + 3.0)
+        )
+        sm.handleTTSStatus(focusedTTS, now: t0 + 3.0)
+        #expect(sm.bots["alpha"] != nil, "Focused bot speaking via TTS should be summoned")
+
+        // Switch focus alpha -> beta: alpha remains engaged within 600s, gamma stays unengaged
+        sm.handleWorkspaceChanged(bot: "beta", displayName: "Beta", now: t0 + 10.0)
+        sm.clearAll(now: t0 + 11.0)
+        let recentTTS = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "alpha", text: "Recent follow-up", source: "mcp:alpha", groupId: "grp-alpha-2", at: t0 + 120.0)
+        )
+        sm.handleTTSStatus(recentTTS, now: t0 + 120.0)
+        #expect(sm.bots["alpha"] != nil, "Recently engaged bot within window should be summoned by TTS")
+
+        // Advance past 600s engaged window -> alpha expires and TTS no longer summons it
+        sm.clearAll(now: t0 + 620.0)
+        let expiredTTS = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "alpha", text: "Too late", source: "mcp:alpha", groupId: "grp-alpha-3", at: t0 + 625.0)
+        )
+        sm.handleTTSStatus(expiredTTS, now: t0 + 625.0)
+        #expect(sm.bots["alpha"] == nil, "Expired engaged bot must not be summoned by TTS")
+
+        // Focused-only scope blocks recently visited non-focused bot and dismisses non-focused active bots
+        var focusedCfg = sm.config
+        focusedCfg.appearanceScope = .focused
+        sm.updateConfig(focusedCfg, now: t0 + 630.0)
+        sm.handleWorkspaceChanged(bot: "alpha", displayName: "Alpha", now: t0 + 631.0)
+        sm.handleAgentStatus(bot: "alpha", state: .working, now: t0 + 632.0)
+        #expect(sm.bots["alpha"] != nil)
+        sm.handleWorkspaceChanged(bot: "beta", displayName: "Beta", now: t0 + 635.0)
+        #expect(sm.bots["alpha"]?.phase == .leaving, "Switching focus in focused scope must dismiss previous bot")
+        let nonFocusedTTS = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "alpha", text: "Not focused", source: "mcp:alpha", groupId: "grp-alpha-4", at: t0 + 636.0)
+        )
+        sm.handleTTSStatus(nonFocusedTTS, now: t0 + 636.0)
+        #expect(sm.bots["alpha"]?.phase == .leaving, "Non-focused bot must stay dismissed in focused scope")
+    }
+
+    @Test("handleSync clears null focus, never fabricates done bubbles on omission, and gates standalone failed/unengaged status")
+    func testSyncNullFocusNoFabricatedDoneAndStrictGates() {
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = false
+        cfg.appearanceScope = .engaged
+        cfg.languageOverride = .zh
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: BotRegistry(scanImmediately: false))
+        let t0 = 50_000.0
+        sm.handleWorkspaceChanged(bot: "alpha", displayName: "Alpha", now: t0)
+
+        // Defense-in-depth: unengaged bot working event is blocked once workspace focus context is active
+        sm.handleAgentStatus(bot: "unvisited", state: .working, now: t0 + 1.0)
+        #expect(sm.bots["unvisited"] == nil)
+
+        // Standalone failed event (direct or done+failure) never summons absent bot
+        sm.handleAgentStatus(bot: "alpha", state: .failed, now: t0 + 2.0)
+        #expect(sm.bots["alpha"] == nil)
+        sm.handleAgentStatus(bot: "alpha", state: .done, outcome: "failure", now: t0 + 3.0)
+        #expect(sm.bots["alpha"] == nil)
+
+        // Working bot omitted from sync exits quietly via .leaving instead of fabricating a .reviewing "处理完了" bubble
+        sm.handleAgentStatus(bot: "alpha", state: .working, now: t0 + 4.0)
+        #expect(sm.bots["alpha"] != nil)
+        sm.handleSync(
+            entries: [],
+            focusedBot: nil,
+            focusedBotProvided: true,
+            engagedBots: [:],
+            now: t0 + 10.0
+        )
+        #expect(sm.focusedBot == nil, "Explicit focused_bot: null in sync must clear focusedBot")
+        #expect(sm.bots["alpha"]?.phase == .leaving, "Omitted working bot in sync must leave quietly")
+        #expect(sm.bots["alpha"]?.bubble == nil, "Omitted working bot in sync must not show a fabricated done bubble")
     }
 }

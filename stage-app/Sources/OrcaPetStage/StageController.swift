@@ -575,11 +575,30 @@ final class StageController: PetSpriteViewDelegate {
         case "workspace.changed":
             let rawBot = json["bot"] as? String
             let displayName = (json["displayName"] ?? json["display_name"]) as? String
-            stateMachine.handleWorkspaceChanged(bot: rawBot, displayName: displayName)
-            return .json(["ok": true, "focused_bot": stateMachine.focusedBot as Any? ?? NSNull()])
+            stateMachine.handleWorkspaceChanged(bot: rawBot, displayName: displayName, now: now)
+            syncRuntimeState()
+            if isStageVisible {
+                syncAllPetWindows(now: now)
+            }
+            return .json([
+                "ok": true,
+                "focused_bot": stateMachine.focusedBot as Any? ?? NSNull(),
+                "engaged_bots": stateMachine.activeEngagedBotIds(now: now)
+            ])
 
         case "sync":
+            let focusedBotProvided = json.keys.contains("focused_bot") || json.keys.contains("focusedBot")
             let focused = (json["focused_bot"] ?? json["focusedBot"]) as? String
+            var engagedBots: [String: Double]? = nil
+            if let rawEngaged = (json["engaged_bots"] ?? json["engagedBots"]) as? [String: Any] {
+                var parsed: [String: Double] = [:]
+                for (k, v) in rawEngaged {
+                    if let num = v as? NSNumber {
+                        parsed[k] = num.doubleValue
+                    }
+                }
+                engagedBots = parsed
+            }
             var entries: [(bot: String, displayName: String?, state: AgentEventState, message: String?)] = []
             if let list = json["bots"] as? [[String: Any]] {
                 for item in list {
@@ -592,7 +611,13 @@ final class StageController: PetSpriteViewDelegate {
                     entries.append((bot: botId, displayName: displayName, state: state, message: msg))
                 }
             }
-            stateMachine.handleSync(entries: entries, focusedBot: focused, now: now)
+            stateMachine.handleSync(
+                entries: entries,
+                focusedBot: focused,
+                focusedBotProvided: focusedBotProvided,
+                engagedBots: engagedBots,
+                now: now
+            )
             syncRuntimeState()
             if isStageVisible {
                 syncAllPetWindows(now: now)
@@ -650,6 +675,7 @@ final class StageController: PetSpriteViewDelegate {
         let playing = json["playing"] as? Bool ?? false
         let durationSec = ((json["durationSec"] ?? json["duration_sec"] ?? json["duration_s"]) as? NSNumber)?.doubleValue
         let summonIfAbsent = json["summon"] as? Bool ?? true
+        let forceSummon = (json["force_summon"] ?? json["forceSummon"]) as? Bool ?? false
 
         guard let utt = stateMachine.handleExternalBubble(
             bot: botId,
@@ -660,6 +686,7 @@ final class StageController: PetSpriteViewDelegate {
             playing: playing,
             durationSec: durationSec,
             summonIfAbsent: summonIfAbsent,
+            forceSummon: forceSummon,
             now: now
         ) else {
             return .error("invalid_bubble")
@@ -675,6 +702,7 @@ final class StageController: PetSpriteViewDelegate {
             "text": utt.text,
             "source": utt.source,
             "playing": utt.isPlaying,
+            "summoned": stateMachine.bots[utt.botId] != nil,
             "active_count": stateMachine.bots.count
         ])
     }
@@ -896,6 +924,7 @@ final class StageController: PetSpriteViewDelegate {
             "orca_frame": rectDict(decision.orcaAppKitFrame),
             "stage_frame": rectDict(decision.stageAppKitFrame),
             "focused_bot": stateMachine.focusedBot as Any? ?? NSNull(),
+            "engaged_bots": stateMachine.activeEngagedBotIds(now: now),
             "appearance_scope": stateMachine.config.appearanceScope.rawValue,
             "engaged_window_sec": stateMachine.config.engagedWindowSec,
             "max_concurrent_pets": stateMachine.config.maxConcurrentPets,
