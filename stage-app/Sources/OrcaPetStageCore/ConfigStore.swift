@@ -78,7 +78,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var trackAllWorkspaces: Bool
     /// When `true`, all discovered bots in `~/.orca/bots/*/bot.json` roam on screen as interactive desktop pets.
     public var showDiscoveredBots: Bool
-    /// Controls which bots may appear automatically on stage (`engaged` by default).
+    /// Controls which bots may appear automatically on stage (`all` by default).
     public var appearanceScope: AppearanceScope
     /// Rolling engagement window (seconds) for `engaged` scope (default 600s = 10 min).
     public var engagedWindowSec: Double
@@ -90,8 +90,6 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var bottomSafeInset: Double
     /// Horizontal roam radius (pt) around a user-dropped home anchor.
     public var roamRadiusPt: Double
-    /// Privacy demo mode for screen recording (hides private chat previews in sidebar).
-    public var privacyDemoMode: Bool
 
     public static let defaultPetsDirs: [String] = [
         "~/.config/orca-pet-stage/pets"
@@ -122,13 +120,12 @@ public struct StageConfig: Codable, Equatable, Sendable {
         botClickPhrases: [:],
         trackAllWorkspaces: false,
         showDiscoveredBots: false,
-        appearanceScope: .engaged,
+        appearanceScope: .all,
         engagedWindowSec: 600.0,
         maxConcurrentPets: 3,
         dockEdge: .auto,
         bottomSafeInset: 156.0,
-        roamRadiusPt: 75.0,
-        privacyDemoMode: false
+        roamRadiusPt: 75.0
     )
 
     public init(
@@ -153,13 +150,12 @@ public struct StageConfig: Codable, Equatable, Sendable {
         botClickPhrases: [String: [String]] = [:],
         trackAllWorkspaces: Bool = false,
         showDiscoveredBots: Bool = false,
-        appearanceScope: AppearanceScope = .engaged,
+        appearanceScope: AppearanceScope = .all,
         engagedWindowSec: Double = 600.0,
         maxConcurrentPets: Int = 3,
         dockEdge: DockEdge = .auto,
         bottomSafeInset: Double = 156.0,
-        roamRadiusPt: Double = 75.0,
-        privacyDemoMode: Bool = false
+        roamRadiusPt: Double = 75.0
     ) {
         self.enabled = enabled
         self.dutyBot = BotIdNormalizer.normalize(dutyBot)
@@ -218,7 +214,6 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.dockEdge = dockEdge
         self.bottomSafeInset = Self.clampBottomSafeInset(bottomSafeInset)
         self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
-        self.privacyDemoMode = privacyDemoMode
     }
 
     public static func cleanPhraseList(_ list: [String]?) -> [String]? {
@@ -356,9 +351,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "bottom_safe_inset": bottomSafeInset,
             "bottomSafeInset": bottomSafeInset,
             "roam_radius_pt": roamRadiusPt,
-            "roamRadiusPt": roamRadiusPt,
-            "privacy_demo_mode": privacyDemoMode,
-            "privacyDemoMode": privacyDemoMode
+            "roamRadiusPt": roamRadiusPt
         ]
     }
 }
@@ -395,7 +388,6 @@ public struct StageConfigPatch: Sendable {
     public var dockEdge: DockEdge?
     public var bottomSafeInset: Double?
     public var roamRadiusPt: Double?
-    public var privacyDemoMode: Bool?
 
     public init(
         enabled: Bool? = nil,
@@ -423,8 +415,7 @@ public struct StageConfigPatch: Sendable {
         maxConcurrentPets: Int? = nil,
         dockEdge: DockEdge? = nil,
         bottomSafeInset: Double? = nil,
-        roamRadiusPt: Double? = nil,
-        privacyDemoMode: Bool? = nil
+        roamRadiusPt: Double? = nil
     ) {
         self.enabled = enabled
         self.dutyBot = dutyBot
@@ -452,7 +443,6 @@ public struct StageConfigPatch: Sendable {
         self.dockEdge = dockEdge
         self.bottomSafeInset = bottomSafeInset
         self.roamRadiusPt = roamRadiusPt
-        self.privacyDemoMode = privacyDemoMode
     }
 
     public static let privilegedHTTPKeys: Set<String> = [
@@ -681,9 +671,6 @@ public struct StageConfigPatch: Sendable {
         if let radius = JSONTypeHelper.double(obj["roam_radius_pt"] ?? obj["roamRadiusPt"]) {
             patch.roamRadiusPt = radius
         }
-        if let privacy = JSONTypeHelper.bool(obj["privacy_demo_mode"] ?? obj["privacyDemoMode"]) {
-            patch.privacyDemoMode = privacy
-        }
         return patch
     }
 
@@ -757,7 +744,6 @@ public struct StageConfigPatch: Sendable {
         if let dockEdge { next.dockEdge = dockEdge }
         if let bottomSafeInset { next.bottomSafeInset = StageConfig.clampBottomSafeInset(bottomSafeInset) }
         if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }
-        if let privacyDemoMode { next.privacyDemoMode = privacyDemoMode }
         return next
     }
 }
@@ -818,8 +804,7 @@ public final class ConfigStore: @unchecked Sendable {
             "maxConcurrentPets": config.maxConcurrentPets,
             "dockEdge": config.dockEdge.rawValue,
             "bottomSafeInset": config.bottomSafeInset,
-            "roamRadiusPt": config.roamRadiusPt,
-            "privacyDemoMode": config.privacyDemoMode
+            "roamRadiusPt": config.roamRadiusPt
         ]
         if let phrases = config.clickPhrases {
             payload["clickPhrases"] = phrases

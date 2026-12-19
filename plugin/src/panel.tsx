@@ -1,12 +1,8 @@
 import {
   atom,
-  Badge,
   Button,
-  Card,
-  EmptyState,
   Heading,
-  List,
-  ListItem,
+  IconButton,
   plugin,
   read,
   Row,
@@ -19,25 +15,34 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { AppearanceScope, DockEdge, StagePanelSnapshot } from './protocol'
+import type { AppearanceScope, DockEdge, StageActionResult, StagePanelSnapshot } from './protocol'
 
 const snapshot = atom<StagePanelSnapshot | null>('orcaPetStageSnapshot', null)
 const busy = atom<boolean>(false)
-const notice = atom<string>('')
+const errorNotice = atom<string>('')
+const showAdvanced = atom<boolean>(false)
 
-let noticeClearTimer: ReturnType<typeof setTimeout> | null = null
+let errorClearTimer: ReturnType<typeof setTimeout> | null = null
 
-function showNotice(text: string, autoClearMs = 4000): void {
-  if (noticeClearTimer) {
-    clearTimeout(noticeClearTimer)
-    noticeClearTimer = null
+function clearError(): void {
+  if (errorClearTimer) {
+    clearTimeout(errorClearTimer)
+    errorClearTimer = null
   }
-  set(notice, text)
-  if (text && autoClearMs > 0) {
-    noticeClearTimer = setTimeout(() => {
-      set(notice, '')
-      noticeClearTimer = null
-    }, autoClearMs)
+  set(errorNotice, '')
+}
+
+function showError(text: string): void {
+  if (errorClearTimer) {
+    clearTimeout(errorClearTimer)
+    errorClearTimer = null
+  }
+  set(errorNotice, text)
+  if (text) {
+    errorClearTimer = setTimeout(() => {
+      set(errorNotice, '')
+      errorClearTimer = null
+    }, 4500)
   }
 }
 
@@ -52,50 +57,35 @@ function isZhContext(): boolean {
   }
 }
 
-function phaseLabel(
-  phase: string,
-  zh: boolean
-): { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
-  if (phase.startsWith('entering')) return { text: zh ? '进场' : 'Entering', tone: 'accent' }
-  if (phase === 'working') return { text: zh ? '忙碌' : 'Working', tone: 'accent' }
-  if (phase === 'waiting') return { text: zh ? '等待' : 'Waiting', tone: 'warning' }
-  if (phase === 'failed') return { text: zh ? '异常' : 'Error', tone: 'danger' }
-  if (phase === 'reviewing') return { text: zh ? '完成' : 'Done', tone: 'success' }
-  if (phase === 'leaving') return { text: zh ? '离开' : 'Leaving', tone: 'neutral' }
-  if (phase === 'roaming' || phase === 'duty') return { text: zh ? '待机' : 'Standby', tone: 'neutral' }
-  return { text: zh ? '待机' : 'Standby', tone: 'neutral' }
-}
-
-function animationLabel(animation: string, zh: boolean): string {
-  switch (animation) {
-    case 'running':
-      return zh ? '专注处理中' : 'Working calmly'
-    case 'running-left':
-    case 'running-right':
-      return zh ? '散步移动中' : 'Strolling'
-    case 'waiting':
-      return zh ? '等你确认' : 'Waiting for you'
-    case 'waving':
-      return zh ? '向你打招呼' : 'Waving'
-    case 'jumping':
-      return zh ? '开心中' : 'Hopping'
-    case 'failed':
-      return zh ? '遇到异常' : 'Needs attention'
-    case 'review':
-      return zh ? '刚完成任务' : 'Task finished'
-    default:
-      return zh ? '安静待机中' : 'Resting quietly'
-  }
-}
-
 function offlineHint(state: StagePanelSnapshot, zh: boolean): string {
   if (state.errorKind === 'auth_failed') {
-    return zh ? '本地认证令牌不匹配，请重新运行 install.sh 后点刷新。' : 'Local auth token mismatch. Re-run install.sh and press Refresh.'
+    return zh ? '认证失效，请重装后刷新。' : 'Auth mismatch. Reinstall and refresh.'
   }
   if (state.errorKind === 'port_conflict') {
-    return zh ? '本地端口被其他程序占用，请检查 ORCA_PET_STAGE_PORT。' : 'Another service is using the stage port. Check ORCA_PET_STAGE_PORT.'
+    return zh ? '端口被占用，请检查端口配置。' : 'Port in use. Check port configuration.'
   }
-  return zh ? '请启动本地桌宠服务后点刷新。' : 'Start the local OrcaPetStage service and press Refresh.'
+  return zh ? '请启动 OrcaPetStage 后点刷新。' : 'Start OrcaPetStage and refresh.'
+}
+
+async function runAction(
+  action: () => Promise<StageActionResult>,
+  fallbackErrorZh: string,
+  fallbackErrorEn: string
+): Promise<void> {
+  set(busy, true)
+  try {
+    const res = await action()
+    set(snapshot, res.snapshot)
+    if (res.ok) {
+      clearError()
+    } else {
+      showError(res.message || (res.snapshot.language === 'zh' ? fallbackErrorZh : fallbackErrorEn))
+    }
+  } catch {
+    showError(isZhContext() ? fallbackErrorZh : fallbackErrorEn)
+  } finally {
+    set(busy, false)
+  }
 }
 
 async function initialLoad(): Promise<void> {
@@ -103,215 +93,84 @@ async function initialLoad(): Promise<void> {
   try {
     const next = await plugin.request('stage.status')
     set(snapshot, next)
-    if (!next.stageOnline) {
-      showNotice(offlineHint(next, next.language === 'zh'), 0)
-    } else {
-      showNotice('')
-    }
+    clearError()
   } catch {
-    showNotice(isZhContext() ? '无法获取桌宠状态' : 'Unable to fetch stage status')
+    showError(isZhContext() ? '无法连接服务' : 'Unable to reach service')
   } finally {
     set(busy, false)
   }
 }
 
 async function handleReload(): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.reload')
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '刷新失败，请检查桌宠服务' : 'Reload failed')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(() => plugin.request('stage.reload'), '刷新失败', 'Refresh failed')
 }
 
 async function handleToggle(checked: boolean): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.toggle', { enabled: checked })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '切换显示失败' : 'Failed to toggle pets')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(() => plugin.request('stage.toggle', { enabled: checked }), '切换失败', 'Toggle failed')
+}
+
+async function handleDemo(): Promise<void> {
+  await runAction(() => plugin.request('stage.demo'), '演示失败', 'Demo failed')
 }
 
 async function handleResetPositions(): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.resetPositions')
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '重置位置失败' : 'Failed to reset positions')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleTrackAllChange(checked: boolean): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setTrackAllWorkspaces', { trackAllWorkspaces: checked })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新工作区跟踪失败' : 'Failed to update workspace tracking')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleShowAllChange(checked: boolean): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setShowDiscoveredBots', { showDiscoveredBots: checked })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新常驻模式失败' : 'Failed to update resident mode')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleClickVoiceChange(checked: boolean): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setClickVoice', { ttsSpeakEnabled: checked })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新点击发声失败' : 'Failed to update click voice')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handlePrivacyDemoChange(checked: boolean): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setPrivacyDemoMode', { privacyDemoMode: checked })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新录屏演示模式失败' : 'Failed to update privacy demo mode')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleAppearanceScopeChange(val: string): Promise<void> {
-  const scope: AppearanceScope = val === 'focused' || val === 'all' ? val : 'engaged'
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setAppearanceScope', { appearanceScope: scope })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新出场范围失败' : 'Failed to update appearance scope')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(() => plugin.request('stage.resetPositions'), '重置失败', 'Reset failed')
 }
 
 async function handleDockEdgeChange(val: string): Promise<void> {
   const edge: DockEdge =
     val === 'bottom-left' || val === 'bottom-right' || val === 'above-composer' ? val : 'auto'
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setDockEdge', { dockEdge: edge })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新停靠位置失败' : 'Failed to update dock position')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(() => plugin.request('stage.setDockEdge', { dockEdge: edge }), '更新停靠失败', 'Failed to update dock')
+}
+
+async function handleAppearanceScopeChange(val: string): Promise<void> {
+  const scope: AppearanceScope = val === 'engaged' || val === 'focused' ? val : 'all'
+  await runAction(
+    () => plugin.request('stage.setAppearanceScope', { appearanceScope: scope }),
+    '更新触发失败',
+    'Failed to update trigger'
+  )
+}
+
+async function handleClickVoiceChange(checked: boolean): Promise<void> {
+  await runAction(
+    () => plugin.request('stage.setClickVoice', { ttsSpeakEnabled: checked }),
+    '更新失败',
+    'Update failed'
+  )
+}
+
+async function handleShowAllChange(checked: boolean): Promise<void> {
+  await runAction(
+    () => plugin.request('stage.setShowDiscoveredBots', { showDiscoveredBots: checked }),
+    '更新失败',
+    'Update failed'
+  )
+}
+
+async function handleTrackAllChange(checked: boolean): Promise<void> {
+  await runAction(
+    () => plugin.request('stage.setTrackAllWorkspaces', { trackAllWorkspaces: checked }),
+    '更新失败',
+    'Update failed'
+  )
 }
 
 async function handleBotPetChange(botId: string, val: string): Promise<void> {
   const petId: string | null = val === '__auto__' ? null : val
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.setBotPet', { botId, petId })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '更新角色外观失败' : 'Failed to update pet skin')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(
+    () => plugin.request('stage.setBotPet', { botId, petId }),
+    '更新外观失败',
+    'Failed to update skin'
+  )
 }
 
 async function handleUnhideBot(botId: string): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.unhideBot', { botId })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '恢复显示失败' : 'Failed to restore pet')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleShowAllHidden(): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.showAllHidden')
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '恢复隐藏角色失败' : 'Failed to restore hidden pets')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(() => plugin.request('stage.unhideBot', { botId }), '显示失败', 'Failed to show')
 }
 
 async function handleUnpinBot(botId: string): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.unpinBot', { botId })
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '取消固定失败' : 'Failed to unpin pet')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleDemo(): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.demo')
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '触发演示失败' : 'Failed to start demo')
-  } finally {
-    set(busy, false)
-  }
-}
-
-async function handleClearBubbles(): Promise<void> {
-  set(busy, true)
-  try {
-    const res = await plugin.request('stage.clear')
-    set(snapshot, res.snapshot)
-    showNotice(res.message)
-  } catch {
-    showNotice(isZhContext() ? '清空气泡失败' : 'Failed to clear bubbles')
-  } finally {
-    set(busy, false)
-  }
+  await runAction(() => plugin.request('stage.unpinBot', { botId }), '归位失败', 'Failed to unpin')
 }
 
 export function setup(ctx: PanelContext): void {
@@ -320,14 +179,14 @@ export function setup(ctx: PanelContext): void {
       const prev = read(snapshot)
       set(snapshot, next)
       if (prev && !prev.stageOnline && next.stageOnline) {
-        showNotice('')
+        clearError()
       }
     }),
     {
       dispose() {
-        if (noticeClearTimer) {
-          clearTimeout(noticeClearTimer)
-          noticeClearTimer = null
+        if (errorClearTimer) {
+          clearTimeout(errorClearTimer)
+          errorClearTimer = null
         }
       }
     }
@@ -338,14 +197,15 @@ export function setup(ctx: PanelContext): void {
 export default function PetStagePanel() {
   const state = read(snapshot)
   const isBusy = read(busy)
-  const message = read(notice)
+  const err = read(errorNotice)
+  const advancedOpen = read(showAdvanced)
 
   if (!state) {
     const zh = isZhContext()
     return (
-      <Stack gap="md">
+      <Stack gap="sm">
         <Row gap="xs" align="center">
-          <Spinner label={zh ? '正在连接桌宠服务' : 'Connecting to OrcaPetStage'} />
+          <Spinner label={zh ? '连接中' : 'Connecting'} />
           <Text muted size="sm">{zh ? '连接中…' : 'Connecting…'}</Text>
         </Row>
       </Stack>
@@ -354,19 +214,26 @@ export default function PetStagePanel() {
 
   const zh = state.language === 'zh'
   const controlsDisabled = isBusy || !state.stageOnline || !state.enabled
-  const scopeOptions = [
-    { value: 'engaged', label: zh ? '仅最近互动' : 'Recent & Focused' },
-    { value: 'focused', label: zh ? '仅当前窗口' : 'Focused Only' },
-    { value: 'all', label: zh ? '全部后台' : 'All Activity' }
-  ]
+  const hasAnchoredOrHidden =
+    state.hiddenBots.length > 0 ||
+    state.discoveredBots.some((b) => b.anchored) ||
+    state.activeBots.some((b) => b.anchored)
+
   const dockOptions = [
-    { value: 'auto', label: zh ? '自动贴边' : 'Auto Edge' },
-    { value: 'bottom-left', label: zh ? '左下角' : 'Bottom Left' },
-    { value: 'bottom-right', label: zh ? '右下角' : 'Bottom Right' },
-    { value: 'above-composer', label: zh ? '输入框上方' : 'Above Composer' }
+    { value: 'auto', label: zh ? '自动' : 'Auto' },
+    { value: 'bottom-left', label: zh ? '左下' : 'Bottom Left' },
+    { value: 'bottom-right', label: zh ? '右下' : 'Bottom Right' },
+    { value: 'above-composer', label: zh ? '输入框上方' : 'Above Input' }
   ]
+
+  const scopeOptions = [
+    { value: 'all', label: zh ? '全部工作' : 'All Activity' },
+    { value: 'engaged', label: zh ? '近期互动' : 'Recent' },
+    { value: 'focused', label: zh ? '仅当前窗口' : 'Focused Only' }
+  ]
+
   const petOptions = [
-    { value: '__auto__', label: zh ? '自动匹配' : 'Auto' },
+    { value: '__auto__', label: zh ? '自动' : 'Auto' },
     ...state.discoveredPets.map((pet) => ({
       value: pet.id,
       label: pet.displayName
@@ -374,275 +241,169 @@ export default function PetStagePanel() {
     { value: '__procedural__', label: zh ? '内置像素' : 'Built-in Pixel' }
   ]
 
-  const visibleActiveBots = state.privacyDemoMode
-    ? state.activeBots.filter((b) => b.simulated || b.bot === state.focusedBot)
-    : state.activeBots
-
   return (
     <Stack gap="md">
-      <Card title={zh ? '像素桌宠' : 'Orca Pet Stage'}>
-        <Stack gap="sm">
-          <Row gap="xs" align="center" wrap>
-            <Badge tone={state.stageOnline ? 'success' : 'danger'}>
-              {state.stageOnline ? (zh ? '已连接' : 'Online') : (zh ? '未连接' : 'Offline')}
-            </Badge>
-            <Badge tone={state.enabled ? 'accent' : 'neutral'}>
-              {state.enabled
-                ? (state.visible ? (zh ? '显示中' : 'Visible') : (zh ? '待机' : 'Standby'))
-                : (zh ? '已关闭' : 'Off')}
-            </Badge>
-            <Badge tone={state.discoveredPetsCount > 0 ? 'success' : 'neutral'}>
-              {state.discoveredPetsCount > 0
-                ? `${state.discoveredPetsCount} .codex-pet`
-                : (zh ? '内置像素' : 'Built-in Pixel')}
-            </Badge>
-            {state.hiddenBots.length > 0 ? (
-              <Badge tone="warning">
-                {zh ? `已隐藏 ${state.hiddenBots.length}` : `${state.hiddenBots.length} hidden`}
-              </Badge>
-            ) : null}
-            {state.ttsConfigured ? (
-              <Badge tone={state.ttsOnline ? 'success' : 'warning'}>
-                {state.ttsOnline ? (zh ? '语音在线' : 'TTS Online') : (zh ? '语音离线' : 'TTS Offline')}
-              </Badge>
-            ) : null}
-            {state.privacyDemoMode ? (
-              <Badge tone="accent">
-                {zh ? '录屏隐私中' : 'Privacy Demo'}
-              </Badge>
-            ) : null}
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="sm">
+          <Row align="center" gap="sm">
+            <Text
+              size="xs"
+              tone={state.stageOnline ? 'success' : undefined}
+              muted={!state.stageOnline}
+            >
+              {state.stageOnline ? (zh ? '● 运行中' : '● Running') : (zh ? '○ 未运行' : '○ Offline')}
+            </Text>
+            <Switch
+              label={zh ? '启用' : 'Enabled'}
+              checked={state.enabled}
+              disabled={isBusy || !state.stageOnline}
+              onChange={handleToggle}
+            />
           </Row>
-
-          <Switch
-            label={zh ? '显示桌宠' : 'Show pets'}
-            checked={state.enabled}
-            disabled={isBusy || !state.stageOnline}
-            onChange={handleToggle}
-          />
-
-          {state.stageOnline && !state.enabled ? (
-            <Text muted size="xs">
-              {zh ? '桌宠已关闭，开启上方开关即可恢复显示。' : 'Pets are off — turn on Show pets above to resume.'}
-            </Text>
-          ) : null}
-
-          <Select
-            label={zh ? '停靠位置' : 'Dock position'}
-            value={state.dockEdge}
-            options={dockOptions}
-            disabled={controlsDisabled}
-            onChange={(val) => {
-              void handleDockEdgeChange(val)
-            }}
-          />
-
-          <Select
-            label={zh ? '出场范围' : 'Appearance scope'}
-            value={state.appearanceScope}
-            options={scopeOptions}
-            disabled={controlsDisabled || state.showDiscoveredBots}
-            onChange={(val) => {
-              void handleAppearanceScopeChange(val)
-            }}
-          />
-          {state.showDiscoveredBots ? (
-            <Text muted size="xs">
-              {zh ? '已开启全员常驻，出场范围暂不生效。' : 'Disabled while Keep all on stage is enabled.'}
-            </Text>
-          ) : null}
-
-          <Switch
-            label={zh ? '全员常驻' : 'Keep all on stage'}
-            checked={state.showDiscoveredBots}
-            disabled={controlsDisabled}
-            onChange={handleShowAllChange}
-          />
-
-          <Switch
-            label={zh ? '点击发声' : 'Click voice'}
-            checked={state.ttsSpeakEnabled}
-            disabled={controlsDisabled}
-            onChange={handleClickVoiceChange}
-          />
-
-          <Switch
-            label={zh ? '录屏演示模式' : 'Privacy demo mode'}
-            checked={state.privacyDemoMode}
-            disabled={controlsDisabled}
-            onChange={handlePrivacyDemoChange}
-          />
-
-          <Switch
-            label={zh ? '同时跟踪代码工作区' : 'Track code workspaces'}
-            checked={state.trackAllWorkspaces}
-            disabled={controlsDisabled}
-            onChange={handleTrackAllChange}
-          />
-
-          <Row gap="xs" wrap>
+          <Row align="center" gap="xs">
             <Button
-              variant="solid"
-              tone="accent"
-              icon="play"
+              variant="outline"
+              size="sm"
               disabled={controlsDisabled}
               onPress={handleDemo}
             >
               {zh ? '演示' : 'Demo'}
             </Button>
-            <Button
-              variant="outline"
-              tone="neutral"
-              icon="stop"
-              disabled={controlsDisabled}
-              onPress={handleClearBubbles}
-            >
-              {zh ? '清空气泡' : 'Clear Bubbles'}
-            </Button>
-            <Button
-              variant="outline"
-              tone="neutral"
+            <IconButton
               icon="refresh"
-              disabled={controlsDisabled}
-              onPress={handleResetPositions}
-            >
-              {zh ? '重置位置' : 'Reset Positions'}
-            </Button>
-            <Button
+              label={zh ? '刷新' : 'Refresh'}
               variant="ghost"
-              icon="refresh"
+              size="sm"
               disabled={isBusy}
               onPress={handleReload}
-            >
-              {zh ? '刷新' : 'Refresh'}
-            </Button>
+            />
           </Row>
+        </Row>
 
-          {state.hiddenBots.length > 0 && state.stageOnline ? (
-            <Row gap="xs" align="center">
-              <Button
-                variant="ghost"
-                disabled={isBusy}
-                onPress={handleShowAllHidden}
-              >
-                {zh ? `恢复全部隐藏 (${state.hiddenBots.length})` : `Show all hidden (${state.hiddenBots.length})`}
-              </Button>
-            </Row>
-          ) : null}
+        {!state.stageOnline ? (
+          <Text muted size="xs">{offlineHint(state, zh)}</Text>
+        ) : null}
 
-          {message ? (
-            <Text muted size="xs">{message}</Text>
-          ) : null}
-
-          <Text muted size="xs">
-            {zh ? '轻点互动 · 拖动安家 · 右键菜单' : 'Click to interact · Drag to pin · Right-click menu'}
-          </Text>
-        </Stack>
-      </Card>
+        {err ? (
+          <Text tone="danger" size="xs">{err}</Text>
+        ) : null}
+      </Stack>
 
       <Separator />
 
-      <Stack gap="xs">
-        <Heading level={3}>
-          {zh ? `场上角色 (${visibleActiveBots.length})` : `Active Pets (${visibleActiveBots.length})`}
-        </Heading>
-        {!state.stageOnline ? (
-          <EmptyState
-            icon="warning"
-            title={zh ? '未连接到本地桌宠' : 'Cannot reach OrcaPetStage'}
-            description={offlineHint(state, zh)}
+      <Stack gap="sm">
+        <Select
+          label={zh ? '停靠' : 'Dock'}
+          value={state.dockEdge}
+          options={dockOptions}
+          disabled={controlsDisabled}
+          onChange={(val) => {
+            void handleDockEdgeChange(val)
+          }}
+        />
+
+        <Select
+          label={zh ? '触发' : 'Trigger'}
+          value={state.appearanceScope}
+          options={scopeOptions}
+          disabled={controlsDisabled || state.showDiscoveredBots}
+          onChange={(val) => {
+            void handleAppearanceScopeChange(val)
+          }}
+        />
+
+        <Switch
+          label={zh ? '点击发声' : 'Click Voice'}
+          checked={state.ttsSpeakEnabled}
+          disabled={controlsDisabled}
+          onChange={handleClickVoiceChange}
+        />
+
+        <Switch
+          label={zh ? '全员常驻' : 'Keep All'}
+          checked={state.showDiscoveredBots}
+          disabled={controlsDisabled}
+          onChange={handleShowAllChange}
+        />
+
+        {advancedOpen ? (
+          <Switch
+            label={zh ? '代码工作区' : 'Code Workspaces'}
+            checked={state.trackAllWorkspaces}
+            disabled={controlsDisabled}
+            onChange={handleTrackAllChange}
           />
-        ) : visibleActiveBots.length === 0 ? (
-          <Stack gap="xs">
-            <EmptyState
-              icon="bot"
-              title={zh ? '当前空闲' : 'Stage is clear'}
-              description={zh ? '有角色开始工作或发言时会自动跑出来。' : 'Active pets appear automatically when working or speaking.'}
-            />
-            {state.enabled ? (
-              <Row gap="xs">
-                <Button
-                  variant="solid"
-                  tone="accent"
-                  icon="play"
-                  disabled={isBusy}
-                  onPress={handleDemo}
-                >
-                  {zh ? '立刻体验演示' : 'Try Demo Now'}
-                </Button>
-              </Row>
-            ) : null}
-          </Stack>
-        ) : (
-          <List label={zh ? '场上角色' : 'Active pets'}>
-            {visibleActiveBots.map((entry) => {
-              const tag = phaseLabel(entry.phase, zh)
-              const desc = state.privacyDemoMode && !entry.simulated
-                ? (zh ? '录屏隐私保护中' : 'Hidden in privacy demo mode')
-                : entry.bubbleText
-                  ? `${entry.bubbleFromTTS ? (zh ? '[语音] ' : '[Voice] ') : ''}${entry.bubbleText}`
-                  : animationLabel(entry.animation, zh)
-              return (
-                <ListItem
-                  key={entry.bot}
-                  icon="bot"
-                  title={entry.displayName}
-                  description={desc}
-                  current={state.focusedBot === entry.bot}
-                >
-                  <Row gap="xs" align="center">
-                    <Badge tone={tag.tone}>{tag.text}</Badge>
-                    {entry.anchored ? (
-                      <Button
-                        variant="ghost"
-                        disabled={isBusy}
-                        onPress={() => {
-                          void handleUnpinBot(entry.bot)
-                        }}
-                      >
-                        {zh ? '取消固定' : 'Unpin'}
-                      </Button>
-                    ) : null}
-                  </Row>
-                </ListItem>
-              )
-            })}
-          </List>
-        )}
+        ) : null}
+
+        <Row justify="between" align="center" gap="sm">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={controlsDisabled || !hasAnchoredOrHidden}
+            onPress={handleResetPositions}
+          >
+            {zh ? '重置位置' : 'Reset Positions'}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={advancedOpen ? 'collapse' : 'expand'}
+            disabled={controlsDisabled}
+            onPress={() => {
+              set(showAdvanced, !advancedOpen)
+            }}
+          >
+            {zh ? '高级' : 'Advanced'}
+          </Button>
+        </Row>
       </Stack>
 
-      {state.stageOnline && state.discoveredBots.length > 0 && !state.privacyDemoMode ? (
+      {state.stageOnline && state.discoveredBots.length > 0 ? (
         <>
           <Separator />
-          <Stack gap="xs">
-            <Heading level={3}>
-              {zh ? `角色外观 (${state.discoveredBots.length})` : `Pet Skins (${state.discoveredBots.length})`}
-            </Heading>
-            <Stack gap="sm">
+          <Stack gap="sm">
+            <Heading level={3}>{zh ? '角色外观' : 'Skins'}</Heading>
+            <Stack gap="xs">
               {state.discoveredBots.map((bot) => (
-                <Stack key={bot.id} gap="xs">
-                  <Select
-                    label={bot.hidden ? `${bot.displayName} (${zh ? '已隐藏' : 'Hidden'})` : bot.displayName}
-                    value={bot.explicitPetId ?? '__auto__'}
-                    options={petOptions}
-                    disabled={isBusy}
-                    onChange={(val) => {
-                      void handleBotPetChange(bot.id, val)
-                    }}
-                  />
-                  {bot.hidden ? (
-                    <Row gap="xs">
+                <Row key={bot.id} justify="between" align="center" gap="xs">
+                  <Text size="sm" truncate>{bot.displayName}</Text>
+                  <Row align="center" gap="xs">
+                    <Select
+                      label={bot.displayName}
+                      labelHidden
+                      value={bot.explicitPetId ?? '__auto__'}
+                      options={petOptions}
+                      disabled={isBusy}
+                      onChange={(val) => {
+                        void handleBotPetChange(bot.id, val)
+                      }}
+                    />
+                    {bot.hidden ? (
                       <Button
-                        variant="outline"
+                        variant="ghost"
+                        size="sm"
                         disabled={isBusy}
                         onPress={() => {
                           void handleUnhideBot(bot.id)
                         }}
                       >
-                        {zh ? `显示 ${bot.displayName}` : `Show ${bot.displayName}`}
+                        {zh ? '显示' : 'Show'}
                       </Button>
-                    </Row>
-                  ) : null}
-                </Stack>
+                    ) : null}
+                    {bot.anchored ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isBusy}
+                        onPress={() => {
+                          void handleUnpinBot(bot.id)
+                        }}
+                      >
+                        {zh ? '归位' : 'Unpin'}
+                      </Button>
+                    ) : null}
+                  </Row>
+                </Row>
               ))}
             </Stack>
           </Stack>

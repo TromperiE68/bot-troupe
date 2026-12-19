@@ -261,7 +261,7 @@ cat <<'GUIDE'
 ✅ Installation complete!
 
 Quick 3-step verification:
-  1. Open Orca -> click "Pet Stage" in the right sidebar -> verify badge shows "Online / 已连接".
+  1. Open Orca -> click "Pet Stage" in the right sidebar -> verify status shows "Running / 运行中".
   2. Click "Demo / 演示" to summon 3 pixel pets in the safe edge tray (zero composer overlap).
   3. Click a pet to interact, drag it to pin anywhere (Esc cancels), or right-click / Ctrl+Click for the menu.
 GUIDE

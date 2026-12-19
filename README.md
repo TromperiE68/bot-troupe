@@ -36,7 +36,7 @@ cd orca-pet-stage
 
 ### 3-Step Verification Inside Orca
 
-1. **Open the panel**: Click **Pet Stage** in Orca's right sidebar and confirm the badge reads **Online / 已连接**.
+1. **Open the panel**: Click **Pet Stage** in Orca's right sidebar and confirm the status reads **Running / 运行中**.
 2. **Trigger the premiere demo**: Click **Demo / 演示** to summon 3 distinct pixel pets cleanly into the safe edge tray with zero overlap over your chat input.
 3. **Interact directly**: **Left-click** a pet for a hop & bubble, **drag** it anywhere to pin (press `Esc` to cancel), or **Right-Click / `Ctrl+Click`** for the minimal menu.
 
@@ -64,16 +64,15 @@ cd orca-pet-stage
   - Hard TTL watchdog (`14s` max), streaming-only post-play hold, and multi-chunk `chunk_index` tracking keep long voice replies cleanly synchronized without frozen bubbles.
 - **60fps Fluid Motion & Zero-Idle Power Budget**:
   - Runs at 60fps during active movement/dragging, steps down to ~9Hz while standing still, sleeps at **0% render CPU** when hidden or idle, and automatically honors macOS **Reduce Motion** and **Low Power Mode**.
-- **Noise-Free On-Demand Appearance, True Refresh & Per-Pet Show**:
-  - Default `appearanceScope: "engaged"` only summons bots you are actively focusing or interacted with recently (`engagedWindowSec`, default `600s`), never evicting active `working`/`waiting` bots and filtering replayed startup noise.
-  - Sidebar **Refresh / 刷新** performs a true `POST /reload` (hot-reloading local `config.json`, bots, and `.codex-pet` packs).
+- **Noise-Free Cross-Bot Appearance & Minimalist Native Sidebar**:
+  - Default `appearanceScope: "all"` lets any active or speaking bot appear naturally during cross-bot collaboration (with `maxConcurrentPets: 3`, cold-start/replay guards, and optional `"engaged"` / `"focused"` quiet modes).
+  - Streamlined right sidebar focuses on everyday controls (enable toggle, **Demo / 演示**, true `POST /reload` hot-reload, **Reset Positions**, **Trigger** scope, **Keep All**, **Skins**, per-pet **Show / Unpin**, and collapsible **Advanced** settings) with zero debug clutter.
   - Hidden pets can be restored individually (`Show / 显示`) without resetting other pins, and `Reset Positions` clears drag anchors without silently unhiding hidden pets.
   - Trackpad-friendly **`Ctrl+Click`** opens the same minimal zh/en menu as Right-Click (`Free Roam`, `Hide`, `Reset Positions`, `Close`).
-- **Hardened Local HTTP Security & Privacy Demo Mode**:
+- **Hardened Local HTTP Security (`127.0.0.1:19882`)**:
   - Binds strictly to IPv4 loopback (`127.0.0.1:19882`) with `Host` / `Origin` / `Sec-Fetch-Site` anti-DNS-rebinding & CSRF checks, `Content-Type: application/json`, 256KB body cap, and a 32-byte random Bearer token at `~/.local/share/orca-pet-stage/auth.token` (`0600`).
   - Privileged settings (`ttsStatusUrl`, `ttsSpeakUrl`, `ttsSpeakCommand`, `petsDirs`, `allowNonLoopbackTts`, and arbitrary filesystem paths in `botPets`) can **only** be edited in local `~/.config/orca-pet-stage/config.json` or environment variables—never over HTTP `POST /config`.
   - `GET /health` omits plaintext config; `GET /state` redacts local user home paths and never dumps historical private chat transcripts.
-  - Toggle **Privacy Demo Mode (`privacyDemoMode`)** in the sidebar to fold private bubble previews during live streams or screen recordings.
 
 ---
 
@@ -158,10 +157,9 @@ All fields are optional. After editing `config.json`, click **Refresh / 刷新**
   "bottomSafeInset": 156.0,
   "roamRadiusPt": 75.0,
   "showDiscoveredBots": false,
-  "appearanceScope": "engaged",
+  "appearanceScope": "all",
   "engagedWindowSec": 600,
   "maxConcurrentPets": 3,
-  "privacyDemoMode": false,
   "petsDirs": [
     "~/.config/orca-pet-stage/pets"
   ],
@@ -193,10 +191,9 @@ All fields are optional. After editing `config.json`, click **Refresh / 刷新**
 | `bubbleDurationSec` | `7.0` | `3.0 – 15.0` s | Display duration for completion and fixed-duration bubbles. |
 | `language` | `"auto"` | `"auto"` / `"en"` / `"zh"` | Menu, bubble tag, and fallback message language. |
 | `showDiscoveredBots` | `false` | boolean | `false` = on-demand only; `true` = keep all discovered bots on screen. |
-| `appearanceScope` | `"engaged"` | `"engaged"` / `"focused"` / `"all"` | Controls automatic appearance (bypassed when `showDiscoveredBots: true`). |
+| `appearanceScope` | `"all"` | `"all"` / `"engaged"` / `"focused"` | Controls automatic appearance (bypassed when `showDiscoveredBots: true`). |
 | `engagedWindowSec` | `600` | `60 – 7200` s | Recency window for `appearanceScope: "engaged"`. |
 | `maxConcurrentPets` | `3` | `1 – 12` | Max concurrent active pets (prioritizes focused, interacting/speaking, earlier entrants). |
-| `privacyDemoMode` | `false` | boolean | Folds private bubble text previews in the sidebar for screen recording. |
 | `ttsStatusUrl` / `ttsSpeakUrl` | `null` | Loopback `http(s)://127.0.0.1` / `localhost` / `[::1]` | **Local-config only.** Redirects disabled; set `allowNonLoopbackTts: true` locally only for LAN/remote endpoints. |
 | `ttsSpeakCommand` | `null` | Whitespace-separated argv template | **Local-config only.** Executed directly via `Process` (**never** through a shell); supports `{bot}`, `{text}`, `{lang}`, `{emotion}` and `ORCA_PET_*` env vars. |
 | `clickCooldownSec` | `3.5` | seconds | Per-pet cooldown between click-to-speak triggers. |
@@ -224,7 +221,7 @@ All fields are optional. After editing `config.json`, click **Refresh / 刷新**
 | `GET /state` | Redacted stage snapshot (window frames, active/hidden/anchored bots, bubbles; no raw home paths or chat transcripts). |
 | `POST /event` | Push `agent.status`, `workspace.changed`, or `sync` events. |
 | `POST /bubble` | Display a retro speech bubble above any bot (enforces appearance scope & hard TTL watchdog). |
-| `POST /config` | Hot-patch non-privileged config fields (`enabled`, `dockEdge`, `appearanceScope`, `privacyDemoMode`, `botPets` pack IDs, etc.). |
+| `POST /config` | Hot-patch non-privileged config fields (`enabled`, `dockEdge`, `appearanceScope`, `botPets` pack IDs, etc.). |
 | `POST /reset-positions` | Clear custom drag anchors (preserves individually hidden pets). |
 | `POST /pet/action` | Per-pet actions (`free_roam`, `hide`, `show`, `click`). |
 | `POST /simulate` | Run stage simulations: `{"action":"demo"}`, `{"action":"clear"}`, or `{"action":"set","bots":[...]}`. |

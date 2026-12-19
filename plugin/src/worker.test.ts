@@ -35,10 +35,9 @@ function installStageFetchMock(initial?: {
   let dutyBot: string | null = null
   let trackAllWorkspaces = false
   let showDiscoveredBots = false
-  let appearanceScope: AppearanceScope = initial?.appearanceScope ?? 'engaged'
+  let appearanceScope: AppearanceScope = initial?.appearanceScope ?? 'all'
   let dockEdge: 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer' = 'auto'
   let ttsSpeakEnabled = true
-  let privacyDemoMode = false
   let engagedWindowSec = initial?.engagedWindowSec ?? 600
   let maxConcurrentPets = initial?.maxConcurrentPets ?? 3
   const ttsPlaying = initial?.ttsPlaying ?? false
@@ -100,7 +99,6 @@ function installStageFetchMock(initial?: {
           appearanceScope,
           dockEdge,
           ttsSpeakEnabled,
-          privacyDemoMode,
           engagedWindowSec,
           maxConcurrentPets,
           botPets
@@ -147,7 +145,6 @@ function installStageFetchMock(initial?: {
         dockEdge = main.normalizeDockEdge(body.dockEdge)
       }
       if (typeof body?.ttsSpeakEnabled === 'boolean') ttsSpeakEnabled = body.ttsSpeakEnabled
-      if (typeof body?.privacyDemoMode === 'boolean') privacyDemoMode = body.privacyDemoMode
       if (typeof body?.engagedWindowSec === 'number') engagedWindowSec = body.engagedWindowSec
       if (typeof body?.maxConcurrentPets === 'number') maxConcurrentPets = body.maxConcurrentPets
       if (body?.botPets && typeof body.botPets === 'object') {
@@ -314,7 +311,7 @@ test('dynamically detects bots, syncs toggle & resetPositions, and handles botPe
   assert.equal(unhideRes.ok, true)
   assert.deepEqual(unhideRes.snapshot.hiddenBots, [])
 
-  // Demo, dockEdge, clickVoice, privacyDemoMode, botPet assignment, trackAllWorkspaces, and clear bubbles
+  // Demo, dockEdge, clickVoice, botPet assignment, trackAllWorkspaces, and clear bubbles
   const demoRes = await worker.request('stage.demo')
   assert.equal(demoRes.ok, true)
   assert.equal(demoRes.snapshot.activeCount, 2)
@@ -327,13 +324,13 @@ test('dynamically detects bots, syncs toggle & resetPositions, and handles botPe
   assert.equal(voiceRes.ok, true)
   assert.equal(voiceRes.snapshot.ttsSpeakEnabled, false)
 
-  const privRes = await worker.request('stage.setPrivacyDemoMode', { privacyDemoMode: true })
-  assert.equal(privRes.ok, true)
-  assert.equal(privRes.snapshot.privacyDemoMode, true)
-
   const petRes = await worker.request('stage.setBotPet', { botId: 'atlas', petId: 'owl-coder' })
   assert.equal(petRes.ok, true)
   assert.equal(petRes.snapshot.discoveredBots.find((b) => b.id === 'atlas')?.explicitPetId, 'owl-coder')
+
+  const scopeEngagedRes = await worker.request('stage.setAppearanceScope', { appearanceScope: 'engaged' })
+  assert.equal(scopeEngagedRes.ok, true)
+  assert.equal(scopeEngagedRes.snapshot.appearanceScope, 'engaged')
 
   const scopeAllRes = await worker.request('stage.setAppearanceScope', { appearanceScope: 'all' })
   assert.equal(scopeAllRes.ok, true)
@@ -528,6 +525,83 @@ test('filters group-* directories and local bot folders missing bot.json', () =>
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('default all scope lets unvisited background bot appear immediately during cross-bot handoff while blocking standalone done replay', async () => {
+  let fakeNow = 900_000
+  main.setClockForTesting(() => fakeNow)
+
+  assert.equal(main.normalizeAppearanceScope(undefined), 'all')
+  assert.equal(main.normalizeAppearanceScope('engaged'), 'engaged')
+  assert.equal(main.normalizeAppearanceScope('focused'), 'focused')
+
+  // Default stage config uses appearanceScope: 'all'
+  const calls = installStageFetchMock()
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
+          { id: 'ws-nova', kind: 'folder', name: 'Nova', path: '/home/dev/.orca/bots/nova', branch: null, hostId: 'local' },
+          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-atlas',
+        branch: '',
+        displayName: 'Atlas',
+        terminals: []
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  fakeNow += 4000
+
+  // User stays focused on Atlas; unvisited Nova starts working via cross-bot handoff -> MUST immediately emit working
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-nova',
+    workspaceListId: 'ws-nova',
+    paneKey: 'pane-nova-handoff',
+    sessionId: 'sess-nova-handoff',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  assert.equal(
+    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'nova' && c.body?.state === 'working').length,
+    1
+  )
+
+  // Nova finishes work -> emits done cleanly
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-nova',
+    workspaceListId: 'ws-nova',
+    paneKey: 'pane-nova-handoff',
+    sessionId: 'sess-nova-handoff',
+    state: 'done',
+    receivedAt: fakeNow + 150,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 145 }
+  })
+  assert.equal(
+    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'nova' && c.body?.state === 'done').length,
+    1
+  )
+
+  // Unvisited Echo receives standalone replayed `done` without prior `working` -> MUST still be blocked
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-echo',
+    workspaceListId: 'ws-echo',
+    paneKey: 'pane-echo-replay',
+    sessionId: 'sess-echo-replay',
+    state: 'done',
+    receivedAt: fakeNow + 200,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 195 }
+  })
+  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo').length, 0)
+
+  await worker.deactivate()
 })
 
 test('enforces engaged (10m window), focused, and all appearanceScope rules', async () => {

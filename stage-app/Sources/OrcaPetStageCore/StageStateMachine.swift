@@ -173,15 +173,7 @@ public struct StageBotState: Equatable, Sendable {
         placement != nil
     }
 
-    public func jsonObject(petPackId: String? = nil, screenPosition: CGPoint? = nil, privacyRedacted: Bool = false) -> [String: Any] {
-        let outBubbleText: Any = {
-            guard let text = bubble?.text else { return NSNull() }
-            if privacyRedacted && !isSimulated && (bubble?.kind == .tts || bubble?.kind == .done) {
-                return NSNull()
-            }
-            return text
-        }()
-
+    public func jsonObject(petPackId: String? = nil, screenPosition: CGPoint? = nil) -> [String: Any] {
         var obj: [String: Any] = [
             "bot": botId,
             "display_name": displayName,
@@ -198,7 +190,7 @@ public struct StageBotState: Equatable, Sendable {
             "simulated": isSimulated,
             "animation": animation.rawValue,
             "frame_index": frameIndex,
-            "bubble_text": outBubbleText,
+            "bubble_text": bubble?.text as Any? ?? NSNull(),
             "bubble_kind": bubble?.kind.rawValue as Any? ?? NSNull(),
             "bubble_from_tts": bubble?.isFromTTS ?? false,
             "bubble_source": bubble?.source as Any? ?? NSNull(),
