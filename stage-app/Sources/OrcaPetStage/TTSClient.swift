@@ -24,7 +24,7 @@ final class TTSClient {
     private let session: URLSession
     private let delegate = NoRedirectSessionDelegate()
     private var timer: DispatchSourceTimer?
-    private var currentIntervalMs: Int = 1500
+    private var currentIntervalMs: Int = 850
     private var isStarted: Bool = false
     private var isFastPolling: Bool = false
     private var fastPollGraceUntil: Double = 0.0
@@ -73,14 +73,14 @@ final class TTSClient {
         }
     }
 
-    /// Briefly boost polling cadence when a bot just finished or clicked to speak, then drop back to 1500ms idle polling.
+    /// Briefly boost polling cadence when a bot just finished or clicked to speak, then drop back to 850ms idle polling.
     func boostPolling(forSeconds duration: Double = 8.0) {
         let now = Date().timeIntervalSince1970
         fastPollGraceUntil = max(fastPollGraceUntil, now + duration)
         updateCadence()
     }
 
-    /// Fast-polls only while TTS is actively playing/synthesizing (or within brief boost window); idles at 1500ms otherwise.
+    /// Fast-polls while TTS is actively playing/synthesizing (or within brief boost window); idles at 850ms (< 1s) otherwise.
     func setActivePlayback(_ playing: Bool) {
         isFastPolling = playing
         updateCadence()
@@ -91,7 +91,7 @@ final class TTSClient {
         if isFastPolling || now < fastPollGraceUntil {
             return 450
         }
-        return 1500
+        return 850
     }
 
     private func updateCadence() {
@@ -138,7 +138,7 @@ final class TTSClient {
         t.schedule(
             deadline: .now() + .milliseconds(intervalMs),
             repeating: .milliseconds(intervalMs),
-            leeway: .milliseconds(intervalMs >= 1500 ? 120 : 50)
+            leeway: .milliseconds(intervalMs >= 800 ? 80 : 50)
         )
         t.setEventHandler { [weak self] in
             self?.pollOnce()

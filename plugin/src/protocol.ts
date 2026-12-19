@@ -1,4 +1,4 @@
-export type AppearanceScope = 'engaged' | 'focused' | 'all'
+export type AppearanceScope = 'all' | 'engaged' | 'focused'
 export type DockEdge = 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer'
 export type ResolvedDockMode = 'bottom-left' | 'bottom-right' | 'above-composer'
 export type StageErrorKind = 'unreachable' | 'auth_failed' | 'port_conflict' | null
@@ -58,7 +58,6 @@ export interface StagePanelSnapshot {
   ttsOnline: boolean
   ttsSpeakConfigured: boolean
   ttsSpeakEnabled: boolean
-  privacyDemoMode: boolean
   focusedBot: string | null
   activeCount: number
   hiddenBots: string[]
@@ -85,7 +84,6 @@ declare module 'orca' {
     'stage.setAppearanceScope': { input: { appearanceScope: AppearanceScope }; output: StageActionResult }
     'stage.setDockEdge': { input: { dockEdge: DockEdge }; output: StageActionResult }
     'stage.setClickVoice': { input: { ttsSpeakEnabled: boolean }; output: StageActionResult }
-    'stage.setPrivacyDemoMode': { input: { privacyDemoMode: boolean }; output: StageActionResult }
     'stage.unhideBot': { input: { botId: string }; output: StageActionResult }
     'stage.showAllHidden': { output: StageActionResult }
     'stage.unpinBot': { input: { botId: string }; output: StageActionResult }

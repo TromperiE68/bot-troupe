@@ -96,6 +96,7 @@ jobs:
             export const Card: any
             export const EmptyState: any
             export const Heading: any
+            export const IconButton: any
             export const List: any
             export const ListItem: any
             export const Row: any

@@ -36,7 +36,7 @@ cd orca-pet-stage
 
 ### 3 步首映验证（在 Orca 内完成）
 
-1. **打开侧边面板**：点击 Orca 右侧栏 **Pet Stage** 图标，确认状态徽章显示 **Online / 已连接**。
+1. **打开侧边面板**：点击 Orca 右侧栏 **Pet Stage** 图标，确认状态显示 **Running / 运行中**。
 2. **一键召唤演示**：点击面板里的 **Demo / 演示**，3 只不同造型的像素桌宠会顺滑入场至边缘停靠槽，不遮挡底部输入框。
 3. **上手互动**：**左键点击**看跳跃气泡回应、**按住拖拽**到任意位置固定（拖动中按 `Esc` 取消）、**右键或 `Ctrl+Click`** 呼出精简菜单。
 
@@ -64,16 +64,15 @@ cd orca-pet-stage
   - 内置硬超时看门狗（最长 `14s`）、流式播报后短暂留屏与多段 `chunk_index` 追踪，长回复声画同步且绝不卡死。
 - **60fps 丝滑动画与低功耗休眠**：
   - 移动、入场与拖拽时以 60fps 渲染，站立待机自动降频至 ~9Hz，隐藏或清场后进入 **0% 渲染 CPU 休眠**；自动尊重 macOS **减弱动态效果（Reduce Motion）** 与 **低电量模式（Low Power Mode）**。
-- **免打扰按需出场、真刷新与单只恢复显示**：
-  - 默认 `appearanceScope: "engaged"` 仅让当前聚焦或近期互动过（`engagedWindowSec`，默认 `600s`）的 Bot 现身，绝不驱逐正在 `working`/`waiting` 的 Bot，且过滤重启历史重放噪声。
-  - 侧边栏 **Refresh / 刷新** 直接触发 `POST /reload` 真刷新，实时热重载本地 `config.json`、Bot 列表与 `.codex-pet` 资源包。
+- **跨 Bot 协作自然现身与极简原生侧边栏**：
+  - 默认 `appearanceScope: "all"` 让跨 Bot 后台协作或语音播报中的桌宠都能自然现身（同时保持 `maxConcurrentPets: 3` 上限、冷启动/历史重放防误触，以及可选的 `"engaged"` / `"focused"` 安静模式）。
+  - 右侧边栏采用极简原生设置面板设计，聚焦常用操作（启用开关、**Demo / 演示**、`POST /reload` 真刷新、**重置位置**、触发范围、全部常驻、**皮肤**、单只**显示/取消固定**及折叠**高级设置**），去除冗余调试噪声。
   - 支持单只隐藏与单只恢复显示（`Show / 显示`），点击 **Reset Positions** 仅重置拖拽位置，不会静默拉回已隐藏的桌宠。
   - 完整支持 Mac 触控板 **`Ctrl+Click`**，与右键弹出同一套自动中/英菜单（`自由走动`、`隐藏这只`、`重置位置`、`关闭`）。
-- **本地安全加固（`auth.token`）与录屏隐私演示模式**：
+- **本地安全加固（`127.0.0.1:19882` + `auth.token`）**：
   - 严格仅绑定 `127.0.0.1:19882` 回环地址，强制校验 `Host` / `Origin` / `Sec-Fetch-Site`（防 DNS Rebinding 与 CSRF）、`Content-Type: application/json`、256KB 包体上限，并启用 32 字节随机 Bearer Token（`~/.local/share/orca-pet-stage/auth.token`，权限 `0600`）。
   - 敏感配置项（`ttsStatusUrl`、`ttsSpeakUrl`、`ttsSpeakCommand`、`petsDirs`、`allowNonLoopbackTts` 以及 `botPets` 任意绝对路径）**仅允许通过本地 `config.json` 或环境变量配置**，HTTP `POST /config` 无法篡改。
   - `GET /health` 不回显明文配置；`GET /state` 自动脱敏本机用户目录路径且不导出历史私有对话文本。
-  - 侧边栏内置 **隐私演示模式（`privacyDemoMode`）**，直播或录屏时一键折叠气泡聊天预览。
 
 ---
 
@@ -158,10 +157,9 @@ flowchart LR
   "bottomSafeInset": 156.0,
   "roamRadiusPt": 75.0,
   "showDiscoveredBots": false,
-  "appearanceScope": "engaged",
+  "appearanceScope": "all",
   "engagedWindowSec": 600,
   "maxConcurrentPets": 3,
-  "privacyDemoMode": false,
   "petsDirs": [
     "~/.config/orca-pet-stage/pets"
   ],
@@ -193,10 +191,9 @@ flowchart LR
 | `bubbleDurationSec` | `7.0` | `3.0 – 15.0` s | 完成态与固定时长气泡的默认显示时长。 |
 | `language` | `"auto"` | `"auto"` / `"en"` / `"zh"` | 菜单、气泡标签与默认文案语言。 |
 | `showDiscoveredBots` | `false` | 布尔值 | `false` = 按需出场；`true` = 全部已发现 Bot 常驻桌面。 |
-| `appearanceScope` | `"engaged"` | `"engaged"` / `"focused"` / `"all"` | 自动出场过滤范围（开启 `showDiscoveredBots: true` 时跳过）。 |
+| `appearanceScope` | `"all"` | `"all"` / `"engaged"` / `"focused"` | 自动出场过滤范围（开启 `showDiscoveredBots: true` 时跳过）。 |
 | `engagedWindowSec` | `600` | `60 – 7200` s | `appearanceScope: "engaged"` 近期互动时间窗。 |
 | `maxConcurrentPets` | `3` | `1 – 12` | 同屏活跃桌宠上限（优先保留当前聚焦、交互/说话与先入场桌宠）。 |
-| `privacyDemoMode` | `false` | 布尔值 | 录屏/直播时在侧边栏折叠私有聊天预览。 |
 | `ttsStatusUrl` / `ttsSpeakUrl` | `null` | 回环 `http(s)://127.0.0.1` / `localhost` / `[::1]` | **仅限本地配置。** 禁用重定向；如需指向局域网/远端，须在本地显式设置 `allowNonLoopbackTts: true`。 |
 | `ttsSpeakCommand` | `null` | 空格分隔的命令参数模板 | **仅限本地配置。** 由 `Process` 直接执行（**不经过 Shell**），支持 `{bot}`、`{text}`、`{lang}`、`{emotion}` 占位符及 `ORCA_PET_*` 环境变量。 |
 | `clickCooldownSec` | `3.5` | 秒 | 单只桌宠点击触发发声的冷却时间。 |
@@ -224,7 +221,7 @@ flowchart LR
 | `GET /state` | 脱敏状态快照（窗口坐标、活跃/隐藏/固定桌宠、当前气泡；不含原始主目录路径与历史对话文本）。 |
 | `POST /event` | 推送 `agent.status`、`workspace.changed` 或 `sync` 事件。 |
 | `POST /bubble` | 立即在指定 Bot 头顶弹出复古气泡（遵守出场范围与硬超时看门狗）。 |
-| `POST /config` | 热更新非特权配置项（`enabled`、`dockEdge`、`appearanceScope`、`privacyDemoMode`、`botPets` 资源包 ID 等）。 |
+| `POST /config` | 热更新非特权配置项（`enabled`、`dockEdge`、`appearanceScope`、`botPets` 资源包 ID 等）。 |
 | `POST /reset-positions` | 清空拖拽锚点（保留手动单只隐藏状态）。 |
 | `POST /pet/action` | 单只桌宠动作（`free_roam`、`hide`、`show`、`click`）。 |
 | `POST /simulate` | 运行舞台模拟：`{"action":"demo"}`、`{"action":"clear"}` 或 `{"action":"set","bots":[...]}`。 |

@@ -1027,7 +1027,7 @@ final class StageController: PetSpriteViewDelegate {
             let profile = botRegistry.profile(for: bot.botId, config: cfg)
             let pack = petResolver.resolvePack(for: profile, config: cfg)
             let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
-            return bot.jsonObject(petPackId: pack.id, screenPosition: pos, privacyRedacted: cfg.privacyDemoMode)
+            return bot.jsonObject(petPackId: pack.id, screenPosition: pos)
         }
     }
 

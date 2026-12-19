@@ -18,7 +18,7 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
     language: 'en',
     trackAllWorkspaces: false,
     showDiscoveredBots: false,
-    appearanceScope: 'engaged',
+    appearanceScope: 'all',
     dockEdge: 'auto',
     resolvedDockMode: 'bottom-right',
     engagedWindowSec: 600,
@@ -29,7 +29,6 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
     ttsOnline: false,
     ttsSpeakConfigured: false,
     ttsSpeakEnabled: true,
-    privacyDemoMode: false,
     focusedBot: 'atlas',
     activeCount: 1,
     hiddenBots: ['nova'],
@@ -80,7 +79,7 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
   }
 }
 
-test('renders interactive pet stage panel with dock, unpin, show hidden, reload, demo, and clear bubbles', async () => {
+test('renders minimalist settings panel without debug clutter and wires demo, reload, reset, unpin, show, and advanced', async () => {
   let state = createSnapshot()
   const triggered: string[] = []
 
@@ -94,7 +93,8 @@ test('renders interactive pet stage panel with dock, unpin, show hidden, reload,
       'stage.unpinBot': ({ botId }) => {
         triggered.push(`stage.unpinBot:${botId}`)
         state = createSnapshot({
-          activeBots: state.activeBots.map((b) => (b.bot === botId ? { ...b, anchored: false } : b))
+          activeBots: state.activeBots.map((b) => (b.bot === botId ? { ...b, anchored: false } : b)),
+          discoveredBots: state.discoveredBots.map((b) => (b.id === botId ? { ...b, anchored: false } : b))
         })
         return { ok: true, message: `Unpinned ${botId}`, snapshot: state }
       },
@@ -114,80 +114,119 @@ test('renders interactive pet stage panel with dock, unpin, show hidden, reload,
         triggered.push('stage.demo')
         state = createSnapshot({ activeCount: 3 })
         return { ok: true, message: 'Demo started', snapshot: state }
-      },
-      'stage.clear': () => {
-        triggered.push('stage.clear')
-        return { ok: true, message: 'Bubbles cleared', snapshot: state }
       }
     }
   })
 
   view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'Online' }))
-  assert.ok(view.find({ text: '2 .codex-pet' }))
-  assert.ok(view.find({ text: '1 hidden' }))
-  assert.ok(view.find({ label: 'Dock position' }))
-  assert.ok(view.find({ label: 'Appearance scope' }))
-  assert.ok(view.find({ label: 'Click voice' }))
-  assert.ok(view.find({ label: 'Privacy demo mode' }))
+
+  // Minimalist top bar & settings
+  assert.ok(view.find({ text: '● Running' }))
+  assert.ok(view.find({ label: 'Enabled' }))
+  assert.ok(view.find({ text: 'Demo' }))
+  assert.ok(view.find({ label: 'Refresh' }))
+  assert.ok(view.find({ label: 'Dock' }))
+  assert.ok(view.find({ label: 'Trigger' }))
+  assert.ok(view.find({ label: 'Click Voice' }))
+  assert.ok(view.find({ label: 'Keep All' }))
+  assert.ok(view.find({ text: 'Skins' }))
   assert.ok(view.find({ label: 'Atlas' }))
   assert.ok(view.find({ text: 'Unpin' }))
-  assert.ok(view.find({ text: 'Show Nova' }))
-  assert.ok(view.find({ text: 'Click to interact · Drag to pin · Right-click menu' }))
+  assert.ok(view.find({ text: 'Show' }))
 
-  await view.press({ text: 'Unpin' })
-  assert.deepEqual(triggered, ['stage.unpinBot:atlas'])
+  // Clutter & removed features must NOT appear
+  assert.equal(view.find({ label: 'Privacy demo mode' }), null)
+  assert.equal(view.find({ text: /Active Pets/ }), null)
+  assert.equal(view.find({ text: 'Clear Bubbles' }), null)
+  assert.equal(view.find({ text: /Click to interact/ }), null)
+  assert.equal(view.find({ text: /2 \.codex-pet/ }), null)
+  assert.equal(view.find({ label: 'Code Workspaces' }), null)
 
-  await view.press({ text: 'Show Nova' })
-  assert.deepEqual(triggered, ['stage.unpinBot:atlas', 'stage.unhideBot:nova'])
+  // Advanced disclosure reveals Code Workspaces cleanly
+  await view.press({ text: 'Advanced' })
+  assert.ok(view.find({ label: 'Code Workspaces' }))
 
+  // Actions wire directly to RPC handlers and stay quiet on success
   await view.press({ text: 'Reset Positions' })
-  assert.deepEqual(triggered, ['stage.unpinBot:atlas', 'stage.unhideBot:nova', 'stage.resetPositions'])
-
+  await view.press({ text: 'Unpin' })
+  await view.press({ text: 'Show' })
   await view.press({ text: 'Demo' })
-  await view.press({ text: 'Clear Bubbles' })
-  await view.press({ text: 'Refresh' })
+  await view.press({ label: 'Refresh' })
+
   assert.deepEqual(triggered, [
+    'stage.resetPositions',
     'stage.unpinBot:atlas',
     'stage.unhideBot:nova',
-    'stage.resetPositions',
     'stage.demo',
-    'stage.clear',
     'stage.reload'
   ])
+
+  // Quiet success: no lingering toast text after successful actions
+  assert.equal(view.find({ text: /Reloaded 2 bot/ }), null)
+  assert.equal(view.find({ text: 'Demo started' }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })
 
-test('shows empty state Try Demo Now button and disabled guide when stage is turned off', async () => {
-  const emptySnap = createSnapshot({ activeCount: 0, activeBots: [], hiddenBots: [] })
-  let demoPressed = false
+test('shows concise offline hint, disables Trigger when Keep All is on, and disables Reset Positions when clean', async () => {
+  const offlineSnap = createSnapshot({
+    stageOnline: false,
+    errorKind: 'unreachable',
+    visible: false,
+    activeCount: 0,
+    activeBots: [],
+    hiddenBots: [],
+    discoveredBots: []
+  })
 
   const host = mockHost({
     requests: {
-      'stage.status': () => emptySnap,
-      'stage.demo': () => {
-        demoPressed = true
-        return { ok: true, message: 'Demo started', snapshot: createSnapshot() }
-      }
+      'stage.status': () => offlineSnap
     }
   })
 
   view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'Try Demo Now' }))
-  await view.press({ text: 'Try Demo Now' })
-  assert.equal(demoPressed, true)
+  assert.ok(view.find({ text: '○ Offline' }))
+  assert.ok(view.find({ text: /Start OrcaPetStage/ }))
+  assert.equal(view.find({ text: 'Skins' }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
   view.unmount()
 
-  const offSnap = createSnapshot({ enabled: false })
-  const offHost = mockHost({
+  const cleanKeepAllSnap = createSnapshot({
+    showDiscoveredBots: true,
+    hiddenBots: [],
+    activeBots: [],
+    discoveredBots: [
+      {
+        id: 'atlas',
+        displayName: 'Atlas',
+        accentColor: '#6C9BD2',
+        explicitPetId: null,
+        assignedPetId: 'fox-pixel',
+        assignedPetName: 'Pixel Fox',
+        isProcedural: false,
+        hidden: false,
+        anchored: false
+      }
+    ]
+  })
+  const cleanHost = mockHost({
     requests: {
-      'stage.status': () => offSnap
+      'stage.status': () => cleanKeepAllSnap
     }
   })
-  view = await mount(panel, { host: offHost })
-  assert.ok(view.find({ text: /Pets are off/ }))
+  view = await mount(panel, { host: cleanHost })
+  const triggerSelect = view.find({ label: 'Trigger' })
+  assert.equal(triggerSelect?.props.disabled, true)
+  const resetBtn = view.find({ text: 'Reset Positions' })
+  assert.equal(resetBtn?.props.disabled, true)
+  assert.equal(view.find({ text: 'Unpin' }), null)
+  assert.equal(view.find({ text: 'Show' }), null)
   assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
 })

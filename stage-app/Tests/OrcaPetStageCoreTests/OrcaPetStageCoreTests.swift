@@ -538,9 +538,11 @@ struct OrcaPetStageCoreTests {
         var cfg = StageConfig.default
         cfg.languageOverride = .zh
         cfg.showDiscoveredBots = false
-        #expect(cfg.appearanceScope == .engaged)
+        #expect(cfg.appearanceScope == .all)
         #expect(cfg.engagedWindowSec == 600.0)
         #expect(cfg.maxConcurrentPets == 3)
+        let cfgJSON = cfg.jsonObject()
+        #expect(cfgJSON.keys.allSatisfy { !$0.lowercased().contains("privacy") })
 
         let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: BotRegistry(scanImmediately: false))
         let t0 = 20_000.0
@@ -565,6 +567,41 @@ struct OrcaPetStageCoreTests {
         #expect(bubble.kind == .done)
         #expect(!bubble.isFromTTS)
         #expect(!bubble.text.isEmpty)
+    }
+
+    @Test("Default all scope lets cross-bot background working and TTS appear immediately while still blocking standalone done replay")
+    func testDefaultAllScopeCrossBotHandoffAndReplayGuard() throws {
+        let cfg = StageConfig.default
+        #expect(cfg.appearanceScope == .all)
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280.0, registry: BotRegistry(scanImmediately: false))
+        let t0 = 25_000.0
+
+        // User is focused on Bot A (`alpha`)
+        sm.handleWorkspaceChanged(bot: "alpha", displayName: "Alpha", now: t0)
+
+        // Unvisited Bot B (`beta`) receives background handoff and starts working -> must immediately appear
+        sm.handleAgentStatus(bot: "beta", displayName: "Beta", state: .working, now: t0 + 1.0)
+        #expect(sm.bots["beta"] != nil, "Cross-bot working handoff must appear immediately under default all scope")
+
+        // Unvisited Bot C (`gamma`) speaks via TTS -> must immediately summon and show speech bubble on arrival
+        let gammaTTS = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "gamma", text: "后台任务已完成。", source: "mcp:gamma", groupId: "grp-gamma-1", at: t0 + 2.0)
+        )
+        sm.handleTTSStatus(gammaTTS, now: t0 + 2.0)
+        #expect(sm.bots["gamma"] != nil, "Cross-bot TTS playback must summon pet under default all scope")
+        for step in 1...20 {
+            sm.tick(dt: 0.1, now: t0 + 2.0 + Double(step) * 0.1)
+        }
+        #expect(sm.bots["gamma"]?.bubble?.text == "后台任务已完成。")
+        #expect(sm.bots["gamma"]?.bubble?.isFromTTS == true)
+
+        // Unvisited Bot D (`delta`) receiving standalone replayed `.done` or `.failed` MUST still be blocked
+        sm.handleAgentStatus(bot: "delta", displayName: "Delta", state: .done, now: t0 + 3.0)
+        sm.handleAgentStatus(bot: "delta", displayName: "Delta", state: .failed, now: t0 + 3.5)
+        #expect(sm.bots["delta"] == nil, "Standalone done/failed replay must remain blocked in default all scope")
     }
 
     @Test("maxConcurrentPets caps active pets and preserves focused, speaking/dragging, and earlier entrants")

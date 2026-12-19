@@ -77,13 +77,13 @@ function readAuthToken(forceReload = false): string | null {
 
 export function normalizeAppearanceScope(raw: string | null | undefined): AppearanceScope {
   const lower = (raw ?? '').trim().toLowerCase()
-  if (lower === 'focused' || lower === 'focused_only' || lower === 'focused-only') {
+  if (lower === 'focused' || lower === 'focused_only' || lower === 'focused-only' || lower === 'current') {
     return 'focused'
   }
-  if (lower === 'all' || lower === 'all_activity' || lower === 'all-activity') {
-    return 'all'
+  if (lower === 'engaged' || lower === 'recent' || lower === 'recent_and_focused' || lower === 'recent-and-focused') {
+    return 'engaged'
   }
-  return 'engaged'
+  return 'all'
 }
 
 export function normalizeDockEdge(raw: string | null | undefined): DockEdge {
@@ -173,8 +173,6 @@ interface StageStateResponse {
     maxConcurrentPets?: number
     tts_speak_enabled?: boolean
     ttsSpeakEnabled?: boolean
-    privacy_demo_mode?: boolean
-    privacyDemoMode?: boolean
   }
   discovered_bots?: Array<{
     id?: string
@@ -409,11 +407,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let trackAllWorkspaces = process.env.ORCA_PET_STAGE_TRACK_ALL === '1'
   let showDiscoveredBots = false
   let dutyBot: string | null = null
-  let appearanceScope: AppearanceScope = 'engaged'
+  let appearanceScope: AppearanceScope = 'all'
   let dockEdge: DockEdge = 'auto'
   let resolvedDockMode: ResolvedDockMode = 'bottom-right'
   let ttsSpeakEnabled = true
-  let privacyDemoMode = false
   let engagedWindowSec = DEFAULT_ENGAGED_WINDOW_SEC
   let maxConcurrentPets = DEFAULT_MAX_CONCURRENT_PETS
   let focusedWorkspaceId: string | null = null
@@ -517,7 +514,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ttsOnline: false,
       ttsSpeakConfigured: false,
       ttsSpeakEnabled,
-      privacyDemoMode,
       focusedBot: focused,
       activeCount: 0,
       hiddenBots: [],
@@ -543,7 +539,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     dockEdge = normalizeDockEdge(cfg?.dockEdge ?? cfg?.dock_edge ?? stateJson.dock_edge ?? dockEdge)
     resolvedDockMode = normalizeResolvedDockMode(stateJson.resolved_dock_mode)
     ttsSpeakEnabled = Boolean(cfg?.ttsSpeakEnabled ?? cfg?.tts_speak_enabled ?? ttsSpeakEnabled)
-    privacyDemoMode = Boolean(cfg?.privacyDemoMode ?? cfg?.privacy_demo_mode ?? privacyDemoMode)
     engagedWindowSec = Number(
       cfg?.engagedWindowSec ?? cfg?.engaged_window_sec ?? stateJson.engaged_window_sec ?? engagedWindowSec
     )
@@ -666,7 +661,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ttsOnline: Boolean(stateJson.tts_online),
       ttsSpeakConfigured: Boolean(stateJson.tts_speak_configured),
       ttsSpeakEnabled,
-      privacyDemoMode,
       focusedBot: focusedBot ?? normalizeBotId(stateJson.focused_bot),
       activeCount: Number(stateJson.active_count ?? activeBots.length),
       hiddenBots,
@@ -1122,13 +1116,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const zh = snapshot.language === 'zh'
     const label =
       nextScope === 'engaged'
-        ? (zh ? '仅最近互动' : 'Recent & Focused')
+        ? (zh ? '近期互动' : 'Recent')
         : nextScope === 'focused'
           ? (zh ? '仅当前窗口' : 'Focused Only')
-          : (zh ? '全部后台' : 'All Activity')
+          : (zh ? '全部工作' : 'All Activity')
     return {
       ok,
-      message: ok ? (zh ? `出场范围：${label}` : `Scope: ${label}`) : errorMessageForOutcome(res.errorKind, zh),
+      message: ok ? (zh ? `触发：${label}` : `Trigger: ${label}`) : errorMessageForOutcome(res.errorKind, zh),
       snapshot
     }
   }
@@ -1176,29 +1170,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       message: ok
         ? nextVal
           ? (zh ? '已开启点击发声' : 'Click voice enabled')
-          : (zh ? '已静音点击交互' : 'Click voice muted')
-        : errorMessageForOutcome(res.errorKind, zh),
-      snapshot
-    }
-  }
-
-  async function setPrivacyDemoMode(nextVal: boolean): Promise<StageActionResult> {
-    const res = await fetchStage<{ ok?: boolean }>('/config', {
-      method: 'POST',
-      body: { privacyDemoMode: nextVal }
-    })
-    const ok = res.ok && Boolean(res.data?.ok)
-    if (ok) {
-      privacyDemoMode = nextVal
-    }
-    const snapshot = await refreshSnapshot(true, false)
-    const zh = snapshot.language === 'zh'
-    return {
-      ok,
-      message: ok
-        ? nextVal
-          ? (zh ? '已开启录屏演示模式' : 'Privacy demo mode enabled')
-          : (zh ? '已关闭录屏演示模式' : 'Privacy demo mode disabled')
+          : (zh ? '已关闭点击发声' : 'Click voice muted')
         : errorMessageForOutcome(res.errorKind, zh),
       snapshot
     }
@@ -1339,7 +1311,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('stage.setAppearanceScope', async (input) => setAppearanceScope(input.appearanceScope))
   orca.panels.handle('stage.setDockEdge', async (input) => setDockEdge(input.dockEdge))
   orca.panels.handle('stage.setClickVoice', async (input) => setClickVoice(Boolean(input.ttsSpeakEnabled)))
-  orca.panels.handle('stage.setPrivacyDemoMode', async (input) => setPrivacyDemoMode(Boolean(input.privacyDemoMode)))
   orca.panels.handle('stage.unhideBot', async (input) => unhideBot(input.botId))
   orca.panels.handle('stage.showAllHidden', async () => showAllHidden())
   orca.panels.handle('stage.unpinBot', async (input) => unpinBot(input.botId))
