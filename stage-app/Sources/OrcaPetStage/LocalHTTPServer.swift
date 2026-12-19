@@ -1,11 +1,6 @@
 import Foundation
 import Network
-
-struct HTTPRequest {
-    let method: String
-    let path: String
-    let body: Data
-}
+import OrcaPetStageCore
 
 struct HTTPResponse {
     let statusCode: Int
@@ -17,20 +12,30 @@ struct HTTPResponse {
         return HTTPResponse(statusCode: statusCode, statusText: statusText, body: data)
     }
 
-    static func error(_ message: String, statusCode: Int = 400, statusText: String = "Bad Request") -> HTTPResponse {
-        json(["ok": false, "error": message], statusCode: statusCode, statusText: statusText)
+    static func error(_ message: String, statusCode: Int = 400, statusText: String = "Bad Request", extra: [String: Any] = [:]) -> HTTPResponse {
+        var payload: [String: Any] = ["ok": false, "error": message]
+        for (k, v) in extra {
+            payload[k] = v
+        }
+        return json(payload, statusCode: statusCode, statusText: statusText)
     }
 }
 
 final class LocalHTTPServer {
+    static let maxConcurrentConnections: Int = 32
+    static let idleReadTimeoutSec: Int = 5
+
     let port: UInt16
-    var requestHandler: ((HTTPRequest, @escaping (HTTPResponse) -> Void) -> Void)?
+    let authToken: String
+    var requestHandler: ((ParsedHTTPRequest, @escaping (HTTPResponse) -> Void) -> Void)?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.local.orca-pet-stage.http", qos: .utility)
+    private var activeConnections: Int = 0
 
-    init(port: UInt16) {
+    init(port: UInt16, authToken: String) {
         self.port = port
+        self.authToken = authToken
     }
 
     func start() throws {
@@ -65,106 +70,151 @@ final class LocalHTTPServer {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        if activeConnections >= Self.maxConcurrentConnections {
+            connection.start(queue: queue)
+            let resp = HTTPResponse.error("too_many_connections", statusCode: 503, statusText: "Service Unavailable")
+            sendRawAndCancel(response: resp, on: connection)
+            return
+        }
+
+        activeConnections += 1
+        var released = false
+        let releaseSlot = { [weak self] in
+            guard !released else { return }
+            released = true
+            if let self, self.activeConnections > 0 {
+                self.activeConnections -= 1
+            }
+        }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                releaseSlot()
+            default:
+                break
+            }
+        }
+
         connection.start(queue: queue)
-        receiveLoop(connection: connection, buffer: Data())
+        receiveLoop(connection: connection, buffer: Data(), timeoutTimer: nil, releaseSlot: releaseSlot)
     }
 
-    private func receiveLoop(connection: NWConnection, buffer: Data) {
-        let maxRequestSize = 256 * 1024
+    private func receiveLoop(
+        connection: NWConnection,
+        buffer: Data,
+        timeoutTimer: DispatchSourceTimer?,
+        releaseSlot: @escaping () -> Void
+    ) {
+        timeoutTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(Self.idleReadTimeoutSec))
+        timer.setEventHandler {
+            timer.cancel()
+            connection.cancel()
+            releaseSlot()
+        }
+        timer.resume()
+
+        let maxWireBytes = HTTPRequestParser.maxHeaderBytes + HTTPRequestParser.maxBodyBytes + 16
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            timer.cancel()
             guard let self else {
                 connection.cancel()
+                releaseSlot()
                 return
             }
+
             var accumulated = buffer
             if let data {
                 accumulated.append(data)
             }
-            if accumulated.count > maxRequestSize {
-                self.send(response: .error("payload_too_large", statusCode: 413, statusText: "Payload Too Large"), on: connection)
+            if accumulated.count > maxWireBytes {
+                self.send(response: .error("payload_too_large", statusCode: 413, statusText: "Payload Too Large"), on: connection, releaseSlot: releaseSlot)
                 return
             }
 
-            if let parsed = self.tryParseHTTPRequest(accumulated) {
-                self.dispatchRequest(parsed, on: connection)
-                return
-            }
-
-            if isComplete || error != nil {
-                if !accumulated.isEmpty, let parsed = self.tryParseHTTPRequest(accumulated, allowPartialBody: true) {
-                    self.dispatchRequest(parsed, on: connection)
-                } else {
-                    connection.cancel()
+            switch HTTPRequestParser.parse(accumulated) {
+            case .parsed(let parsed):
+                if let secErr = HTTPSecurityGuard.validate(request: parsed, port: self.port, expectedToken: self.authToken) {
+                    self.send(
+                        response: .error(secErr.code, statusCode: secErr.statusCode, statusText: secErr.statusText),
+                        on: connection,
+                        releaseSlot: releaseSlot
+                    )
+                    return
                 }
+                self.dispatchRequest(parsed, on: connection, releaseSlot: releaseSlot)
                 return
-            }
 
-            self.receiveLoop(connection: connection, buffer: accumulated)
+            case .error(let statusCode, let statusText, let code):
+                self.send(
+                    response: .error(code, statusCode: statusCode, statusText: statusText),
+                    on: connection,
+                    releaseSlot: releaseSlot
+                )
+                return
+
+            case .incomplete:
+                if isComplete || error != nil {
+                    if !accumulated.isEmpty {
+                        self.send(
+                            response: .error("incomplete_request", statusCode: 400, statusText: "Bad Request"),
+                            on: connection,
+                            releaseSlot: releaseSlot
+                        )
+                    } else {
+                        connection.cancel()
+                        releaseSlot()
+                    }
+                    return
+                }
+                self.receiveLoop(connection: connection, buffer: accumulated, timeoutTimer: nil, releaseSlot: releaseSlot)
+            }
         }
     }
 
-    private func tryParseHTTPRequest(_ data: Data, allowPartialBody: Bool = false) -> HTTPRequest? {
-        let delimiter = Data("\r\n\r\n".utf8)
-        guard let range = data.range(of: delimiter) else { return nil }
-
-        let headerData = data[..<range.lowerBound]
-        guard let headerStr = String(data: headerData, encoding: .utf8) else { return nil }
-        let lines = headerStr.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-
-        let method = String(parts[0]).uppercased()
-        let rawTarget = String(parts[1])
-        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
-
-        var contentLength = 0
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                if key == "content-length" {
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    contentLength = Int(val) ?? 0
-                }
-            }
-        }
-
-        let bodyStart = range.upperBound
-        let availableBodyCount = data.count - bodyStart
-        if !allowPartialBody && availableBodyCount < contentLength {
-            return nil
-        }
-
-        let endIdx = min(data.count, bodyStart + max(0, contentLength))
-        let body = contentLength > 0 ? Data(data[bodyStart..<endIdx]) : Data()
-        return HTTPRequest(method: method, path: path, body: body)
-    }
-
-    private func dispatchRequest(_ request: HTTPRequest, on connection: NWConnection) {
+    private func dispatchRequest(_ request: ParsedHTTPRequest, on connection: NWConnection, releaseSlot: @escaping () -> Void) {
         guard let handler = requestHandler else {
-            send(response: .error("server_not_ready", statusCode: 503, statusText: "Service Unavailable"), on: connection)
+            send(response: .error("server_not_ready", statusCode: 503, statusText: "Service Unavailable"), on: connection, releaseSlot: releaseSlot)
             return
         }
         DispatchQueue.main.async {
             handler(request) { response in
                 self.queue.async {
-                    self.send(response: response, on: connection)
+                    self.send(response: response, on: connection, releaseSlot: releaseSlot)
                 }
             }
         }
     }
 
-    private func send(response: HTTPResponse, on connection: NWConnection) {
+    private func send(response: HTTPResponse, on connection: NWConnection, releaseSlot: @escaping () -> Void) {
         var header = "HTTP/1.1 \(response.statusCode) \(response.statusText)\r\n"
         header += "Content-Type: application/json; charset=utf-8\r\n"
         header += "Content-Length: \(response.body.count)\r\n"
         header += "Cache-Control: no-store\r\n"
+        header += "X-Content-Type-Options: nosniff\r\n"
         header += "Connection: close\r\n"
         header += "\r\n"
 
         var wire = Data(header.utf8)
         wire.append(response.body)
 
+        connection.send(content: wire, completion: .contentProcessed { _ in
+            connection.cancel()
+            releaseSlot()
+        })
+    }
+
+    private func sendRawAndCancel(response: HTTPResponse, on connection: NWConnection) {
+        var header = "HTTP/1.1 \(response.statusCode) \(response.statusText)\r\n"
+        header += "Content-Type: application/json; charset=utf-8\r\n"
+        header += "Content-Length: \(response.body.count)\r\n"
+        header += "Cache-Control: no-store\r\n"
+        header += "Connection: close\r\n"
+        header += "\r\n"
+        var wire = Data(header.utf8)
+        wire.append(response.body)
         connection.send(content: wire, completion: .contentProcessed { _ in
             connection.cancel()
         })

@@ -1,8 +1,20 @@
 import CoreGraphics
 import Foundation
 
+public enum ProceduralHeadgearStyle: Int, CaseIterable, Sendable {
+    case catEars = 0
+    case ahoge = 1
+    case headphones = 2
+    case beretCap = 3
+
+    public static func style(for botId: String) -> ProceduralHeadgearStyle {
+        let idx = Int(StableHash.fnv1a64("headgear|\(botId)") % UInt64(allCases.count))
+        return allCases[idx]
+    }
+}
+
 /// Pure CoreGraphics procedural 16-bit pixel companion generator.
-/// Guarantees zero-asset out-of-the-box rendering across all 9 animations using each bot's signature color.
+/// Guarantees zero-asset out-of-the-box rendering across all 9 animations with distinct per-bot colors and headgear.
 public enum ProceduralPetGenerator {
     public static let gridWidth: Int = 24
     public static let gridHeight: Int = 26
@@ -12,6 +24,7 @@ public enum ProceduralPetGenerator {
 
     public static func generatePack(for profile: BotProfile) -> LoadedPetPack {
         let baseColor = profile.accentColor
+        let headgear = ProceduralHeadgearStyle.style(for: profile.id)
         var framesByAnimation: [PetAnimationName: [CGImage]] = [:]
         var durationsByAnimation: [PetAnimationName: [Double]] = [:]
         var animationSpecs: [String: PetAnimationSpec] = [:]
@@ -21,7 +34,7 @@ public enum ProceduralPetGenerator {
             var frames: [CGImage] = []
             frames.reserveCapacity(durations.count)
             for idx in 0..<durations.count {
-                if let img = renderFrame(animation: anim, frameIndex: idx, accent: baseColor) {
+                if let img = renderFrame(animation: anim, frameIndex: idx, accent: baseColor, headgear: headgear) {
                     frames.append(img)
                 }
             }
@@ -63,9 +76,11 @@ public enum ProceduralPetGenerator {
         let body: BotRGB
         let bodyLight: BotRGB
         let bodyShadow: BotRGB
+        let capTrim: BotRGB
         let face = BotRGB(hex: 0xFFFDF5)
         let faceShade = BotRGB(hex: 0xEAE3D2)
         let cheek = BotRGB(hex: 0xF299A8)
+        let earInner = BotRGB(hex: 0xF5B5C2)
         let eye = BotRGB(hex: 0x231E30)
         let eyeShine = BotRGB(hex: 0xFFFFFF)
         let sparkGold = BotRGB(hex: 0xF6C945)
@@ -77,10 +92,16 @@ public enum ProceduralPetGenerator {
             self.body = accent
             self.bodyLight = accent.mixed(with: BotRGB(hex: 0xFFFFFF), factor: 0.38)
             self.bodyShadow = accent.mixed(with: BotRGB(hex: 0x1E182B), factor: 0.30)
+            self.capTrim = accent.mixed(with: BotRGB(hex: 0xFFF3C4), factor: 0.55)
         }
     }
 
-    private static func renderFrame(animation: PetAnimationName, frameIndex: Int, accent: BotRGB) -> CGImage? {
+    private static func renderFrame(
+        animation: PetAnimationName,
+        frameIndex: Int,
+        accent: BotRGB,
+        headgear: ProceduralHeadgearStyle
+    ) -> CGImage? {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(
@@ -169,6 +190,7 @@ public enum ProceduralPetGenerator {
         let bx = 6 + shiftX
         let by = 3 + bobY
 
+        // Feet
         let leftFootY = max(1, by - 2 + (stepPhase > 0 ? 1 : 0))
         let rightFootY = max(1, by - 2 + (stepPhase < 0 ? 1 : 0))
         fillRect(bx + 2, leftFootY, 3, 2, pal.outline)
@@ -176,6 +198,7 @@ public enum ProceduralPetGenerator {
         fillRect(bx + 7, rightFootY, 3, 2, pal.outline)
         px(bx + 8, rightFootY, pal.bodyShadow)
 
+        // Rounded torso / head shell
         fillRect(bx + 1, by, 10, 1, pal.outline)
         fillRect(bx, by + 1, 12, 10, pal.outline)
         fillRect(bx + 1, by + 11, 10, 1, pal.outline)
@@ -186,12 +209,23 @@ public enum ProceduralPetGenerator {
         fillRect(bx + 2, by + 10, 8, 1, pal.bodyLight)
         fillRect(bx + 1, by + 1, 10, 2, pal.bodyShadow)
 
-        fillRect(bx - 1, by + 5, 1, 3, pal.outline)
-        fillRect(bx + 12, by + 5, 1, 3, pal.outline)
+        // Side nubs (or headphone earcups)
+        if headgear == .headphones {
+            // Over-ear cushioned earcups
+            fillRect(bx - 2, by + 4, 2, 5, pal.outline)
+            fillRect(bx - 1, by + 5, 1, 3, pal.sparkCyan)
+            fillRect(bx + 12, by + 4, 2, 5, pal.outline)
+            fillRect(bx + 12, by + 5, 1, 3, pal.sparkCyan)
+            // Headband arc
+            fillRect(bx + 1, by + 12, 10, 1, pal.outline)
+            fillRect(bx + 2, by + 13, 8, 2, pal.outline)
+            fillRect(bx + 3, by + 13, 6, 1, pal.capTrim)
+        } else {
+            fillRect(bx - 1, by + 5, 1, 3, pal.outline)
+            fillRect(bx + 12, by + 5, 1, 3, pal.outline)
+        }
 
-        let antX = bx + 5 + facingDir
-        let antBaseY = by + 13
-        fillRect(antX, antBaseY, 2, 2, pal.outline)
+        // Distinct per-bot pixel headgear
         let orbColor: BotRGB = {
             switch animation {
             case .failed: return pal.alertRed
@@ -200,17 +234,60 @@ public enum ProceduralPetGenerator {
             default: return pal.bodyLight
             }
         }()
-        fillRect(antX - 1, antBaseY + 2, 4, 2, pal.outline)
-        fillRect(antX, antBaseY + 2, 2, 2, orbColor)
 
+        switch headgear {
+        case .catEars:
+            // Left pointy cat ear
+            fillRect(bx + 1, by + 12, 3, 2, pal.outline)
+            px(bx + 2, by + 14, pal.outline)
+            px(bx + 2, by + 12, pal.earInner)
+            px(bx + 2, by + 13, pal.bodyLight)
+            // Right pointy cat ear
+            fillRect(bx + 8, by + 12, 3, 2, pal.outline)
+            px(bx + 9, by + 14, pal.outline)
+            px(bx + 9, by + 12, pal.earInner)
+            px(bx + 9, by + 13, pal.bodyLight)
+            // Tiny glowing collar/status gem on forehead
+            px(bx + 5, by + 11, orbColor)
+            px(bx + 6, by + 11, orbColor)
+
+        case .ahoge:
+            // Classic bouncy ahoge / glowing pixel sprout
+            let sway = (frameIndex % 2 == 0) ? 0 : 1
+            let antX = bx + 5 + facingDir
+            let antBaseY = by + 13
+            fillRect(antX, antBaseY, 2, 2, pal.outline)
+            px(antX + sway, antBaseY + 2, pal.outline)
+            fillRect(antX + sway - 1, antBaseY + 3, 4, 2, pal.outline)
+            fillRect(antX + sway, antBaseY + 3, 2, 1, orbColor)
+
+        case .headphones:
+            // Status LED dot on top of headband
+            px(bx + 5 + facingDir, by + 14, orbColor)
+            px(bx + 6 + facingDir, by + 14, orbColor)
+
+        case .beretCap:
+            // Cozy retro beret / round cap
+            fillRect(bx + 1, by + 12, 10, 2, pal.outline)
+            fillRect(bx + 2, by + 14, 8, 2, pal.outline)
+            fillRect(bx + 2, by + 12, 8, 1, pal.capTrim)
+            fillRect(bx + 3, by + 13, 6, 2, pal.bodyShadow)
+            fillRect(bx + 4, by + 14, 4, 1, pal.bodyLight)
+            // Little top pom/button
+            fillRect(bx + 5 + facingDir, by + 16, 2, 1, orbColor)
+        }
+
+        // Face plate
         let fx = bx + 2 + facingDir
         let fy = by + 3
         fillRect(fx, fy, 8, 6, pal.face)
         fillRect(fx, fy, 8, 1, pal.faceShade)
 
+        // Rosy cheeks
         px(fx, fy + 1, pal.cheek)
         px(fx + 7, fy + 1, pal.cheek)
 
+        // Symmetric eyes inside 8px face (`fx+0 ... fx+7`)
         let leftEyeX = fx + 1
         let rightEyeX = fx + 5
         let eyeY = fy + 2
@@ -225,12 +302,13 @@ public enum ProceduralPetGenerator {
             px(rightEyeX + 1, eyeY, pal.alertRed)
             px(rightEyeX, eyeY + 1, pal.alertRed)
         } else if happyEyes {
-            px(leftEyeX, eyeY + 1, pal.eye)
-            px(leftEyeX + 1, eyeY + 2, pal.eye)
-            px(leftEyeX + 2, eyeY + 1, pal.eye)
-            px(rightEyeX - 1, eyeY + 1, pal.eye)
-            px(rightEyeX, eyeY + 2, pal.eye)
-            px(rightEyeX + 1, eyeY + 1, pal.eye)
+            // Clean symmetric `^ ^` arcs at cols (0,1,2) and (5,6,7) with 2px center gap at cols (3,4)
+            px(fx, eyeY + 1, pal.eye)
+            px(fx + 1, eyeY + 2, pal.eye)
+            px(fx + 2, eyeY + 1, pal.eye)
+            px(fx + 5, eyeY + 1, pal.eye)
+            px(fx + 6, eyeY + 2, pal.eye)
+            px(fx + 7, eyeY + 1, pal.eye)
         } else if blink {
             fillRect(leftEyeX, eyeY + 1, 2, 1, pal.eye)
             fillRect(rightEyeX, eyeY + 1, 2, 1, pal.eye)
@@ -241,6 +319,7 @@ public enum ProceduralPetGenerator {
             px(rightEyeX, eyeY + 2, pal.eyeShine)
         }
 
+        // State accents
         if animation == .waving {
             let armY = waveArmUp ? (by + 8) : (by + 6)
             fillRect(bx + 12, armY, 3, 2, pal.outline)

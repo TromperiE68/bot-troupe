@@ -5,8 +5,11 @@ public struct TTSUtterance: Equatable, Sendable {
     public let text: String
     public let source: String
     public let groupId: String?
+    public let chunkIndex: Int?
     public let at: Double
+    public let audioStartedAt: Double?
     public let isPlaying: Bool
+    public let isSynthesizing: Bool
     public let isPushed: Bool
     public let durationSec: Double?
 
@@ -14,13 +17,27 @@ public struct TTSUtterance: Equatable, Sendable {
         source.lowercased().hasPrefix("mcp:")
     }
 
-    /// Stable utterance key that stays identical across repeated status polls for the same spoken line,
-    /// preventing stale poll responses from infinitely extending bubble lifetime.
+    /// Stable utterance key that stays identical across repeated status polls for the same spoken chunk,
+    /// while distinguishing chunk 0, 1, 2... of multi-chunk long responses so later chunks are never swallowed.
     public var dedupKey: String {
         if let groupId, !groupId.isEmpty {
+            if let chunkIndex {
+                return "\(botId)|\(groupId)#\(chunkIndex)"
+            }
             return "\(botId)|\(groupId)"
         }
+        if let chunkIndex {
+            return "\(botId)|chunk:\(chunkIndex)|text:\(text.prefix(48))"
+        }
         return "\(botId)|text:\(text.prefix(64))"
+    }
+
+    /// Dynamic hard TTL upper bound: honors `duration_s` (`max(14, min(duration + 4, 45))`) when reported by daemon.
+    public var effectiveHardTTLSec: Double {
+        if let d = durationSec, d.isFinite, d > 0 {
+            return max(TTSMatcher.hardUtteranceTTLSec, min(d + 4.0, TTSMatcher.maxDynamicHardTTLSec))
+        }
+        return TTSMatcher.hardUtteranceTTLSec
     }
 
     public init(
@@ -28,8 +45,11 @@ public struct TTSUtterance: Equatable, Sendable {
         text: String,
         source: String,
         groupId: String?,
+        chunkIndex: Int? = nil,
         at: Double,
+        audioStartedAt: Double? = nil,
         isPlaying: Bool,
+        isSynthesizing: Bool = false,
         isPushed: Bool = false,
         durationSec: Double? = nil
     ) {
@@ -37,22 +57,30 @@ public struct TTSUtterance: Equatable, Sendable {
         self.text = text
         self.source = source
         self.groupId = groupId
+        self.chunkIndex = chunkIndex
         self.at = at
+        self.audioStartedAt = audioStartedAt
         self.isPlaying = isPlaying
+        self.isSynthesizing = isSynthesizing
         self.isPushed = isPushed
         self.durationSec = durationSec
     }
 
     public func jsonObject() -> [String: Any] {
-        [
+        var dict: [String: Any] = [
             "bot": botId,
             "text": text,
             "source": source,
             "group_id": groupId as Any? ?? NSNull(),
             "at": at,
             "is_playing": isPlaying,
+            "is_synthesizing": isSynthesizing,
             "is_pushed": isPushed
         ]
+        if let chunkIndex { dict["chunk_index"] = chunkIndex }
+        if let audioStartedAt { dict["audio_started_at"] = audioStartedAt }
+        if let durationSec { dict["duration_s"] = durationSec }
+        return dict
     }
 }
 
@@ -62,7 +90,12 @@ public struct TTSRawItem: Decodable, Sendable {
     public let textPreview: String?
     public let source: String?
     public let groupId: String?
+    public let chunkIndex: Int?
     public let at: Double?
+    public let audioStartedAt: Double?
+    public let durationS: Double?
+    public let state: String?
+    public let synthesizing: Bool?
 
     enum CodingKeys: String, CodingKey {
         case bot
@@ -70,7 +103,12 @@ public struct TTSRawItem: Decodable, Sendable {
         case textPreview = "text_preview"
         case source
         case groupId = "group_id"
+        case chunkIndex = "chunk_index"
         case at
+        case audioStartedAt = "audio_started_at"
+        case durationS = "duration_s"
+        case state
+        case synthesizing
     }
 
     public init(
@@ -79,14 +117,24 @@ public struct TTSRawItem: Decodable, Sendable {
         textPreview: String? = nil,
         source: String? = nil,
         groupId: String? = nil,
-        at: Double? = nil
+        chunkIndex: Int? = nil,
+        at: Double? = nil,
+        audioStartedAt: Double? = nil,
+        durationS: Double? = nil,
+        state: String? = nil,
+        synthesizing: Bool? = nil
     ) {
         self.bot = bot
         self.text = text
         self.textPreview = textPreview
         self.source = source
         self.groupId = groupId
+        self.chunkIndex = chunkIndex
         self.at = at
+        self.audioStartedAt = audioStartedAt
+        self.durationS = durationS
+        self.state = state
+        self.synthesizing = synthesizing
     }
 
     public var resolvedText: String? {
@@ -106,6 +154,7 @@ public struct TTSStatusPayload: Decodable, Sendable {
     public let status: String?
     public let playing: Bool?
     public let synthesizing: Bool?
+    public let state: String?
     public let current: TTSRawItem?
     public let recent: [TTSRawItem]?
 
@@ -113,12 +162,14 @@ public struct TTSStatusPayload: Decodable, Sendable {
         status: String? = "ok",
         playing: Bool? = false,
         synthesizing: Bool? = false,
+        state: String? = nil,
         current: TTSRawItem? = nil,
         recent: [TTSRawItem]? = []
     ) {
         self.status = status
         self.playing = playing
         self.synthesizing = synthesizing
+        self.state = state
         self.current = current
         self.recent = recent
     }
@@ -127,9 +178,11 @@ public struct TTSStatusPayload: Decodable, Sendable {
 public final class TTSMatcher: @unchecked Sendable {
     public static let recentWindowSec: Double = 35.0
     public static let maxBubbleChars: Int = 96
-    /// Absolute hard upper bound (seconds) any single TTS utterance may stay active/playing
-    /// from the first moment it was observed. Prevents frozen bubbles on stale status polls.
+    /// Base hard upper bound (seconds) any single TTS utterance may stay active/playing
+    /// from the moment playback started. Prevents frozen bubbles on stale status polls.
     public static let hardUtteranceTTLSec: Double = 14.0
+    /// Extended hard upper bound when `duration_s` is reported by the TTS daemon for long single chunks.
+    public static let maxDynamicHardTTLSec: Double = 45.0
 
     public private(set) var daemonOnline: Bool = false
     public private(set) var isPlayingAny: Bool = false
@@ -139,6 +192,8 @@ public final class TTSMatcher: @unchecked Sendable {
     private var pushedPlayingUntil: [String: Double] = [:]
     private var consumedKeys: [String: Double] = [:]
     private var firstSeenAtByKey: [String: Double] = [:]
+    private var playbackStartedAtByKey: [String: Double] = [:]
+    private var hardTTLByKey: [String: Double] = [:]
 
     public init() {}
 
@@ -169,12 +224,20 @@ public final class TTSMatcher: @unchecked Sendable {
     }
 
     public func firstSeenAt(for dedupKey: String) -> Double? {
-        firstSeenAtByKey[dedupKey]
+        playbackStartedAtByKey[dedupKey] ?? firstSeenAtByKey[dedupKey]
     }
 
-    public func isKeyExpiredByHardTTL(_ dedupKey: String, now: Double, maxTTL: Double = TTSMatcher.hardUtteranceTTLSec) -> Bool {
+    public func hardTTL(for dedupKey: String) -> Double {
+        hardTTLByKey[dedupKey] ?? Self.hardUtteranceTTLSec
+    }
+
+    public func isKeyExpiredByHardTTL(_ dedupKey: String, now: Double, maxTTL: Double? = nil) -> Bool {
+        let limit = maxTTL ?? hardTTL(for: dedupKey)
+        if let playStart = playbackStartedAtByKey[dedupKey] {
+            return (now - playStart) >= limit
+        }
         guard let seen = firstSeenAtByKey[dedupKey] else { return false }
-        return (now - seen) >= maxTTL
+        return (now - seen) >= limit
     }
 
     public func markOffline(now: Double = Date().timeIntervalSince1970) {
@@ -182,15 +245,17 @@ public final class TTSMatcher: @unchecked Sendable {
         if let cur = currentPlaying, !cur.isPushed {
             currentPlaying = nil
         }
-        // Downgrade any non-pushed cached playing flags so downstream bubble timers expire cleanly
-        for (botId, utt) in latestByBot where !utt.isPushed && utt.isPlaying {
+        for (botId, utt) in latestByBot where !utt.isPushed && (utt.isPlaying || utt.isSynthesizing) {
             latestByBot[botId] = TTSUtterance(
                 botId: utt.botId,
                 text: utt.text,
                 source: utt.source,
                 groupId: utt.groupId,
+                chunkIndex: utt.chunkIndex,
                 at: utt.at,
+                audioStartedAt: utt.audioStartedAt,
                 isPlaying: false,
+                isSynthesizing: false,
                 isPushed: false,
                 durationSec: utt.durationSec
             )
@@ -208,8 +273,11 @@ public final class TTSMatcher: @unchecked Sendable {
                     text: existing.text,
                     source: existing.source,
                     groupId: existing.groupId,
+                    chunkIndex: existing.chunkIndex,
                     at: existing.at,
+                    audioStartedAt: existing.audioStartedAt,
                     isPlaying: false,
+                    isSynthesizing: false,
                     isPushed: true,
                     durationSec: existing.durationSec
                 )
@@ -219,7 +287,6 @@ public final class TTSMatcher: @unchecked Sendable {
             }
         }
 
-        // Enforce hard TTL watchdog on currentPlaying so a stuck daemon status can never freeze speaking state
         if let cur = currentPlaying {
             if consumedKeys[cur.dedupKey] != nil || isKeyExpiredByHardTTL(cur.dedupKey, now: now) {
                 consumedKeys[cur.dedupKey] = now
@@ -233,6 +300,8 @@ public final class TTSMatcher: @unchecked Sendable {
 
         consumedKeys = consumedKeys.filter { now - $0.value < 600.0 }
         firstSeenAtByKey = firstSeenAtByKey.filter { now - $0.value < 600.0 }
+        playbackStartedAtByKey = playbackStartedAtByKey.filter { now - $0.value < 600.0 }
+        hardTTLByKey = hardTTLByKey.filter { firstSeenAtByKey[$0.key] != nil || playbackStartedAtByKey[$0.key] != nil }
     }
 
     public func ingest(status: TTSStatusPayload, now: Double) {
@@ -240,22 +309,42 @@ public final class TTSMatcher: @unchecked Sendable {
         prune(now: now)
 
         var playingUtterance: TTSUtterance? = nil
-        let activePlay = (status.playing ?? false) || (status.synthesizing ?? false)
+        let curStateLower = (status.current?.state ?? status.state ?? "").lowercased()
+        let isSynthesizing = (status.synthesizing ?? false)
+            || (status.current?.synthesizing ?? false)
+            || curStateLower == "synthesizing"
+        let isActivelyPlaying = (status.playing ?? false) || curStateLower == "playing"
+        let activePlay = isActivelyPlaying || isSynthesizing
 
         if activePlay, let cur = status.current, let botId = resolveBotId(from: cur), let text = cur.resolvedText {
+            let effectiveAt = cur.audioStartedAt ?? cur.at ?? now
             let utt = TTSUtterance(
                 botId: botId,
                 text: text,
                 source: cur.source ?? "tts",
                 groupId: cur.groupId,
-                at: cur.at ?? now,
-                isPlaying: true,
-                isPushed: false
+                chunkIndex: cur.chunkIndex,
+                at: effectiveAt,
+                audioStartedAt: cur.audioStartedAt,
+                isPlaying: isActivelyPlaying || isSynthesizing,
+                isSynthesizing: isSynthesizing && !isActivelyPlaying,
+                isPushed: false,
+                durationSec: cur.durationS
             )
             let key = utt.dedupKey
             if firstSeenAtByKey[key] == nil {
                 firstSeenAtByKey[key] = now
             }
+            // Anchor playback hard-TTL clock to actual audio start time once playback begins
+            if isActivelyPlaying {
+                if let reportedAudioStart = cur.audioStartedAt, abs(now - reportedAudioStart) <= 60.0 {
+                    playbackStartedAtByKey[key] = reportedAudioStart
+                } else if playbackStartedAtByKey[key] == nil {
+                    playbackStartedAtByKey[key] = now
+                }
+            }
+            hardTTLByKey[key] = max(hardTTLByKey[key] ?? 0.0, utt.effectiveHardTTLSec)
+
             if consumedKeys[key] == nil && !isKeyExpiredByHardTTL(key, now: now) {
                 playingUtterance = utt
                 storeCandidate(utt)
@@ -268,20 +357,25 @@ public final class TTSMatcher: @unchecked Sendable {
             for item in recent {
                 guard let botId = resolveBotId(from: item),
                       let text = item.resolvedText else { continue }
-                let itemAt = item.at ?? now
+                let itemAt = item.audioStartedAt ?? item.at ?? now
                 if now - itemAt > Self.recentWindowSec * 2.0 { continue }
                 let utt = TTSUtterance(
                     botId: botId,
                     text: text,
                     source: item.source ?? "tts",
                     groupId: item.groupId,
+                    chunkIndex: item.chunkIndex,
                     at: itemAt,
+                    audioStartedAt: item.audioStartedAt,
                     isPlaying: false,
-                    isPushed: false
+                    isSynthesizing: false,
+                    isPushed: false,
+                    durationSec: item.durationS
                 )
                 if firstSeenAtByKey[utt.dedupKey] == nil {
                     firstSeenAtByKey[utt.dedupKey] = min(now, itemAt)
                 }
+                hardTTLByKey[utt.dedupKey] = max(hardTTLByKey[utt.dedupKey] ?? 0.0, utt.effectiveHardTTLSec)
                 storeCandidate(utt)
             }
         }
@@ -292,15 +386,17 @@ public final class TTSMatcher: @unchecked Sendable {
         } else if currentPlaying?.isPushed != true {
             currentPlaying = nil
             isPlayingAny = !pushedPlayingUntil.isEmpty
-            // Clear stale isPlaying flag on cached non-pushed items once daemon stops playing
-            for (botId, utt) in latestByBot where !utt.isPushed && utt.isPlaying {
+            for (botId, utt) in latestByBot where !utt.isPushed && (utt.isPlaying || utt.isSynthesizing) {
                 latestByBot[botId] = TTSUtterance(
                     botId: utt.botId,
                     text: utt.text,
                     source: utt.source,
                     groupId: utt.groupId,
+                    chunkIndex: utt.chunkIndex,
                     at: utt.at,
+                    audioStartedAt: utt.audioStartedAt,
                     isPlaying: false,
+                    isSynthesizing: false,
                     isPushed: false,
                     durationSec: utt.durationSec
                 )
@@ -314,6 +410,7 @@ public final class TTSMatcher: @unchecked Sendable {
         text: String,
         source: String = "bubble",
         groupId: String? = nil,
+        chunkIndex: Int? = nil,
         playing: Bool = false,
         durationSec: Double = 7.0,
         now: Double
@@ -329,17 +426,22 @@ public final class TTSMatcher: @unchecked Sendable {
             text: clean,
             source: source,
             groupId: gid,
+            chunkIndex: chunkIndex,
             at: now,
+            audioStartedAt: playing ? now : nil,
             isPlaying: playing,
+            isSynthesizing: false,
             isPushed: true,
             durationSec: clampedDuration
         )
         if firstSeenAtByKey[utt.dedupKey] == nil {
             firstSeenAtByKey[utt.dedupKey] = now
         }
+        hardTTLByKey[utt.dedupKey] = max(hardTTLByKey[utt.dedupKey] ?? 0.0, utt.effectiveHardTTLSec)
         latestByBot[botId] = utt
         if playing {
-            let maxEnd = min(now + max(0.5, clampedDuration), (firstSeenAtByKey[utt.dedupKey] ?? now) + Self.hardUtteranceTTLSec)
+            playbackStartedAtByKey[utt.dedupKey] = playbackStartedAtByKey[utt.dedupKey] ?? now
+            let maxEnd = min(now + max(0.5, clampedDuration), (firstSeenAt(for: utt.dedupKey) ?? now) + utt.effectiveHardTTLSec)
             if maxEnd > now {
                 pushedPlayingUntil[botId] = maxEnd
                 currentPlaying = utt
@@ -356,7 +458,7 @@ public final class TTSMatcher: @unchecked Sendable {
 
     public func isPlaying(botId: String, now: Double) -> Bool {
         prune(now: now)
-        if let cur = currentPlaying, cur.botId == botId, cur.isPlaying {
+        if let cur = currentPlaying, cur.botId == botId, (cur.isPlaying || cur.isSynthesizing) {
             if consumedKeys[cur.dedupKey] == nil && !isKeyExpiredByHardTTL(cur.dedupKey, now: now) {
                 return true
             }
@@ -424,7 +526,7 @@ public final class TTSMatcher: @unchecked Sendable {
             if existing.isPushed && existing.at > candidate.at {
                 return
             }
-            if candidate.isPlaying {
+            if candidate.isPlaying || candidate.isSynthesizing {
                 latestByBot[candidate.botId] = candidate
                 return
             }

@@ -38,6 +38,7 @@ final class PetPanel: NSPanel {
 }
 
 /// Independent click-through floating panel for a single pet's retro pixel speech cloud.
+/// Always stays strictly one window level above `PetPanel` so sprites never obscure bubbles.
 final class BubblePanel: NSPanel {
     init(contentRect: NSRect) {
         super.init(
@@ -47,7 +48,7 @@ final class BubblePanel: NSPanel {
             defer: false
         )
         isFloatingPanel = true
-        level = .floating
+        level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -105,6 +106,7 @@ protocol PetSpriteViewDelegate: AnyObject {
     func petView(_ view: PetSpriteView, didBeginDragAtScreenCenter center: CGPoint)
     func petView(_ view: PetSpriteView, didDragToScreenCenter center: CGPoint)
     func petView(_ view: PetSpriteView, didDropAtScreenCenter center: CGPoint)
+    func petViewDidCancelDrag(_ view: PetSpriteView)
     func petViewDidClick(_ view: PetSpriteView)
     func petViewMenuItems(_ view: PetSpriteView) -> [PetContextMenuItem]
     func petView(_ view: PetSpriteView, didSelectMenuAction action: PetContextMenuAction)
@@ -112,10 +114,6 @@ protocol PetSpriteViewDelegate: AnyObject {
 }
 
 final class PetSpriteView: NSView {
-    static let paddingX: CGFloat = 10.0
-    static let paddingBottom: CGFloat = 6.0
-    static let paddingTop: CGFloat = 18.0
-
     let botId: String
     weak var delegate: PetSpriteViewDelegate?
 
@@ -124,9 +122,25 @@ final class PetSpriteView: NSView {
     private var isDraggingVisual: Bool = false
     private var dragSwayAngle: CGFloat = 0.0
     private var hopOffsetY: CGFloat = 0.0
+    private var squashScaleX: CGFloat = 1.0
+    private var squashScaleY: CGFloat = 1.0
+    private var isHovering: Bool = false
     private var dragTracker = DragInteractionTracker(thresholdPt: 5.0)
     private var trackingArea: NSTrackingArea?
     private var menuActionsByTag: [Int: PetContextMenuAction] = [:]
+    private var escKeyMonitor: Any?
+
+    static func paddingX(for spriteSize: CGSize) -> CGFloat {
+        max(12.0, (spriteSize.width * 0.14).rounded())
+    }
+
+    static func paddingTop(for spriteSize: CGSize) -> CGFloat {
+        max(18.0, (spriteSize.height * 0.20).rounded())
+    }
+
+    static func paddingBottom(for spriteSize: CGSize) -> CGFloat {
+        max(8.0, (spriteSize.height * 0.08).rounded())
+    }
 
     init(botId: String, frame: NSRect) {
         self.botId = botId
@@ -134,16 +148,36 @@ final class PetSpriteView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.isOpaque = false
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(botId)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        removeEscMonitor()
+    }
+
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        let padX = Self.paddingX(for: spriteSize)
+        let padBottom = Self.paddingBottom(for: spriteSize)
+        let hitRect = CGRect(
+            x: padX + spriteSize.width * 0.20,
+            y: padBottom,
+            width: spriteSize.width * 0.60,
+            height: spriteSize.height * 0.84
+        )
+        addCursorRect(hitRect, cursor: isDraggingVisual ? .closedHand : .openHand)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -162,28 +196,42 @@ final class PetSpriteView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard bounds.contains(point) else { return nil }
-        // Accept pointer inside sprite footprint (slightly inset horizontally so corners stay click-through)
+        // Tight visible torso hit-box (60% width x 84% height) so transparent margins never swallow Orca clicks
+        let padX = Self.paddingX(for: spriteSize)
+        let padBottom = Self.paddingBottom(for: spriteSize)
         let hitRect = CGRect(
-            x: Self.paddingX + spriteSize.width * 0.12,
-            y: Self.paddingBottom,
-            width: spriteSize.width * 0.76,
-            height: spriteSize.height * 0.94
+            x: padX + spriteSize.width * 0.20,
+            y: padBottom,
+            width: spriteSize.width * 0.60,
+            height: spriteSize.height * 0.84
         )
         return hitRect.contains(point) ? self : nil
     }
 
     func update(
         image: CGImage?,
+        displayName: String,
         spriteSize: CGSize,
         isDragging: Bool,
         dragSwayAngle: CGFloat,
-        hopOffsetY: CGFloat
+        hopOffsetY: CGFloat,
+        squashScaleX: CGFloat,
+        squashScaleY: CGFloat
     ) {
+        let sizeOrDragChanged = (self.spriteSize != spriteSize) || (self.isDraggingVisual != isDragging)
         self.currentImage = image
         self.spriteSize = spriteSize
         self.isDraggingVisual = isDragging
         self.dragSwayAngle = dragSwayAngle
         self.hopOffsetY = hopOffsetY
+        self.squashScaleX = squashScaleX
+        self.squashScaleY = squashScaleY
+        if accessibilityLabel() != displayName {
+            setAccessibilityLabel(displayName)
+        }
+        if sizeOrDragChanged {
+            window?.invalidateCursorRects(for: self)
+        }
         needsDisplay = true
     }
 
@@ -196,31 +244,39 @@ final class PetSpriteView: NSView {
         ctx.interpolationQuality = .none
         ctx.setShouldAntialias(false)
 
+        let padX = Self.paddingX(for: spriteSize)
+        let padBottom = Self.paddingBottom(for: spriteSize)
         let baseRect = CGRect(
-            x: Self.paddingX,
-            y: Self.paddingBottom + hopOffsetY,
+            x: padX,
+            y: padBottom + hopOffsetY,
             width: spriteSize.width,
             height: spriteSize.height
         )
 
         if isDraggingVisual {
-            // Subtle floating drop shadow while lifted
             let shadowRect = CGRect(
                 x: baseRect.midX - spriteSize.width * 0.24,
-                y: Self.paddingBottom,
+                y: padBottom,
                 width: spriteSize.width * 0.48,
                 height: 6.0
             )
-            ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.10, blue: 0.18, alpha: 0.22))
+            ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.10, blue: 0.18, alpha: 0.24))
             ctx.fillEllipse(in: shadowRect)
 
             let liftedRect = baseRect.offsetBy(dx: 0.0, dy: 5.0)
             let pivot = CGPoint(x: liftedRect.midX, y: liftedRect.maxY - spriteSize.height * 0.25)
             ctx.translateBy(x: pivot.x, y: pivot.y)
             ctx.rotate(by: dragSwayAngle)
-            ctx.scaleBy(x: 1.05, y: 1.05)
+            ctx.scaleBy(x: 1.04, y: 1.04)
             ctx.translateBy(x: -pivot.x, y: -pivot.y)
             ctx.draw(image, in: liftedRect)
+        } else if abs(squashScaleX - 1.0) > 0.002 || abs(squashScaleY - 1.0) > 0.002 {
+            // Landing squash & stretch anchored at feet
+            let pivot = CGPoint(x: baseRect.midX, y: baseRect.minY)
+            ctx.translateBy(x: pivot.x, y: pivot.y)
+            ctx.scaleBy(x: squashScaleX, y: squashScaleY)
+            ctx.translateBy(x: -pivot.x, y: -pivot.y)
+            ctx.draw(image, in: baseRect)
         } else {
             ctx.draw(image, in: baseRect)
         }
@@ -228,17 +284,28 @@ final class PetSpriteView: NSView {
         ctx.restoreGState()
     }
 
-    // MARK: - Mouse & Context Menu Events
+    // MARK: - Mouse, Trackpad Ctrl+Click, Esc Cancel & Context Menu Events
 
     override func mouseEntered(with event: NSEvent) {
+        isHovering = true
+        NSCursor.openHand.set()
         delegate?.petView(self, didChangeHover: true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        isHovering = false
+        if !isDraggingVisual {
+            NSCursor.arrow.set()
+        }
         delegate?.petView(self, didChangeHover: false)
     }
 
     override func mouseDown(with event: NSEvent) {
+        // Support MacBook trackpad Ctrl+Click as right-click context menu
+        if event.modifierFlags.contains(.control) {
+            showContextMenu(with: event)
+            return
+        }
         guard let win = window else { return }
         let petOrigin = petScreenCenterBottom(for: win.frame)
         dragTracker.begin(mouseLocation: NSEvent.mouseLocation, petOrigin: petOrigin)
@@ -249,6 +316,8 @@ final class PetSpriteView: NSView {
         let update = dragTracker.move(mouseLocation: NSEvent.mouseLocation)
         guard update.isDragging else { return }
         if !wasDragging {
+            NSCursor.closedHand.set()
+            installEscMonitor()
             delegate?.petView(self, didBeginDragAtScreenCenter: update.origin)
         } else {
             delegate?.petView(self, didDragToScreenCenter: update.origin)
@@ -256,7 +325,13 @@ final class PetSpriteView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        removeEscMonitor()
         let outcome = dragTracker.end(mouseLocation: NSEvent.mouseLocation)
+        if isHovering {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
         switch outcome {
         case .click:
             delegate?.petViewDidClick(self)
@@ -268,8 +343,41 @@ final class PetSpriteView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        dragTracker.cancel()
-        guard let delegate else { return }
+        showContextMenu(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        buildContextMenu()
+    }
+
+    private func installEscMonitor() {
+        removeEscMonitor()
+        escKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] evt in
+            guard let self, evt.keyCode == 53 else { return } // 53 == Escape
+            DispatchQueue.main.async {
+                self.cancelActiveDrag()
+            }
+        }
+    }
+
+    private func removeEscMonitor() {
+        if let monitor = escKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            escKeyMonitor = nil
+        }
+    }
+
+    private func cancelActiveDrag() {
+        removeEscMonitor()
+        let wasDragging = dragTracker.cancel()
+        if wasDragging {
+            NSCursor.arrow.set()
+            delegate?.petViewDidCancelDrag(self)
+        }
+    }
+
+    private func buildContextMenu() -> NSMenu? {
+        guard let delegate else { return nil }
         let modelItems = delegate.petViewMenuItems(self)
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -290,7 +398,13 @@ final class PetSpriteView: NSView {
                 menu.addItem(mi)
             }
         }
+        return menu
+    }
 
+    private func showContextMenu(with event: NSEvent) {
+        removeEscMonitor()
+        _ = dragTracker.cancel()
+        guard let delegate, let menu = buildContextMenu() else { return }
         delegate.petView(self, didChangeMenuOpen: true)
         NSMenu.popUpContextMenu(menu, with: event, for: self)
         delegate.petView(self, didChangeMenuOpen: false)
@@ -302,11 +416,22 @@ final class PetSpriteView: NSView {
     }
 
     private func petScreenCenterBottom(for windowFrame: NSRect) -> CGPoint {
-        CGPoint(
-            x: windowFrame.minX + Self.paddingX + spriteSize.width * 0.5,
-            y: windowFrame.minY + Self.paddingBottom
+        let padX = Self.paddingX(for: spriteSize)
+        let padBottom = Self.paddingBottom(for: spriteSize)
+        return CGPoint(
+            x: windowFrame.minX + padX + spriteSize.width * 0.5,
+            y: windowFrame.minY + padBottom
         )
     }
+}
+
+struct PlannedBubblePlacement {
+    let botId: String
+    var frame: CGRect
+    let screenCenterX: CGFloat
+    let tailDirection: BubbleTailDirection
+    let targetScreen: CGRect
+    let popInProgress: CGFloat
 }
 
 /// Manages one pet's paired `PetPanel` + click-through `BubblePanel` and dirty-tracked rendering.
@@ -324,11 +449,17 @@ final class PetWindowPair {
     private var lastBubbleFrame: CGRect = .zero
     private var lastRenderSignature: String = ""
     private var lastBubbleSignature: String = ""
+    private var lastDragScreenX: Double?
+    private var smoothedDragVelocityX: Double = 0.0
+    private var lastVelocityTimestamp: Double = 0.0
 
     init(botId: String, initialSize: CGSize, delegate: PetSpriteViewDelegate) {
         self.botId = botId
-        let panelW = initialSize.width + PetSpriteView.paddingX * 2.0
-        let panelH = initialSize.height + PetSpriteView.paddingBottom + PetSpriteView.paddingTop
+        let padX = PetSpriteView.paddingX(for: initialSize)
+        let padBottom = PetSpriteView.paddingBottom(for: initialSize)
+        let padTop = PetSpriteView.paddingTop(for: initialSize)
+        let panelW = initialSize.width + padX * 2.0
+        let panelH = initialSize.height + padBottom + padTop
         let rect = NSRect(x: 100, y: 100, width: panelW, height: panelH)
         self.petPanel = PetPanel(contentRect: rect)
         self.spriteView = PetSpriteView(botId: botId, frame: NSRect(origin: .zero, size: rect.size))
@@ -343,26 +474,28 @@ final class PetWindowPair {
         self.bubblePanel.contentView = bubbleView
     }
 
-    func update(
+    func updateSprite(
         bot: StageBotState,
         pack: LoadedPetPack,
         spriteSize: CGSize,
         screenCenterX: Double,
         screenBottomY: Double,
         visible: Bool,
-        language: StageLanguage,
-        screenFrames: [CGRect],
+        reduceMotion: Bool,
         now: Double
-    ) {
+    ) -> CGFloat {
         guard visible else {
-            hideAll()
-            return
+            hideAll(animated: !reduceMotion)
+            return 0.0
         }
 
-        let panelW = (spriteSize.width + PetSpriteView.paddingX * 2.0).rounded()
-        let panelH = (spriteSize.height + PetSpriteView.paddingBottom + PetSpriteView.paddingTop).rounded()
-        let panelOriginX = (CGFloat(screenCenterX) - PetSpriteView.paddingX - spriteSize.width * 0.5).rounded()
-        let panelOriginY = (CGFloat(screenBottomY) - PetSpriteView.paddingBottom).rounded()
+        let padX = PetSpriteView.paddingX(for: spriteSize)
+        let padBottom = PetSpriteView.paddingBottom(for: spriteSize)
+        let padTop = PetSpriteView.paddingTop(for: spriteSize)
+        let panelW = (spriteSize.width + padX * 2.0).rounded()
+        let panelH = (spriteSize.height + padBottom + padTop).rounded()
+        let panelOriginX = (CGFloat(screenCenterX) - padX - spriteSize.width * 0.5).rounded()
+        let panelOriginY = (CGFloat(screenBottomY) - padBottom).rounded()
         let targetPetFrame = CGRect(x: panelOriginX, y: panelOriginY, width: panelW, height: panelH)
 
         if framesDiffer(targetPetFrame, lastPetFrame) {
@@ -372,7 +505,7 @@ final class PetWindowPair {
         }
 
         var hopOffset: CGFloat = 0.0
-        if let clickStart = bot.clickReactionStartedAt {
+        if !reduceMotion, let clickStart = bot.clickReactionStartedAt {
             let elapsed = now - clickStart
             if elapsed >= 0.0 && elapsed < StageStateMachine.clickHopDurationSec {
                 let p = elapsed / StageStateMachine.clickHopDurationSec
@@ -380,76 +513,187 @@ final class PetWindowPair {
             }
         }
 
+        // Velocity-damped drag tilt blended with subtle gentle sway
         var swayAngle: CGFloat = 0.0
         if bot.isDragging {
-            let elapsed = now - (bot.dragStartedAt ?? now)
-            swayAngle = CGFloat(sin(elapsed * 9.5) * 0.075)
+            if !reduceMotion {
+                if let prevX = lastDragScreenX {
+                    let dt = max(0.008, now - lastVelocityTimestamp)
+                    let instVx = (screenCenterX - prevX) / dt
+                    smoothedDragVelocityX = smoothedDragVelocityX * 0.72 + instVx * 0.28
+                }
+                lastDragScreenX = screenCenterX
+                lastVelocityTimestamp = now
+                let elapsed = now - (bot.dragStartedAt ?? now)
+                let velocityTilt = max(-0.14, min(0.14, -smoothedDragVelocityX * 0.00022))
+                let idleSway = sin(elapsed * 7.5) * 0.035
+                swayAngle = CGFloat(max(-0.16, min(0.16, velocityTilt + idleSway)))
+            }
+        } else {
+            lastDragScreenX = nil
+            smoothedDragVelocityX = 0.0
         }
 
-        let renderSig = "\(pack.id)|\(bot.animation.rawValue)|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(Int((hopOffset * 10).rounded()))|\(Int((swayAngle * 100).rounded()))"
+        // 0.18s landing squash & stretch upon drop
+        var squashX: CGFloat = 1.0
+        var squashY: CGFloat = 1.0
+        if !reduceMotion, let dropAt = bot.lastDropAt {
+            let elapsed = now - dropAt
+            if elapsed >= 0.0 && elapsed < StageStateMachine.landingSquashSec {
+                let p = elapsed / StageStateMachine.landingSquashSec
+                let impulse = sin(p * .pi) * exp(-p * 2.2)
+                squashX = CGFloat(1.0 + 0.14 * impulse)
+                squashY = CGFloat(1.0 - 0.12 * impulse)
+            }
+        }
+
+        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(Int((hopOffset * 10).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))"
         if renderSig != lastRenderSignature {
             lastRenderSignature = renderSig
             let img = pack.frame(for: bot.animation, index: bot.frameIndex)
             spriteView.update(
                 image: img,
+                displayName: bot.displayName,
                 spriteSize: spriteSize,
                 isDragging: bot.isDragging,
                 dragSwayAngle: swayAngle,
-                hopOffsetY: hopOffset
+                hopOffsetY: hopOffset,
+                squashScaleX: squashX,
+                squashScaleY: squashY
             )
         }
 
         if !isPetVisible {
-            petPanel.orderFrontRegardless()
+            spriteView.displayIfNeeded()
+            if reduceMotion {
+                petPanel.alphaValue = 1.0
+                petPanel.orderFrontRegardless()
+            } else {
+                petPanel.alphaValue = 0.0
+                petPanel.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.12
+                    petPanel.animator().alphaValue = 1.0
+                }
+            }
             isPetVisible = true
         }
+        return hopOffset
+    }
 
-        // Synchronized independent click-through bubble panel above this pet
-        if let baseLayout = bubbleRenderer.computeSingleLayout(bot: bot, language: language) {
-            let panelSize = baseLayout.panelSize
-            let targetScreen = PetGeometry.bestScreenFrame(
-                for: CGPoint(x: screenCenterX, y: screenBottomY),
-                frames: screenFrames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : screenFrames
-            )
+    /// Computes this pet's ideal bubble placement (including top-of-screen flip & inward edge bias)
+    /// before cross-pet collision avoidance adjusts overlapping frames.
+    func planBubblePlacement(
+        bot: StageBotState,
+        spriteSize: CGSize,
+        screenCenterX: Double,
+        screenBottomY: Double,
+        hopOffset: CGFloat,
+        language: StageLanguage,
+        horizontalBias: BubbleHorizontalBias,
+        screenFrames: [CGRect],
+        isDark: Bool,
+        reduceMotion: Bool,
+        now: Double
+    ) -> PlannedBubblePlacement? {
+        guard let bubble = bot.bubble,
+              let metrics = bubbleRenderer.measureMetrics(bot: bot, language: language, isDark: isDark) else {
+            return nil
+        }
 
-            let idealX = CGFloat(screenCenterX) - panelSize.width * 0.5
-            let clampedX = min(
-                max(idealX, targetScreen.minX + 6.0),
-                max(targetScreen.minX + 6.0, targetScreen.maxX - panelSize.width - 6.0)
-            ).rounded()
+        let panelSize = metrics.panelSize
+        let targetScreen = PetGeometry.bestScreenFrame(
+            for: CGPoint(x: screenCenterX, y: screenBottomY),
+            frames: screenFrames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : screenFrames
+        )
 
-            var targetY = (CGFloat(screenBottomY) + spriteSize.height + 2.0 + hopOffset).rounded()
-            if targetY + panelSize.height > targetScreen.maxY - 4.0 {
-                targetY = max(targetScreen.minY + 4.0, targetScreen.maxY - panelSize.height - 4.0).rounded()
+        // Bias bubble inward away from screen/window edge so wide-screen right-docked or mid-screen left-docked bubbles never clip
+        let biasOffset: CGFloat = {
+            switch horizontalBias {
+            case .inwardLeft: return -panelSize.width * 0.28
+            case .inwardRight: return panelSize.width * 0.28
+            case .centered: return 0.0
             }
+        }()
 
-            let targetBubbleFrame = CGRect(x: clampedX, y: targetY, width: panelSize.width, height: panelSize.height)
-            let tailOffset = CGFloat(screenCenterX) - targetBubbleFrame.midX
-            let adjustedLayout = bubbleRenderer.computeSingleLayout(
-                bot: bot,
-                language: language,
-                tailTipOffsetFromCenter: tailOffset
-            ) ?? baseLayout
+        let idealX = CGFloat(screenCenterX) - panelSize.width * 0.5 + biasOffset
+        let clampedX = min(
+            max(idealX, targetScreen.minX + 6.0),
+            max(targetScreen.minX + 6.0, targetScreen.maxX - panelSize.width - 6.0)
+        ).rounded()
 
-            if framesDiffer(targetBubbleFrame, lastBubbleFrame) {
-                lastBubbleFrame = targetBubbleFrame
-                bubblePanel.setFrame(targetBubbleFrame, display: false)
-                bubbleView.frame = NSRect(origin: .zero, size: targetBubbleFrame.size)
-            }
-
-            let alphaInt = Int((adjustedLayout.alpha * 100.0).rounded())
-            let bubbleSig = "\(bot.displayName)|\(bot.accentColorHex)|\(adjustedLayout.bubbleKind.rawValue)|\(adjustedLayout.lines.joined(separator: "\n"))|\(alphaInt)|\(Int(adjustedLayout.tailTipX))"
-            if bubbleSig != lastBubbleSignature {
-                lastBubbleSignature = bubbleSig
-                bubbleView.update(layout: adjustedLayout)
-            }
-
-            if !isBubbleVisible {
-                bubblePanel.orderFrontRegardless()
-                isBubbleVisible = true
-            }
+        // Flip bubble below pet when dragged close to top edge of screen
+        let aboveY = (CGFloat(screenBottomY) + spriteSize.height + 2.0 + hopOffset).rounded()
+        let belowY = (CGFloat(screenBottomY) - panelSize.height - 2.0).rounded()
+        let tailDirection: BubbleTailDirection
+        let targetY: CGFloat
+        if aboveY + panelSize.height > targetScreen.maxY - 6.0 && belowY >= targetScreen.minY + 4.0 {
+            tailDirection = .up
+            targetY = belowY
         } else {
+            tailDirection = .down
+            targetY = min(aboveY, max(targetScreen.minY + 4.0, targetScreen.maxY - panelSize.height - 4.0)).rounded()
+        }
+
+        let popInProgress: CGFloat = {
+            if reduceMotion { return 1.0 }
+            let elapsed = max(0.0, now - bubble.createdAt)
+            return CGFloat(min(1.0, elapsed / StageStateMachine.bubblePopInSec))
+        }()
+
+        return PlannedBubblePlacement(
+            botId: bot.botId,
+            frame: CGRect(x: clampedX, y: targetY, width: panelSize.width, height: panelSize.height),
+            screenCenterX: CGFloat(screenCenterX),
+            tailDirection: tailDirection,
+            targetScreen: targetScreen,
+            popInProgress: popInProgress
+        )
+    }
+
+    func applyBubblePlacement(
+        _ plan: PlannedBubblePlacement?,
+        bot: StageBotState,
+        language: StageLanguage,
+        isDark: Bool
+    ) {
+        guard let plan else {
             hideBubble()
+            return
+        }
+
+        let tailOffset = plan.screenCenterX - plan.frame.midX
+        guard let adjustedLayout = bubbleRenderer.computeSingleLayout(
+            bot: bot,
+            language: language,
+            tailTipOffsetFromCenter: tailOffset,
+            tailDirection: plan.tailDirection,
+            isDark: isDark,
+            popInProgress: plan.popInProgress
+        ) else {
+            hideBubble()
+            return
+        }
+
+        if framesDiffer(plan.frame, lastBubbleFrame) {
+            lastBubbleFrame = plan.frame
+            bubblePanel.setFrame(plan.frame, display: false)
+            bubbleView.frame = NSRect(origin: .zero, size: plan.frame.size)
+        }
+
+        let alphaInt = Int((adjustedLayout.alpha * 100.0).rounded())
+        let popInt = Int((adjustedLayout.popInProgress * 100.0).rounded())
+        let bubbleSig = "\(bot.displayName)|\(bot.accentColorHex)|\(adjustedLayout.bubbleKind.rawValue)|\(adjustedLayout.tailDirection.rawValue)|\(isDark)|\(adjustedLayout.lines.joined(separator: "\n"))|\(alphaInt)|\(popInt)|\(Int(adjustedLayout.tailTipX))"
+        if bubbleSig != lastBubbleSignature {
+            lastBubbleSignature = bubbleSig
+            bubbleView.update(layout: adjustedLayout)
+        }
+
+        if !isBubbleVisible {
+            // Render synchronously before ordering front to eliminate first-frame flash
+            bubbleView.displayIfNeeded()
+            bubblePanel.orderFrontRegardless()
+            isBubbleVisible = true
         }
     }
 
@@ -464,16 +708,30 @@ final class PetWindowPair {
         }
     }
 
-    func hideAll() {
+    func hideAll(animated: Bool = false) {
         hideBubble()
         if isPetVisible {
-            petPanel.orderOut(nil)
             isPetVisible = false
+            if animated {
+                let panel = petPanel
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.12
+                    panel.animator().alphaValue = 0.0
+                }, completionHandler: { [weak self] in
+                    if self?.isPetVisible == false {
+                        panel.orderOut(nil)
+                        panel.alphaValue = 1.0
+                    }
+                })
+            } else {
+                petPanel.orderOut(nil)
+                petPanel.alphaValue = 1.0
+            }
         }
     }
 
     func close() {
-        hideAll()
+        hideAll(animated: false)
         petPanel.close()
         bubblePanel.close()
     }

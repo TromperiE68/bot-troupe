@@ -15,8 +15,11 @@ final class OrcaWindowTracker {
     private var isInteracting: Bool = false
     private var interactionGraceUntil: Double = 0.0
     private var wasOrcaFrontmost: Bool = false
+    private var lastOrcaFrame: CGRect?
+    private var frameMotionBurstUntil: Double = 0.0
     private let ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
 
     public private(set) var lastDecision = WindowTrackDecision(
         visible: false,
@@ -44,7 +47,18 @@ final class OrcaWindowTracker {
             }
             workspaceObservers.append(obs)
         }
-        rescheduleTimer(intervalMs: 120)
+
+        // Recover anchored/docked pets immediately when external displays are connected or disconnected
+        let screenObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.pollNow()
+        }
+        appObservers.append(screenObs)
+
+        rescheduleTimer(intervalMs: 250)
         pollNow()
     }
 
@@ -56,6 +70,10 @@ final class OrcaWindowTracker {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        for obs in appObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        appObservers.removeAll()
     }
 
     func updateInputs(enabled: Bool, hasActiveBots: Bool) {
@@ -67,14 +85,14 @@ final class OrcaWindowTracker {
         }
     }
 
-    func setInteracting(_ active: Bool, graceSec: Double = 0.45) {
+    func setInteracting(_ active: Bool, graceSec: Double = 0.15) {
         let now = Date().timeIntervalSince1970
         if active {
             isInteracting = true
             interactionGraceUntil = max(interactionGraceUntil, now + graceSec)
         } else {
             isInteracting = false
-            interactionGraceUntil = max(interactionGraceUntil, now + graceSec)
+            interactionGraceUntil = now + graceSec
         }
     }
 
@@ -112,16 +130,32 @@ final class OrcaWindowTracker {
             isInteracting: effectiveInteracting,
             wasOrcaFrontmost: wasOrcaFrontmost
         )
+
+        if let nextFrame = decision.orcaAppKitFrame, let prevFrame = lastOrcaFrame {
+            if abs(nextFrame.minX - prevFrame.minX) >= 1.0
+                || abs(nextFrame.minY - prevFrame.minY) >= 1.0
+                || abs(nextFrame.width - prevFrame.width) >= 1.0
+                || abs(nextFrame.height - prevFrame.height) >= 1.0 {
+                frameMotionBurstUntil = now + 1.2
+            }
+        }
+        lastOrcaFrame = decision.orcaAppKitFrame
         wasOrcaFrontmost = decision.orcaFrontmost
         lastDecision = decision
 
+        // Low-power adaptive polling: fast (80ms) only while Orca window is actively moving/resizing;
+        // steady frontmost polls at 280ms; backgrounded/idle polls at 400ms.
         let desiredMs: Int
         if decision.orcaFrontmost && isEnabled && hasActiveBots {
-            desiredMs = 60
+            if now < frameMotionBurstUntil {
+                desiredMs = 80
+            } else {
+                desiredMs = 280
+            }
         } else if decision.orcaFrontmost {
-            desiredMs = 180
+            desiredMs = 320
         } else {
-            desiredMs = 350
+            desiredMs = 420
         }
         if desiredMs != currentIntervalMs {
             rescheduleTimer(intervalMs: desiredMs)
@@ -137,7 +171,7 @@ final class OrcaWindowTracker {
         t.schedule(
             deadline: .now() + .milliseconds(intervalMs),
             repeating: .milliseconds(intervalMs),
-            leeway: .milliseconds(15)
+            leeway: .milliseconds(min(40, intervalMs / 5))
         )
         t.setEventHandler { [weak self] in
             self?.pollNow()

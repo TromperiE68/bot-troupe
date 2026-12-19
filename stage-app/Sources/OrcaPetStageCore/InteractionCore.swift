@@ -26,8 +26,8 @@ public struct DragInteractionTracker: Equatable, Sendable {
     public let thresholdPt: Double
     public private(set) var isTracking: Bool = false
     public private(set) var hasExceededThreshold: Bool = false
+    public private(set) var startOrigin: CGPoint = .zero
     private var startMouse: CGPoint = .zero
-    private var startOrigin: CGPoint = .zero
     private var currentOrigin: CGPoint = .zero
 
     public init(thresholdPt: Double = 5.0) {
@@ -74,9 +74,12 @@ public struct DragInteractionTracker: Equatable, Sendable {
         return .click
     }
 
-    public mutating func cancel() {
+    @discardableResult
+    public mutating func cancel() -> Bool {
+        let wasDragging = hasExceededThreshold
         isTracking = false
         hasExceededThreshold = false
+        return wasDragging
     }
 }
 
@@ -104,11 +107,18 @@ public final class ClickCooldownGate: @unchecked Sendable {
         return true
     }
 
-    public func allowSpeech(botId: String, now: Double) -> Bool {
+    public func isSpeechCoolingDown(botId: String, now: Double) -> Bool {
         if (now - lastGlobalSpeechAt) < globalDebounceSec {
-            return false
+            return true
         }
         if let last = lastSpeechByBot[botId], (now - last) < perBotCooldownSec {
+            return true
+        }
+        return false
+    }
+
+    public func allowSpeech(botId: String, now: Double) -> Bool {
+        if isSpeechCoolingDown(botId: botId, now: now) {
             return false
         }
         lastSpeechByBot[botId] = now
@@ -133,7 +143,12 @@ public final class ClickPhraseBank: @unchecked Sendable {
         "怎么啦？",
         "嗯，我在。",
         "有事叫我。",
-        "听着呢。"
+        "听着呢。",
+        "随时待命。",
+        "戳我干嘛呀？",
+        "要帮忙吗？",
+        "我在这儿看着呢。",
+        "嗯哼？"
     ]
 
     public static let defaultEnPhrases: [String] = [
@@ -141,7 +156,12 @@ public final class ClickPhraseBank: @unchecked Sendable {
         "Need a hand?",
         "I'm here.",
         "What's up?",
-        "Listening."
+        "Listening.",
+        "Standing by.",
+        "Hey there!",
+        "Ready when you are.",
+        "Keeping watch.",
+        "All ears."
     ]
 
     private var lastIndexByBot: [String: Int] = [:]
@@ -221,7 +241,7 @@ public enum PetContextMenuModel {
 // MARK: - Screen & Anchor Geometry Helpers
 
 public enum PetGeometry {
-    /// Computes the horizontal roam interval `[lo, hi]` around a dropped anchor, clamped to `visibleFrame`.
+    /// Computes the horizontal roam interval `[lo, hi]` around a dropped anchor, clamped to `boundingFrame`.
     public static func anchoredHorizontalRange(
         anchorX: Double,
         roamRadius: Double,
@@ -260,7 +280,26 @@ public enum PetGeometry {
         )
     }
 
-    /// Computes the default baseline Y (AppKit bottom-left) for free-roaming pets,
+    /// Clamps a pet anchor inside Orca's window frame when attached to Orca (so half a pet never hangs off-edge).
+    public static func clampInsideRect(
+        centerX: Double,
+        bottomY: Double,
+        spriteWidth: Double,
+        spriteHeight: Double,
+        rect: CGRect
+    ) -> (x: Double, y: Double) {
+        let halfW = spriteWidth * 0.5
+        let minX = Double(rect.minX) + halfW + 4.0
+        let maxX = max(minX, Double(rect.maxX) - halfW - 4.0)
+        let minY = Double(rect.minY) + 4.0
+        let maxY = max(minY, Double(rect.maxY) - spriteHeight - 4.0)
+        return (
+            x: min(max(centerX, minX), maxX).rounded(),
+            y: min(max(bottomY, minY), maxY).rounded()
+        )
+    }
+
+    /// Computes the default baseline Y (AppKit bottom-left) for `above-composer` pets,
     /// staying above Orca's bottom chat input area by `bottomSafeInset`.
     public static func defaultFreeRoamBaselineY(
         orcaAppKitFrame: CGRect,

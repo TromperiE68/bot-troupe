@@ -16,6 +16,7 @@ public enum BotIdNormalizer {
     private static let reservedEmpty: Set<String> = ["none", "null", "undefined", "__none__"]
 
     /// Normalizes an arbitrary bot slug or directory name into a lowercase safe identifier (`[a-z0-9_-]`).
+    /// Kept identical to TypeScript `normalizeBotId` in `plugin/src/worker.ts`.
     public static func normalize(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -32,7 +33,7 @@ public enum BotIdNormalizer {
             if isLowerAlpha || isDigit || scalar == "_" {
                 result.unicodeScalars.append(scalar)
                 lastWasDash = false
-            } else if scalar == "-" || CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar == "." || scalar == "/" {
+            } else {
                 if !result.isEmpty && !lastWasDash {
                     result.append("-")
                     lastWasDash = true
@@ -228,23 +229,35 @@ public struct StatusMessageBank: Codable, Equatable, Sendable {
         return dict
     }
 
-    public func message(for kind: BubbleKind, botId: String, language: StageLanguage) -> String {
+    public func message(
+        for kind: BubbleKind,
+        botId: String,
+        language: StageLanguage,
+        rotationCounter: UInt64? = nil
+    ) -> String {
         let defaults: [String]
         let overrides: [String]?
         switch kind {
         case .done, .tts, .chat:
             overrides = done
-            defaults = language == .zh ? ["好了。", "处理完了。"] : ["Done.", "All set."]
+            defaults = language == .zh
+                ? ["好了。", "处理完了。", "搞定啦。", "已经完成。", "可以看看结果了。", "这边收工啦。"]
+                : ["Done.", "All set.", "Wrapped up.", "Ready for review.", "Finished up.", "Good to go."]
         case .waiting:
             overrides = waiting
-            defaults = language == .zh ? ["等你确认。"] : ["Waiting on you."]
+            defaults = language == .zh
+                ? ["等你确认。", "这边需要你看一下。", "等你下一步指示。", "暂停了，等你拍板。"]
+                : ["Waiting on you.", "Need your input.", "Ready for your call.", "Paused for confirmation."]
         case .failed:
             overrides = failed
-            defaults = language == .zh ? ["出了点问题。"] : ["Something went wrong."]
+            defaults = language == .zh
+                ? ["出了点问题。", "遇到一点报错。", "这边卡住了，来看看。"]
+                : ["Something went wrong.", "Hit a snag.", "Ran into an error."]
         }
 
         let pool = (overrides?.isEmpty == false) ? overrides! : defaults
-        let idx = Int(StableHash.fnv1a64("\(botId)|\(kind.rawValue)") % UInt64(pool.count))
+        let baseHash = StableHash.fnv1a64("\(botId)|\(kind.rawValue)")
+        let idx = Int((baseHash &+ (rotationCounter ?? 0)) % UInt64(pool.count))
         return pool[idx]
     }
 }
@@ -278,17 +291,20 @@ public final class BotRegistry: @unchecked Sendable {
     @discardableResult
     public func reloadFromDisk() -> [BotProfile] {
         var found: [String: BotProfile] = [:]
+        var visitedRealPaths: Set<String> = []
         let fm = FileManager.default
 
         if let entries = try? fm.contentsOfDirectory(
             at: botsDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) {
-            for entry in entries {
-                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                guard isDir else { continue }
-                let botJsonURL = entry.appendingPathComponent("bot.json")
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                guard visitedRealPaths.insert(resolved.path).inserted else { continue }
+                let botJsonURL = resolved.appendingPathComponent("bot.json")
                 guard fm.fileExists(atPath: botJsonURL.path) else { continue }
                 guard let botId = BotIdNormalizer.normalize(entry.lastPathComponent) else { continue }
 

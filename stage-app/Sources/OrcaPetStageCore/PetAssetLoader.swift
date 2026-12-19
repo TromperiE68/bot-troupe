@@ -130,17 +130,20 @@ public final class LoadedPetPack: @unchecked Sendable {
         return durationsByAnimation[.idle] ?? [0.15]
     }
 
-    public func jsonSummary() -> [String: Any] {
-        [
+    public func jsonSummary(sanitized: Bool = false) -> [String: Any] {
+        var dict: [String: Any] = [
             "id": id,
             "displayName": manifest.displayName,
             "display_name": manifest.displayName,
             "directoryName": directoryName,
-            "bundlePath": bundlePath,
             "isProcedural": isProcedural,
             "frameWidth": manifest.frame.width,
             "frameHeight": manifest.frame.height
         ]
+        if !sanitized {
+            dict["bundlePath"] = bundlePath
+        }
+        return dict
     }
 }
 
@@ -215,15 +218,15 @@ public enum PetAssetLoader {
     public static func discoverAll(in directories: [URL]) -> PetDiscoveryResult {
         var loadedPacks: [LoadedPetPack] = []
         var seenIds: Set<String> = []
-        var seenPaths: Set<String> = []
+        var seenRealPaths: Set<String> = []
         var errors: [String: String] = [:]
         let scanned = directories.map { $0.path }
 
         for dir in directories {
             let bundleURLs = findPetBundleDirectories(under: dir, maxDepth: 2)
             for bundleURL in bundleURLs {
-                let resolvedPath = bundleURL.standardizedFileURL.path
-                guard seenPaths.insert(resolvedPath).inserted else { continue }
+                let resolvedPath = bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard seenRealPaths.insert(resolvedPath).inserted else { continue }
                 do {
                     let pack = try loadPack(bundleURL: bundleURL)
                     let key = pack.id.lowercased()
@@ -231,7 +234,7 @@ public enum PetAssetLoader {
                         loadedPacks.append(pack)
                     }
                 } catch {
-                    errors[resolvedPath] = error.localizedDescription
+                    errors[PathRedactor.redact(resolvedPath)] = error.localizedDescription
                 }
             }
         }
@@ -241,30 +244,36 @@ public enum PetAssetLoader {
 
     public static func findPetBundleDirectories(under root: URL, maxDepth: Int = 2) -> [URL] {
         let fm = FileManager.default
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+        guard fm.fileExists(atPath: resolvedRoot.path, isDirectory: &isDir), isDir.boolValue else {
             return []
         }
 
         var found: [URL] = []
+        var visitedDirs: Set<String> = []
 
         func visit(_ current: URL, depth: Int) {
-            let manifestURL = current.appendingPathComponent("pet.json")
+            let realDir = current.resolvingSymlinksInPath().standardizedFileURL
+            guard visitedDirs.insert(realDir.path).inserted else { return }
+
+            let manifestURL = realDir.appendingPathComponent("pet.json")
             if fm.fileExists(atPath: manifestURL.path) {
                 found.append(current)
                 return
             }
             guard depth < maxDepth else { return }
             guard let children = try? fm.contentsOfDirectory(
-                at: current,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                at: realDir,
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) else {
                 return
             }
             for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let childIsDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if childIsDir {
+                let resolvedChild = child.resolvingSymlinksInPath().standardizedFileURL
+                var childIsDir: ObjCBool = false
+                if fm.fileExists(atPath: resolvedChild.path, isDirectory: &childIsDir), childIsDir.boolValue {
                     visit(child, depth: depth + 1)
                 }
             }
@@ -274,37 +283,56 @@ public enum PetAssetLoader {
         return found
     }
 
+    public static let maxFrameDimension: Int = 1024
+    public static let maxFramesPerAnimation: Int = 256
+
     public static func loadPack(bundleURL: URL) throws -> LoadedPetPack {
-        let manifestURL = bundleURL.appendingPathComponent("pet.json")
+        let canonicalBundle = bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        let bundlePrefix = canonicalBundle.path.hasSuffix("/") ? canonicalBundle.path : (canonicalBundle.path + "/")
+
+        let manifestURL = canonicalBundle.appendingPathComponent("pet.json")
         let manifestData = try Data(contentsOf: manifestURL)
         let manifest = try JSONDecoder().decode(PetManifest.self, from: manifestData)
 
-        let sheetURL = bundleURL.appendingPathComponent(manifest.spritesheetPath)
-        guard let source = CGImageSourceCreateWithURL(sheetURL as CFURL, nil),
+        let rawSheetURL = canonicalBundle.appendingPathComponent(manifest.spritesheetPath)
+        let canonicalSheetURL = rawSheetURL.resolvingSymlinksInPath().standardizedFileURL
+        guard canonicalSheetURL.path.hasPrefix(bundlePrefix) else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Spritesheet path escapes pet bundle directory"]
+            )
+        }
+
+        guard let source = CGImageSourceCreateWithURL(canonicalSheetURL as CFURL, nil),
               let sheet = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw NSError(
                 domain: "OrcaPetStage.PetAssetLoader",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to decode spritesheet at \(sheetURL.path)"]
+                userInfo: [NSLocalizedDescriptionKey: "Failed to decode spritesheet"]
             )
         }
 
         let fw = manifest.frame.width
         let fh = manifest.frame.height
-        guard fw > 0, fh > 0 else {
+        guard fw >= 1, fw <= maxFrameDimension, fh >= 1, fh <= maxFrameDimension else {
             throw NSError(
                 domain: "OrcaPetStage.PetAssetLoader",
                 code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid frame dimensions \(fw)x\(fh)"]
+                userInfo: [NSLocalizedDescriptionKey: "Invalid frame dimensions \(fw)x\(fh) (must be 1...\(maxFrameDimension))"]
             )
         }
 
-        let fallbackDuration = 1.0 / max(1.0, manifest.fps ?? 8.0)
+        let sheetBounds = CGRect(x: 0, y: 0, width: sheet.width, height: sheet.height)
+        let fallbackDuration = 1.0 / max(1.0, min(60.0, manifest.fps ?? 8.0))
         var framesMap: [PetAnimationName: [CGImage]] = [:]
         var durationsMap: [PetAnimationName: [Double]] = [:]
 
         for animName in PetAnimationName.allCases {
-            guard let spec = manifest.animations[animName.rawValue], spec.frames > 0 else {
+            guard let spec = manifest.animations[animName.rawValue],
+                  spec.row >= 0,
+                  spec.frames >= 1,
+                  spec.frames <= maxFramesPerAnimation else {
                 continue
             }
             var frames: [CGImage] = []
@@ -316,6 +344,12 @@ public enum PetAssetLoader {
                     width: fw,
                     height: fh
                 )
+                guard cropRect.minX >= 0,
+                      cropRect.minY >= 0,
+                      cropRect.maxX <= sheetBounds.maxX,
+                      cropRect.maxY <= sheetBounds.maxY else {
+                    break
+                }
                 if let cropped = sheet.cropping(to: cropRect) {
                     frames.append(cropped)
                 }
@@ -326,7 +360,7 @@ public enum PetAssetLoader {
                 durs.reserveCapacity(frames.count)
                 for idx in 0..<frames.count {
                     if let msList = spec.frameDurationsMs, idx < msList.count, msList[idx] > 0 {
-                        durs.append(Double(msList[idx]) / 1000.0)
+                        durs.append(min(max(Double(msList[idx]) / 1000.0, 0.02), 10.0))
                     } else {
                         durs.append(fallbackDuration)
                     }
@@ -339,7 +373,7 @@ public enum PetAssetLoader {
             throw NSError(
                 domain: "OrcaPetStage.PetAssetLoader",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No valid animation frames cropped from \(sheetURL.path)"]
+                userInfo: [NSLocalizedDescriptionKey: "No valid animation frames within spritesheet bounds"]
             )
         }
 
@@ -350,7 +384,7 @@ public enum PetAssetLoader {
         return LoadedPetPack(
             id: packId,
             directoryName: bundleURL.lastPathComponent,
-            bundlePath: bundleURL.standardizedFileURL.path,
+            bundlePath: canonicalBundle.path,
             isProcedural: false,
             manifest: manifest,
             sheet: sheet,
@@ -365,6 +399,7 @@ public final class PetResolver: @unchecked Sendable {
 
     public private(set) var discovery: PetDiscoveryResult
     private var explicitPathCache: [String: LoadedPetPack] = [:]
+    private var failedExplicitPaths: Set<String> = []
     private var proceduralCache: [String: LoadedPetPack] = [:]
 
     public init(discovery: PetDiscoveryResult) {
@@ -374,6 +409,11 @@ public final class PetResolver: @unchecked Sendable {
     public func updateDiscovery(_ next: PetDiscoveryResult) {
         discovery = next
         explicitPathCache.removeAll()
+        failedExplicitPaths.removeAll()
+    }
+
+    public var discoveredPackIds: Set<String> {
+        Set(discovery.packs.map { $0.id.lowercased() })
     }
 
     /// Resolves a pet pack for `profile` using strict priority:
@@ -434,10 +474,15 @@ public final class PetResolver: @unchecked Sendable {
             if let cached = explicitPathCache[expanded] {
                 return cached
             }
+            if failedExplicitPaths.contains(expanded) {
+                return nil
+            }
             let url = URL(fileURLWithPath: expanded, isDirectory: true)
             if let loaded = try? PetAssetLoader.loadPack(bundleURL: url) {
                 explicitPathCache[expanded] = loaded
                 return loaded
+            } else {
+                failedExplicitPaths.insert(expanded)
             }
         }
         return nil

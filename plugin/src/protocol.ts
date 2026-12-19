@@ -1,4 +1,7 @@
 export type AppearanceScope = 'engaged' | 'focused' | 'all'
+export type DockEdge = 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer'
+export type ResolvedDockMode = 'bottom-left' | 'bottom-right' | 'above-composer'
+export type StageErrorKind = 'unreachable' | 'auth_failed' | 'port_conflict' | null
 
 export interface DiscoveredBot {
   id: string
@@ -26,6 +29,7 @@ export interface StageActiveBot {
   phase: string
   animation: string
   anchored: boolean
+  simulated: boolean
   bubbleText: string | null
   bubbleKind: string | null
   bubbleFromTTS: boolean
@@ -33,6 +37,7 @@ export interface StageActiveBot {
 
 export interface StagePanelSnapshot {
   stageOnline: boolean
+  errorKind: StageErrorKind
   visible: boolean
   visibilityReason: string
   enabled: boolean
@@ -43,6 +48,8 @@ export interface StagePanelSnapshot {
   trackAllWorkspaces: boolean
   showDiscoveredBots: boolean
   appearanceScope: AppearanceScope
+  dockEdge: DockEdge
+  resolvedDockMode: ResolvedDockMode
   engagedWindowSec: number
   maxConcurrentPets: number
   discoveredPetsCount: number
@@ -50,6 +57,8 @@ export interface StagePanelSnapshot {
   ttsConfigured: boolean
   ttsOnline: boolean
   ttsSpeakConfigured: boolean
+  ttsSpeakEnabled: boolean
+  privacyDemoMode: boolean
   focusedBot: string | null
   activeCount: number
   hiddenBots: string[]
@@ -74,6 +83,12 @@ declare module 'orca' {
     'stage.setTrackAllWorkspaces': { input: { trackAllWorkspaces: boolean }; output: StageActionResult }
     'stage.setShowDiscoveredBots': { input: { showDiscoveredBots: boolean }; output: StageActionResult }
     'stage.setAppearanceScope': { input: { appearanceScope: AppearanceScope }; output: StageActionResult }
+    'stage.setDockEdge': { input: { dockEdge: DockEdge }; output: StageActionResult }
+    'stage.setClickVoice': { input: { ttsSpeakEnabled: boolean }; output: StageActionResult }
+    'stage.setPrivacyDemoMode': { input: { privacyDemoMode: boolean }; output: StageActionResult }
+    'stage.unhideBot': { input: { botId: string }; output: StageActionResult }
+    'stage.showAllHidden': { output: StageActionResult }
+    'stage.unpinBot': { input: { botId: string }; output: StageActionResult }
     'stage.demo': { output: StageActionResult }
     'stage.clear': { output: StageActionResult }
     'stage.reload': { output: StageActionResult }
