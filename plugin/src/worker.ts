@@ -7,6 +7,7 @@ import type {
   DiscoveredBot,
   DiscoveredPet,
   DockEdge,
+  HostMode,
   ResolvedDockMode,
   StageActionResult,
   StageActiveBot,
@@ -86,6 +87,13 @@ export function normalizeAppearanceScope(raw: string | null | undefined): Appear
   return 'all'
 }
 
+export function normalizeHostMode(raw: string | null | undefined): HostMode {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (lower === 'orca' || lower === 'orca-only' || lower === 'orca_only') return 'orca'
+  if (lower === 'standalone' || lower === 'desktop' || lower === 'always') return 'standalone'
+  return 'hosts'
+}
+
 export function normalizeDockEdge(raw: string | null | undefined): DockEdge {
   const lower = (raw ?? '').trim().toLowerCase()
   if (lower === 'bottom-left' || lower === 'bottom_left' || lower === 'left') return 'bottom-left'
@@ -146,6 +154,12 @@ interface StageStateResponse {
     is_playing?: boolean
   } | null
   appearance_scope?: string
+  host_mode?: string
+  hostMode?: string
+  active_host?: string | null
+  activeHost?: string | null
+  active_host_name?: string | null
+  activeHostName?: string | null
   dock_edge?: string
   resolved_dock_mode?: string
   engaged_window_sec?: number
@@ -165,6 +179,8 @@ interface StageStateResponse {
     showDiscoveredBots?: boolean
     appearance_scope?: string
     appearanceScope?: string
+    host_mode?: string
+    hostMode?: string
     dock_edge?: string
     dockEdge?: string
     engaged_window_sec?: number
@@ -408,6 +424,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let showDiscoveredBots = false
   let dutyBot: string | null = null
   let appearanceScope: AppearanceScope = 'all'
+  let hostMode: HostMode = 'hosts'
+  let activeHost: string | null = null
+  let activeHostName: string | null = null
   let dockEdge: DockEdge = 'auto'
   let resolvedDockMode: ResolvedDockMode = 'bottom-right'
   let ttsSpeakEnabled = true
@@ -476,6 +495,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot: botId,
             displayName: botDisplayNames.get(botId) ?? prettifyBotName(botId),
             state: 'idle',
@@ -504,6 +524,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       trackAllWorkspaces,
       showDiscoveredBots,
       appearanceScope,
+      hostMode,
+      activeHost: null,
+      activeHostName: null,
       dockEdge,
       resolvedDockMode,
       engagedWindowSec,
@@ -536,6 +559,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     appearanceScope = normalizeAppearanceScope(
       cfg?.appearanceScope ?? cfg?.appearance_scope ?? stateJson.appearance_scope ?? appearanceScope
     )
+    hostMode = normalizeHostMode(
+      cfg?.hostMode ?? cfg?.host_mode ?? stateJson.hostMode ?? stateJson.host_mode ?? hostMode
+    )
+    activeHost = (stateJson.activeHost ?? stateJson.active_host ?? null) || null
+    activeHostName = (stateJson.activeHostName ?? stateJson.active_host_name ?? null) || null
     dockEdge = normalizeDockEdge(cfg?.dockEdge ?? cfg?.dock_edge ?? stateJson.dock_edge ?? dockEdge)
     resolvedDockMode = normalizeResolvedDockMode(stateJson.resolved_dock_mode)
     ttsSpeakEnabled = Boolean(cfg?.ttsSpeakEnabled ?? cfg?.tts_speak_enabled ?? ttsSpeakEnabled)
@@ -651,6 +679,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       trackAllWorkspaces,
       showDiscoveredBots,
       appearanceScope,
+      hostMode,
+      activeHost,
+      activeHostName,
       dockEdge,
       resolvedDockMode,
       engagedWindowSec,
@@ -734,6 +765,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       method: 'POST',
       body: {
         type: 'workspace.changed',
+        source: 'orca',
         bot: focusedBot,
         displayName,
         workspace_id: focusedWorkspaceId
@@ -916,6 +948,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot: botId,
             displayName: group.displayName,
             state: 'idle',
@@ -936,6 +969,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       method: 'POST',
       body: {
         type: 'sync',
+        source: 'orca',
         focused_bot: focusedBot,
         engaged_bots: getActiveEngagedBotsSec(currentTimeMs()),
         bots: syncEntries
@@ -1127,6 +1161,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  async function setHostMode(nextModeRaw: HostMode): Promise<StageActionResult> {
+    const nextMode = normalizeHostMode(nextModeRaw)
+    const res = await fetchStage<{ ok?: boolean }>('/config', {
+      method: 'POST',
+      body: { hostMode: nextMode }
+    })
+    const ok = res.ok && Boolean(res.data?.ok)
+    if (ok) {
+      hostMode = nextMode
+    }
+    const snapshot = await refreshSnapshot(true, false)
+    const zh = snapshot.language === 'zh'
+    const label =
+      nextMode === 'orca'
+        ? (zh ? '仅 Orca' : 'Orca Only')
+        : nextMode === 'standalone'
+          ? (zh ? '独立停靠' : 'Standalone')
+          : (zh ? '主流桌面端' : 'Desktop Agents')
+    return {
+      ok,
+      message: ok ? (zh ? `宿主模式：${label}` : `Host Mode: ${label}`) : errorMessageForOutcome(res.errorKind, zh),
+      snapshot
+    }
+  }
+
   async function setDockEdge(nextEdgeRaw: DockEdge): Promise<StageActionResult> {
     const nextEdge = normalizeDockEdge(nextEdgeRaw)
     const res = await fetchStage<{ ok?: boolean }>('/config', {
@@ -1309,6 +1368,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('stage.setTrackAllWorkspaces', async (input) => setTrackAllWorkspaces(Boolean(input.trackAllWorkspaces)))
   orca.panels.handle('stage.setShowDiscoveredBots', async (input) => setShowDiscoveredBots(Boolean(input.showDiscoveredBots)))
   orca.panels.handle('stage.setAppearanceScope', async (input) => setAppearanceScope(input.appearanceScope))
+  orca.panels.handle('stage.setHostMode', async (input) => setHostMode(input.hostMode))
   orca.panels.handle('stage.setDockEdge', async (input) => setDockEdge(input.dockEdge))
   orca.panels.handle('stage.setClickVoice', async (input) => setClickVoice(Boolean(input.ttsSpeakEnabled)))
   orca.panels.handle('stage.unhideBot', async (input) => unhideBot(input.botId))
@@ -1378,6 +1438,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot: focusedBot,
             displayName: identity?.displayName ?? botDisplayNames.get(focusedBot) ?? prettifyBotName(focusedBot),
             state: agg.state,
@@ -1454,6 +1515,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
@@ -1484,6 +1546,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
@@ -1501,6 +1564,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
@@ -1522,6 +1586,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
@@ -1550,6 +1615,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
@@ -1567,6 +1633,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           method: 'POST',
           body: {
             type: 'agent.status',
+            source: 'orca',
             bot,
             displayName,
             session_id: payload.sessionId ?? null,
@@ -1584,6 +1651,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         method: 'POST',
         body: {
           type: 'agent.status',
+          source: 'orca',
           bot,
           displayName,
           session_id: payload.sessionId ?? null,

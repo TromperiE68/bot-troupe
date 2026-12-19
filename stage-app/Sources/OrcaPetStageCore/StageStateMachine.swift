@@ -1,6 +1,30 @@
 import CoreGraphics
 import Foundation
 
+public enum PetEventOrigin: String, Codable, Equatable, Sendable {
+    case orca
+    case external
+
+    public static func parse(raw: String?, defaultOrigin: PetEventOrigin = .external) -> PetEventOrigin {
+        guard let raw else { return defaultOrigin }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "":
+            return defaultOrigin
+        case "orca", "orca-plugin", "orca_plugin":
+            return .orca
+        default:
+            return .external
+        }
+    }
+
+    public static func sanitizeSourceLabel(_ raw: String?, fallback: String) -> String {
+        guard let raw else { return fallback }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return fallback }
+        return String(trimmed.prefix(48))
+    }
+}
+
 public enum AgentEventState: String, Codable, Sendable {
     case working
     case waiting
@@ -167,6 +191,9 @@ public struct StageBotState: Equatable, Sendable {
     public var pendingMessage: String?
     public var isSimulated: Bool
     public var isResident: Bool
+    public var origin: PetEventOrigin = .orca
+    public var sourceLabel: String? = nil
+    public var lastExternalHeartbeatAt: Double? = nil
     public var pendingLeaveAfterInteraction: Bool = false
 
     public var isAnchored: Bool {
@@ -182,6 +209,8 @@ public struct StageBotState: Equatable, Sendable {
             "accentColor": accentColorHex,
             "pet_pack_id": petPackId as Any? ?? NSNull(),
             "phase": phase.label,
+            "origin": origin.rawValue,
+            "source": sourceLabel as Any? ?? NSNull(),
             "x": (x * 10.0).rounded() / 10.0,
             "target_x": (targetX * 10.0).rounded() / 10.0,
             "anchored": isAnchored,
@@ -245,6 +274,7 @@ public final class StageStateMachine: @unchecked Sendable {
     public static let clickSpeechRenewHoldSec: Double = 1.5
     public static let maxReviewHoldSec: Double = 14.0
     public static let maxBubbleHardTTLSec: Double = 14.0
+    public static let externalActiveTTLSec: Double = 20.0 * 60.0
     public static let lateTTSUpgradeWindowSec: Double = 6.0
     public static let clickBubbleDurationSec: Double = 4.2
     public static let clickReactionDurationSec: Double = 1.15
@@ -264,6 +294,7 @@ public final class StageStateMachine: @unchecked Sendable {
     public let clickPhraseBank: ClickPhraseBank
     public private(set) var focusedBot: String?
     public private(set) var engagedAtByBot: [String: Double] = [:]
+    public private(set) var activeHost: String? = "orca"
     private var hasScopeContext: Bool = false
 
     private let stateStore: PetStateStore?
@@ -468,9 +499,15 @@ public final class StageStateMachine: @unchecked Sendable {
         reconcileResidentAndDutyBots(now: now)
     }
 
-    public func isBotEligibleForScope(_ rawBotId: String, now: Double) -> Bool {
+    public func updateActiveHost(_ host: String?) {
+        activeHost = host
+    }
+
+    public func isBotEligibleForScope(_ rawBotId: String, origin: PetEventOrigin = .orca, now: Double) -> Bool {
         guard let botId = BotIdNormalizer.normalize(rawBotId) else { return false }
         if config.showDiscoveredBots { return true }
+        if config.hostMode == .standalone { return true }
+        if origin == .external && activeHost != "orca" { return true }
         if config.dutyBot == botId { return true }
         switch config.appearanceScope {
         case .all:
@@ -504,14 +541,16 @@ public final class StageStateMachine: @unchecked Sendable {
 
     private func dismissIneligibleBots(now: Double) {
         guard !config.showDiscoveredBots, config.appearanceScope != .all else { return }
+        if config.hostMode == .standalone { return }
         for (botId, state) in bots {
             if state.isSimulated || state.isResident || state.phase == .leaving { continue }
+            if state.origin == .external { continue }
             if config.dutyBot == botId { continue }
             // Never evict a bot actively working or waiting on the user just because the 10-minute engaged timer elapsed
             if config.appearanceScope == .engaged && Self.isActiveWorkPhase(state.phase) {
                 continue
             }
-            if !isBotEligibleForScope(botId, now: now) {
+            if !isBotEligibleForScope(botId, origin: state.origin, now: now) {
                 beginLeaving(for: botId, now: now)
             }
         }
@@ -548,6 +587,8 @@ public final class StageStateMachine: @unchecked Sendable {
         state: AgentEventState,
         outcome: String? = nil,
         message: String? = nil,
+        origin: PetEventOrigin = .orca,
+        sourceLabel: String? = nil,
         isSimulated: Bool = false,
         now: Double
     ) -> String? {
@@ -564,18 +605,33 @@ public final class StageStateMachine: @unchecked Sendable {
             effectiveState = state
         }
 
-        if (effectiveState == .done || effectiveState == .failed) && !isSimulated {
+        // Prevent Orca replay bursts from fabricating done/failed bubbles on absent bots;
+        // external desktop hooks (e.g. Codex `notify` agent-turn-complete) may send `done`/`failed` directly.
+        if (effectiveState == .done || effectiveState == .failed) && !isSimulated && origin == .orca {
             guard let existing = bots[botId], Self.isActiveWorkPhase(existing.phase) else {
                 return botId
             }
         }
 
+        // Never allow an Orca idle/done event to clobber an active external agent session sharing the same bot ID.
+        if origin == .orca,
+           let existing = bots[botId],
+           existing.origin == .external,
+           Self.isActiveWorkPhase(existing.phase),
+           (effectiveState == .idle || effectiveState == .done) {
+            return botId
+        }
+
         if hasScopeContext && !isSimulated && effectiveState != .idle && bots[botId] == nil {
-            if !isBotEligibleForScope(botId, now: now) {
+            if !isBotEligibleForScope(botId, origin: origin, now: now) {
                 return botId
             }
         }
 
+        let cleanSource = PetEventOrigin.sanitizeSourceLabel(
+            sourceLabel,
+            fallback: origin == .orca ? "orca" : "external"
+        )
         registry.registerRuntimeBot(id: botId, displayName: displayName)
 
         switch effectiveState {
@@ -588,7 +644,11 @@ public final class StageStateMachine: @unchecked Sendable {
         case .done:
             enterOrTransition(botId: botId, to: .reviewing, message: message, isSimulated: isSimulated, now: now)
         case .idle:
-            if let existing = bots[botId] {
+            if var existing = bots[botId] {
+                if origin == .external {
+                    existing.lastExternalHeartbeatAt = nil
+                    bots[botId] = existing
+                }
                 switch existing.phase {
                 case .reviewing, .failed, .leaving:
                     break
@@ -604,6 +664,23 @@ public final class StageStateMachine: @unchecked Sendable {
                     }
                 }
             }
+        }
+
+        if effectiveState != .idle, var st = bots[botId] {
+            if origin == .external {
+                st.origin = .external
+                st.sourceLabel = cleanSource
+                if effectiveState == .working || effectiveState == .waiting || effectiveState == .blocked {
+                    st.lastExternalHeartbeatAt = now
+                } else {
+                    st.lastExternalHeartbeatAt = nil
+                }
+            } else {
+                st.origin = .orca
+                st.sourceLabel = cleanSource
+                st.lastExternalHeartbeatAt = nil
+            }
+            bots[botId] = st
         }
         reconcileResidentAndDutyBots(now: now)
         return botId
@@ -664,14 +741,18 @@ public final class StageStateMachine: @unchecked Sendable {
         }
 
         for (botId, (state, message, displayName)) in activeMap {
+            if let existing = bots[botId], existing.origin == .external, Self.isActiveWorkPhase(existing.phase) {
+                continue
+            }
             switch state {
             case .working, .waiting, .blocked, .failed:
-                handleAgentStatus(bot: botId, displayName: displayName, state: state, message: message, now: now)
+                handleAgentStatus(bot: botId, displayName: displayName, state: state, message: message, origin: .orca, sourceLabel: "orca", now: now)
             case .done:
                 if let existing = bots[botId],
-                   existing.phase == .working || existing.phase == .waiting ||
-                   existing.phase == .entering(next: .working) || existing.phase == .entering(next: .waiting) {
-                    handleAgentStatus(bot: botId, displayName: displayName, state: .done, message: message, now: now)
+                   existing.origin == .orca,
+                   (existing.phase == .working || existing.phase == .waiting ||
+                    existing.phase == .entering(next: .working) || existing.phase == .entering(next: .waiting)) {
+                    handleAgentStatus(bot: botId, displayName: displayName, state: .done, message: message, origin: .orca, sourceLabel: "orca", now: now)
                 }
             case .idle:
                 break
@@ -679,7 +760,7 @@ public final class StageStateMachine: @unchecked Sendable {
         }
 
         for (botId, existing) in bots {
-            if existing.isSimulated { continue }
+            if existing.isSimulated || existing.origin == .external { continue }
             let syncedState = activeMap[botId]?.0
             let isStillBusy = syncedState == .working || syncedState == .waiting || syncedState == .blocked
             if !isStillBusy {
@@ -720,6 +801,7 @@ public final class StageStateMachine: @unchecked Sendable {
         displayName: String? = nil,
         text: String,
         source: String = "tts",
+        origin: PetEventOrigin = .orca,
         groupId: String? = nil,
         chunkIndex: Int? = nil,
         playing: Bool = false,
@@ -755,6 +837,9 @@ public final class StageStateMachine: @unchecked Sendable {
 
         if var state = bots[botId] {
             state.pendingLeaveAfterInteraction = false
+            if state.origin == .external || origin == .external {
+                state.lastExternalHeartbeatAt = now
+            }
             preserveWaitingReminderIfNeeded(&state)
             state.activeTTSUtterance = utt
             state.bubble = PetBubble(
@@ -770,9 +855,13 @@ public final class StageStateMachine: @unchecked Sendable {
                 alpha: 1.0
             )
             bots[botId] = state
-        } else if summonIfAbsent && (isSimulated || forceSummon || isBotEligibleForScope(botId, now: now)) {
+        } else if summonIfAbsent && (isSimulated || forceSummon || isBotEligibleForScope(botId, origin: origin, now: now)) {
             enterOrTransition(botId: botId, to: .reviewing, message: utt.text, isSimulated: isSimulated, now: now)
             if var state = bots[botId], var bubble = state.bubble {
+                if origin == .external {
+                    state.origin = .external
+                    state.sourceLabel = PetEventOrigin.sanitizeSourceLabel(source, fallback: "external")
+                }
                 bubble.wasStreamingTTS = playing
                 bubble.expiresAt = min(now + hold, hardEnd)
                 bubble.hardExpiresAt = hardEnd
@@ -1202,6 +1291,15 @@ public final class StageStateMachine: @unchecked Sendable {
             // 4. Phase progression & calm strolling
             switch state.phase {
             case .entering(let next):
+                if state.origin == .external,
+                   (next == .working || next == .waiting),
+                   let lastBeat = state.lastExternalHeartbeatAt,
+                   (now - lastBeat) >= Self.externalActiveTTLSec,
+                   !isUserInteractingWithBot(state, now: now) {
+                    state.lastExternalHeartbeatAt = nil
+                    finishTransientPhase(&state, now: now)
+                    break
+                }
                 if state.isAnchored {
                     applySteadyPhase(&state, next: next, now: now)
                 } else {
@@ -1219,12 +1317,29 @@ public final class StageStateMachine: @unchecked Sendable {
                 }
 
             case .working:
+                // Anti-zombie TTL for external agents that exit abruptly without emitting done/idle
+                if state.origin == .external,
+                   let lastBeat = state.lastExternalHeartbeatAt,
+                   (now - lastBeat) >= Self.externalActiveTTLSec,
+                   !isUserInteractingWithBot(state, now: now) {
+                    state.lastExternalHeartbeatAt = nil
+                    finishTransientPhase(&state, now: now)
+                    break
+                }
                 // Calm in-place working animation (no anxious pacing while working)
                 if !inClickReaction {
                     setAnimation(&state, .running)
                 }
 
             case .waiting:
+                if state.origin == .external,
+                   let lastBeat = state.lastExternalHeartbeatAt,
+                   (now - lastBeat) >= Self.externalActiveTTLSec,
+                   !isUserInteractingWithBot(state, now: now) {
+                    state.lastExternalHeartbeatAt = nil
+                    finishTransientPhase(&state, now: now)
+                    break
+                }
                 if !inClickReaction {
                     setAnimation(&state, .waiting)
                 }

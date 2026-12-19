@@ -1,4 +1,5 @@
 export type AppearanceScope = 'all' | 'engaged' | 'focused'
+export type HostMode = 'hosts' | 'orca' | 'standalone'
 export type DockEdge = 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer'
 export type ResolvedDockMode = 'bottom-left' | 'bottom-right' | 'above-composer'
 export type StageErrorKind = 'unreachable' | 'auth_failed' | 'port_conflict' | null
@@ -48,6 +49,9 @@ export interface StagePanelSnapshot {
   trackAllWorkspaces: boolean
   showDiscoveredBots: boolean
   appearanceScope: AppearanceScope
+  hostMode: HostMode
+  activeHost: string | null
+  activeHostName: string | null
   dockEdge: DockEdge
   resolvedDockMode: ResolvedDockMode
   engagedWindowSec: number
@@ -82,6 +86,7 @@ declare module 'orca' {
     'stage.setTrackAllWorkspaces': { input: { trackAllWorkspaces: boolean }; output: StageActionResult }
     'stage.setShowDiscoveredBots': { input: { showDiscoveredBots: boolean }; output: StageActionResult }
     'stage.setAppearanceScope': { input: { appearanceScope: AppearanceScope }; output: StageActionResult }
+    'stage.setHostMode': { input: { hostMode: HostMode }; output: StageActionResult }
     'stage.setDockEdge': { input: { dockEdge: DockEdge }; output: StageActionResult }
     'stage.setClickVoice': { input: { ttsSpeakEnabled: boolean }; output: StageActionResult }
     'stage.unhideBot': { input: { botId: string }; output: StageActionResult }

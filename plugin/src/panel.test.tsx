@@ -19,6 +19,9 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
     trackAllWorkspaces: false,
     showDiscoveredBots: false,
     appearanceScope: 'all',
+    hostMode: 'hosts',
+    activeHost: 'orca',
+    activeHostName: 'Orca',
     dockEdge: 'auto',
     resolvedDockMode: 'bottom-right',
     engagedWindowSec: 600,
@@ -125,6 +128,7 @@ test('renders minimalist settings panel without debug clutter and wires demo, re
   assert.ok(view.find({ label: 'Enabled' }))
   assert.ok(view.find({ text: 'Demo' }))
   assert.ok(view.find({ label: 'Refresh' }))
+  assert.ok(view.find({ label: 'Host Mode' }))
   assert.ok(view.find({ label: 'Dock' }))
   assert.ok(view.find({ label: 'Trigger' }))
   assert.ok(view.find({ label: 'Click Voice' }))

@@ -92,6 +92,78 @@ flowchart LR
 
 ---
 
+## Multi-Host Desktop Agents & Standalone Docking
+
+Three `hostMode` options are available in `~/.config/orca-pet-stage/config.json` and the Orca sidebar (**Host Mode**):
+
+| `hostMode` | Behavior |
+|---|---|
+| `"hosts"` (default) | Tracks the frontmost matched desktop agent window and hides on unrelated apps (browser, Finder, etc.). Aliases: `"multi-host"`, `"auto"`. |
+| `"orca"` | Tracks Orca (`com.stablyai.orca`) only, matching legacy behavior. |
+| `"standalone"` | Requires no Orca window running or focused; docks continuously inside the active screen's `visibleFrame` (safe from Dock & menu bar) while keeping 0% render CPU when idle/hidden. Alias: `"desktop"`. |
+
+Built-in desktop host presets (verified against real macOS app bundles / official vendor docs):
+
+| Host | Bundle ID | App Name |
+|---|---|---|
+| Orca | `com.stablyai.orca` | `Orca` |
+| Codex (ChatGPT desktop) | `com.openai.codex` | `Codex` |
+| Claude Desktop | `com.anthropic.claudefordesktop` | `Claude` |
+| DeepSeek Harness | `com.deepseek.dsh` | `DeepSeek Harness` |
+
+Add other desktop apps locally in `config.json` via `customHostApps` (**local-config only**; HTTP `POST /config` returns `403`):
+
+```json
+{
+  "hostMode": "hosts",
+  "customHostApps": ["com.example.myagent", "My Agent"]
+}
+```
+
+### External Event Isolation & Integration Examples
+
+Events sent to `POST /event` without `"source": "orca"` (or with `"source": "codex"` / `"claude-code"` / `"deepseek-harness"` / `"external"`) are isolated from Orca's 10-second `sync` reconciliation and include a 20-minute anti-zombie TTL (refreshed on subsequent events/bubbles; cleared immediately by `done`, `failed`, or `idle`). In `standalone` mode or whenever the active host is not Orca, Orca's `focused` / `engaged` `appearanceScope` never blocks external `POST /event` or `POST /bubble` calls.
+
+Use the lightweight helper `scripts/notify-stage.sh`:
+
+```bash
+./scripts/notify-stage.sh --bot my-agent --state working
+./scripts/notify-stage.sh --bot my-agent --state done --message "Build finished"
+./scripts/notify-stage.sh --bot my-agent --bubble "Ready for review" --duration 6
+```
+
+**Codex (`~/.codex/config.toml` top-level `notify`)** — passes the `agent-turn-complete` JSON payload as the final CLI argument:
+
+```toml
+notify = ["/path/to/orca-pet-stage/scripts/notify-stage.sh", "--codex-notify"]
+```
+
+**Claude Code (`~/.claude/settings.json` `hooks`)** — pipes hook JSON on `stdin`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/path/to/orca-pet-stage/scripts/notify-stage.sh --claude-hook working" }] }],
+    "Notification": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/path/to/orca-pet-stage/scripts/notify-stage.sh --claude-hook waiting" }] }],
+    "Stop": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/path/to/orca-pet-stage/scripts/notify-stage.sh --claude-hook done" }] }]
+  }
+}
+```
+
+**Raw `curl` (DeepSeek Harness plugin / any local script)**:
+
+```bash
+TOKEN="$(tr -d '\r\n' < ~/.local/share/orca-pet-stage/auth.token)"
+curl -sS -X POST http://127.0.0.1:19882/event \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -d '{"type":"agent.status","bot":"deepseek-harness","source":"deepseek-harness","state":"working"}'
+```
+
+> **Note**: Codex's top-level `notify` only fires on turn completion (`agent-turn-complete`), so external `done`/`failed` events can summon the pet directly without a prior `working` call. DeepSeek Harness (`com.deepseek.dsh`) uses a modular plugin runtime; call `scripts/notify-stage.sh` or `POST /event` from any lightweight notify plugin or script.
+
+---
+
 ## Voice Integration Guide: GPT-SoVITS & Fish Audio
 
 Pets run silently out of the box with zero audio setup. When you want pets to speak on completion or click reactions, we recommend two main paths (or for a 5-second zero-dependency test on macOS, simply set `"ttsSpeakCommand": "/usr/bin/say {text}"` in `config.json`):
@@ -149,6 +221,8 @@ All fields are optional. After editing `config.json`, click **Refresh / 刷新**
 ```json
 {
   "enabled": true,
+  "hostMode": "hosts",
+  "customHostApps": [],
   "dutyBot": null,
   "language": "auto",
   "spriteScale": 1.0,
@@ -184,7 +258,9 @@ All fields are optional. After editing `config.json`, click **Refresh / 刷新**
 
 | Field | Default | Range / Values | Notes |
 |---|---|---|---|
-| `dockEdge` | `"auto"` | `"auto"` / `"bottom-left"` / `"bottom-right"` / `"above-composer"` | Auto-adapts by Orca window width (`>= 1280` right, `760–1279` left, `< 760` above composer). |
+| `hostMode` | `"hosts"` | `"hosts"` / `"orca"` / `"standalone"` | `"hosts"` (aliases: `"multi-host"`, `"auto"`) tracks built-in + custom desktop agent apps; `"orca"` tracks Orca only; `"standalone"` (alias: `"desktop"`) docks to the active screen's `visibleFrame`. |
+| `customHostApps` | `[]` | Array of bundle IDs or app names | **Local-config only.** HTTP `POST /config` rejects with `403`. Matches case-insensitively. |
+| `dockEdge` | `"auto"` | `"auto"` / `"bottom-left"` / `"bottom-right"` / `"above-composer"` | Auto-adapts by active host window width (`>= 1280` right, `760–1279` left, `< 760` above composer). |
 | `bottomSafeInset` | `156.0` | `0.0 – 320.0` pt | Vertical clearance above Orca's bottom edge in `above-composer` or narrow windows. |
 | `roamRadiusPt` | `75.0` | `0.0 – 300.0` pt | Small-range patrol radius around a pet's dropped drag anchor. |
 | `spriteScale` | `1.0` | `0.5 – 2.0` | Scales pixel sprites and dynamic panel bounds proportionally. |

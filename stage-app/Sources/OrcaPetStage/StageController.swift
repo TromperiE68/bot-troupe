@@ -120,7 +120,12 @@ final class StageController: PetSpriteViewDelegate {
             fputs("[OrcaPetStage] Failed to start HTTP server on 127.0.0.1:\(port): \(error)\n", stderr)
         }
 
-        windowTracker.updateInputs(enabled: stateMachine.config.enabled, hasActiveBots: !stateMachine.isIdle)
+        windowTracker.updateInputs(
+            enabled: stateMachine.config.enabled,
+            hasActiveBots: !stateMachine.isIdle,
+            hostMode: stateMachine.config.hostMode,
+            customHostApps: stateMachine.config.customHostApps
+        )
         windowTracker.start()
         ttsClient.start()
         syncRuntimeState()
@@ -165,6 +170,7 @@ final class StageController: PetSpriteViewDelegate {
             lastOrcaAppKitFrame = orcaFrame
             stateMachine.updateOrcaFrame(orcaFrame)
         }
+        stateMachine.updateActiveHost(decision.activeHost)
 
         let becameVisible = decision.visible && !isStageVisible
         isStageVisible = decision.visible
@@ -184,7 +190,12 @@ final class StageController: PetSpriteViewDelegate {
     private func syncRuntimeState() {
         let now = Date().timeIntervalSince1970
         let active = !stateMachine.isIdle
-        windowTracker.updateInputs(enabled: stateMachine.config.enabled, hasActiveBots: active)
+        windowTracker.updateInputs(
+            enabled: stateMachine.config.enabled,
+            hasActiveBots: active,
+            hostMode: stateMachine.config.hostMode,
+            customHostApps: stateMachine.config.customHostApps
+        )
         ttsClient.setActivePlayback(stateMachine.ttsMatcher.isPlayingAny)
         if active && isStageVisible {
             ensureRenderTimerRunning(now: now)
@@ -803,6 +814,12 @@ final class StageController: PetSpriteViewDelegate {
             guard let state = AgentEventState(fuzzy: json["state"] as? String) else {
                 return .error("invalid_state")
             }
+            let rawSource = (json["source"] ?? json["origin"]) as? String
+            let origin = PetEventOrigin.parse(raw: rawSource, defaultOrigin: .external)
+            let sourceLabel = PetEventOrigin.sanitizeSourceLabel(
+                rawSource,
+                fallback: origin == .orca ? "orca" : "external"
+            )
             let displayName = (json["displayName"] ?? json["display_name"]) as? String
             let outcome = json["outcome"] as? String
             let message = json["message"] as? String
@@ -812,6 +829,8 @@ final class StageController: PetSpriteViewDelegate {
                 state: state,
                 outcome: outcome,
                 message: message,
+                origin: origin,
+                sourceLabel: sourceLabel,
                 now: now
             )
             syncRuntimeState()
@@ -826,6 +845,8 @@ final class StageController: PetSpriteViewDelegate {
                 "ok": true,
                 "bot": botId,
                 "state": state.rawValue,
+                "origin": origin.rawValue,
+                "source": sourceLabel,
                 "active_count": stateMachine.bots.count
             ])
         }
@@ -840,6 +861,8 @@ final class StageController: PetSpriteViewDelegate {
         }
         let displayName = (json["displayName"] ?? json["display_name"]) as? String
         let source = json["source"] as? String ?? "bubble"
+        let rawOrigin = (json["origin"] ?? json["source"]) as? String
+        let origin = PetEventOrigin.parse(raw: rawOrigin, defaultOrigin: .external)
         let groupId = (json["groupId"] ?? json["group_id"]) as? String
         let chunkIndex = JSONTypeHelper.int(json["chunkIndex"] ?? json["chunk_index"])
         let playing = JSONTypeHelper.bool(json["playing"]) ?? false
@@ -852,6 +875,7 @@ final class StageController: PetSpriteViewDelegate {
             displayName: displayName,
             text: text,
             source: source,
+            origin: origin,
             groupId: groupId,
             chunkIndex: chunkIndex,
             playing: playing,
@@ -1075,6 +1099,12 @@ final class StageController: PetSpriteViewDelegate {
             "visible": isStageVisible,
             "visibility_reason": decision.reason,
             "orca_frontmost": decision.orcaFrontmost,
+            "host_mode": stateMachine.config.hostMode.rawValue,
+            "hostMode": stateMachine.config.hostMode.rawValue,
+            "active_host": decision.activeHost as Any? ?? NSNull(),
+            "activeHost": decision.activeHost as Any? ?? NSNull(),
+            "active_host_name": decision.activeHostName as Any? ?? NSNull(),
+            "activeHostName": decision.activeHostName as Any? ?? NSNull(),
             "enabled": stateMachine.config.enabled,
             "appearance_scope": stateMachine.config.appearanceScope.rawValue,
             "dock_edge": stateMachine.config.dockEdge.rawValue,
@@ -1139,6 +1169,12 @@ final class StageController: PetSpriteViewDelegate {
             "visible": isStageVisible,
             "visibility_reason": decision.reason,
             "orca_frontmost": decision.orcaFrontmost,
+            "host_mode": stateMachine.config.hostMode.rawValue,
+            "hostMode": stateMachine.config.hostMode.rawValue,
+            "active_host": decision.activeHost as Any? ?? NSNull(),
+            "activeHost": decision.activeHost as Any? ?? NSNull(),
+            "active_host_name": decision.activeHostName as Any? ?? NSNull(),
+            "activeHostName": decision.activeHostName as Any? ?? NSNull(),
             "orca_frame": rectDict(decision.orcaAppKitFrame),
             "stage_frame": rectDict(decision.stageAppKitFrame),
             "focused_bot": stateMachine.focusedBot as Any? ?? NSNull(),

@@ -12,10 +12,13 @@ final class OrcaWindowTracker {
     private var currentIntervalMs: Int = 350
     private var isEnabled: Bool = true
     private var hasActiveBots: Bool = false
+    private var hostMode: HostMode = .hosts
+    private var customHostApps: [String] = []
     private var isInteracting: Bool = false
     private var interactionGraceUntil: Double = 0.0
-    private var wasOrcaFrontmost: Bool = false
-    private var lastOrcaFrame: CGRect?
+    private var wasHostFrontmost: Bool = false
+    private var lastActiveHostPID: Int32? = nil
+    private var lastHostFrame: CGRect?
     private var frameMotionBurstUntil: Double = 0.0
     private let ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -76,10 +79,22 @@ final class OrcaWindowTracker {
         appObservers.removeAll()
     }
 
-    func updateInputs(enabled: Bool, hasActiveBots: Bool) {
-        let changed = (self.isEnabled != enabled) || (self.hasActiveBots != hasActiveBots)
+    func updateInputs(
+        enabled: Bool,
+        hasActiveBots: Bool,
+        hostMode: HostMode? = nil,
+        customHostApps: [String]? = nil
+    ) {
+        let nextMode = hostMode ?? self.hostMode
+        let nextCustom = customHostApps ?? self.customHostApps
+        let changed = (self.isEnabled != enabled)
+            || (self.hasActiveBots != hasActiveBots)
+            || (self.hostMode != nextMode)
+            || (self.customHostApps != nextCustom)
         self.isEnabled = enabled
         self.hasActiveBots = hasActiveBots
+        self.hostMode = nextMode
+        self.customHostApps = nextCustom
         if changed {
             pollNow()
         }
@@ -100,11 +115,6 @@ final class OrcaWindowTracker {
         let now = Date().timeIntervalSince1970
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontPID = frontApp?.processIdentifier
-        let orcaApp = NSWorkspace.shared.runningApplications.first { app in
-            app.bundleIdentifier == Self.orcaBundleID
-        }
-        let orcaPID = orcaApp?.processIdentifier
-        let orcaHidden = orcaApp?.isHidden ?? false
 
         let screens = NSScreen.screens
         let visibleFrames = screens.map { $0.visibleFrame }
@@ -117,21 +127,66 @@ final class OrcaWindowTracker {
             return screens.first?.frame.height ?? 1080.0
         }()
 
+        let activeScreenVisibleFrame: CGRect? = {
+            let mouse = NSEvent.mouseLocation
+            if let underCursor = screens.first(where: { $0.frame.contains(mouse) }) {
+                return underCursor.visibleFrame
+            }
+            return NSScreen.main?.visibleFrame ?? screens.first?.visibleFrame
+        }()
+
+        let matchedHosts: [RunningHostApp]
+        let snapshots: [CGWindowSnapshot]
+        if hostMode == .standalone {
+            matchedHosts = []
+            snapshots = []
+        } else {
+            var collected: [RunningHostApp] = []
+            for app in NSWorkspace.shared.runningApplications {
+                if app.activationPolicy != .regular && app.bundleIdentifier != Self.orcaBundleID {
+                    continue
+                }
+                guard let match = WindowTrackerCore.matchHostApp(
+                    bundleId: app.bundleIdentifier,
+                    appName: app.localizedName,
+                    hostMode: hostMode,
+                    customHostApps: customHostApps
+                ) else {
+                    continue
+                }
+                collected.append(RunningHostApp(
+                    pid: app.processIdentifier,
+                    bundleId: app.bundleIdentifier,
+                    appName: app.localizedName ?? match.displayName,
+                    hostId: match.id,
+                    displayName: match.displayName,
+                    isHidden: app.isHidden
+                ))
+            }
+            matchedHosts = collected
+            let hasFrontCandidate = matchedHosts.contains { $0.pid == frontPID && !$0.isHidden }
+                || (frontPID == ownPID && lastActiveHostPID != nil)
+            snapshots = (hasFrontCandidate || hostMode == .orca) ? fetchWindowSnapshots() : []
+        }
+
         let effectiveInteracting = isInteracting || (now < interactionGraceUntil)
-        let snapshots: [CGWindowSnapshot] = orcaHidden ? [] : fetchWindowSnapshots()
-        let decision = WindowTrackerCore.evaluate(
+        let decision = WindowTrackerCore.evaluateHost(
             windows: snapshots,
-            orcaPID: orcaPID,
+            hostMode: hostMode,
+            matchedHosts: matchedHosts,
+            customHostApps: customHostApps,
             frontmostPID: frontPID,
             ownPID: ownPID,
             enabled: isEnabled,
             hasActiveBots: hasActiveBots,
             primaryScreenHeight: primaryScreenHeight,
+            activeScreenVisibleFrame: activeScreenVisibleFrame,
             isInteracting: effectiveInteracting,
-            wasOrcaFrontmost: wasOrcaFrontmost
+            wasHostFrontmost: wasHostFrontmost,
+            previousActiveHostPID: lastActiveHostPID
         )
 
-        if let nextFrame = decision.orcaAppKitFrame, let prevFrame = lastOrcaFrame {
+        if let nextFrame = decision.orcaAppKitFrame, let prevFrame = lastHostFrame {
             if abs(nextFrame.minX - prevFrame.minX) >= 1.0
                 || abs(nextFrame.minY - prevFrame.minY) >= 1.0
                 || abs(nextFrame.width - prevFrame.width) >= 1.0
@@ -139,20 +194,25 @@ final class OrcaWindowTracker {
                 frameMotionBurstUntil = now + 1.2
             }
         }
-        lastOrcaFrame = decision.orcaAppKitFrame
-        wasOrcaFrontmost = decision.orcaFrontmost
+        lastHostFrame = decision.orcaAppKitFrame
+        wasHostFrontmost = (decision.activeHost != nil && hostMode != .standalone)
+        if let pid = decision.activeHostPID {
+            lastActiveHostPID = pid
+        } else if decision.activeHost == nil {
+            lastActiveHostPID = nil
+        }
         lastDecision = decision
 
-        // Low-power adaptive polling: fast (80ms) only while Orca window is actively moving/resizing;
-        // steady frontmost polls at 280ms; backgrounded/idle polls at 400ms.
+        // Low-power adaptive polling:
+        // - standalone mode polls gently (1000ms) since there's no moving host window
+        // - fast (80ms) only while active host window is moving/resizing
+        // - steady frontmost polls at 280ms; backgrounded/idle polls at 420ms
         let desiredMs: Int
-        if decision.orcaFrontmost && isEnabled && hasActiveBots {
-            if now < frameMotionBurstUntil {
-                desiredMs = 80
-            } else {
-                desiredMs = 280
-            }
-        } else if decision.orcaFrontmost {
+        if hostMode == .standalone {
+            desiredMs = 1000
+        } else if decision.activeHost != nil && isEnabled && hasActiveBots {
+            desiredMs = (now < frameMotionBurstUntil) ? 80 : 280
+        } else if decision.activeHost != nil {
             desiredMs = 320
         } else {
             desiredMs = 420

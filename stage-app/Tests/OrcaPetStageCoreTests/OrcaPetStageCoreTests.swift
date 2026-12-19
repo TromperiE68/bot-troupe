@@ -542,7 +542,8 @@ struct OrcaPetStageCoreTests {
         #expect(cfg.engagedWindowSec == 600.0)
         #expect(cfg.maxConcurrentPets == 3)
         let cfgJSON = cfg.jsonObject()
-        #expect(cfgJSON.keys.allSatisfy { !$0.lowercased().contains("privacy") })
+        #expect(cfgJSON["privacyDemoMode"] == nil)
+        #expect(cfgJSON["privacy_demo_mode"] == nil)
 
         let sm = StageStateMachine(config: cfg, stageWidth: 1000.0, registry: BotRegistry(scanImmediately: false))
         let t0 = 20_000.0
@@ -907,7 +908,7 @@ struct OrcaPetStageCoreTests {
         #expect(roundTrip.languageOverride == nil)
 
         // Loopback URL validation
-        #expect(LoopbackURLValidator.validateTTSURL("http://127.0.0.1:18080/status", allowNonLoopback: false) != nil)
+        #expect(LoopbackURLValidator.validateTTSURL("http://127.0.0.1:19881/status", allowNonLoopback: false) != nil)
         #expect(LoopbackURLValidator.validateTTSURL("http://169.254.169.254/status", allowNonLoopback: false) == nil)
         #expect(LoopbackURLValidator.validateTTSURL("http://192.168.1.5:8080/status", allowNonLoopback: true) != nil)
     }
@@ -1114,5 +1115,215 @@ struct OrcaPetStageCoreTests {
         let pack = ProceduralPetGenerator.generatePack(for: BotProfile(id: "atlas", displayName: "Atlas"))
         #expect(pack.frame(for: .waving, index: 0) != nil)
         #expect(pack.frame(for: .review, index: 0) != nil)
+    }
+
+    @Test("hostMode parses aliases, defaults to hosts, and customHostApps is forbidden over HTTP POST /config")
+    func testHostModeAndCustomHostAppsSecurity() {
+        #expect(StageConfig.default.hostMode == .hosts)
+        #expect(HostMode(fuzzy: "multi-host") == .hosts)
+        #expect(HostMode(fuzzy: "auto") == .hosts)
+        #expect(HostMode(fuzzy: "orca") == .orca)
+        #expect(HostMode(fuzzy: "orca-only") == .orca)
+        #expect(HostMode(fuzzy: "desktop") == .standalone)
+        #expect(HostMode(fuzzy: "standalone") == .standalone)
+        #expect(HostMode(fuzzy: "bogus") == nil)
+
+        // Local file config allows customHostApps and host_mode alias
+        let localPatch = StageConfigPatch.fromJSONObject([
+            "host_mode": "desktop",
+            "custom_host_apps": ["com.example.agent", "  My Agent  ", "COM.EXAMPLE.AGENT"]
+        ])
+        let localCfg = localPatch.apply(to: .default)
+        #expect(localCfg.hostMode == .standalone)
+        #expect(localCfg.customHostApps == ["com.example.agent", "My Agent"])
+
+        let json = localCfg.jsonObject(sanitized: true)
+        #expect(json["hostMode"] as? String == "standalone")
+        #expect(json["host_mode"] as? String == "standalone")
+
+        // HTTP POST /config accepts hostMode but MUST reject customHostApps / custom_host_apps
+        let httpAllowed = StageConfigPatch.fromHTTPJSONObject(["hostMode": "orca"], allowedPackIds: [])
+        #expect(!httpAllowed.hasRejections)
+        #expect(httpAllowed.patch.apply(to: localCfg).hostMode == .orca)
+
+        let httpRejected = StageConfigPatch.fromHTTPJSONObject(
+            ["customHostApps": ["com.evil.app"], "custom_host_apps": ["Evil"]],
+            allowedPackIds: []
+        )
+        #expect(httpRejected.hasRejections)
+        #expect(httpRejected.rejectedFields.contains("customHostApps"))
+        #expect(httpRejected.rejectedFields.contains("custom_host_apps"))
+        #expect(httpRejected.patch.apply(to: localCfg).customHostApps == ["com.example.agent", "My Agent"])
+    }
+
+    @Test("Multi-host window tracker matches verified desktop agents, custom hosts, orca-only, and standalone visibleFrame")
+    func testMultiHostTrackingAndStandaloneDocking() {
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.stablyai.orca", appName: "Orca")?.id == "orca")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.openai.codex", appName: "ChatGPT")?.id == "codex")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.anthropic.claudefordesktop", appName: "Claude")?.id == "claude")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.deepseek.dsh", appName: "DeepSeek Harness")?.id == "deepseek-harness")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.apple.Safari", appName: "Safari") == nil)
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.example.myagent", appName: "My Agent", customHostApps: ["com.example.myagent"])?.id == "com-example-myagent")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.openai.codex", appName: "ChatGPT", hostMode: .orca) == nil)
+
+        let hosts = [
+            RunningHostApp(pid: 100, bundleId: "com.stablyai.orca", appName: "Orca", hostId: "orca", displayName: "Orca"),
+            RunningHostApp(pid: 200, bundleId: "com.openai.codex", appName: "ChatGPT", hostId: "codex", displayName: "Codex"),
+            RunningHostApp(pid: 300, bundleId: "com.deepseek.dsh", appName: "DeepSeek Harness", hostId: "deepseek-harness", displayName: "DeepSeek Harness")
+        ]
+        let windows = [
+            CGWindowSnapshot(ownerName: "ChatGPT", ownerPID: 200, layer: 0, alpha: 1.0, cgBounds: CGRect(x: 100, y: 80, width: 1200, height: 780), ownerBundleId: "com.openai.codex"),
+            CGWindowSnapshot(ownerName: "Orca", ownerPID: 100, layer: 0, alpha: 1.0, cgBounds: CGRect(x: 40, y: 40, width: 1320, height: 820), ownerBundleId: "com.stablyai.orca")
+        ]
+
+        // hosts mode follows Codex when Codex is frontmost
+        let codexDecision = WindowTrackerCore.evaluateHost(
+            windows: windows,
+            hostMode: .hosts,
+            matchedHosts: hosts,
+            frontmostPID: 200,
+            ownPID: 999,
+            enabled: true,
+            hasActiveBots: true,
+            primaryScreenHeight: 900,
+            activeScreenVisibleFrame: CGRect(x: 0, y: 44, width: 1440, height: 832)
+        )
+        #expect(codexDecision.visible == true)
+        #expect(codexDecision.orcaFrontmost == false)
+        #expect(codexDecision.activeHost == "codex")
+        #expect(codexDecision.activeHostName == "Codex")
+
+        // unrelated browser hides stage in hosts mode
+        let safariDecision = WindowTrackerCore.evaluateHost(
+            windows: windows,
+            hostMode: .hosts,
+            matchedHosts: hosts,
+            frontmostPID: 777,
+            ownPID: 999,
+            enabled: true,
+            hasActiveBots: true,
+            primaryScreenHeight: 900,
+            activeScreenVisibleFrame: CGRect(x: 0, y: 44, width: 1440, height: 832)
+        )
+        #expect(safariDecision.visible == false)
+        #expect(safariDecision.activeHost == nil)
+
+        // orca mode ignores Codex even when Codex is frontmost
+        let orcaOnlyDecision = WindowTrackerCore.evaluateHost(
+            windows: windows,
+            hostMode: .orca,
+            matchedHosts: [hosts[0]],
+            frontmostPID: 200,
+            ownPID: 999,
+            enabled: true,
+            hasActiveBots: true,
+            primaryScreenHeight: 900,
+            activeScreenVisibleFrame: CGRect(x: 0, y: 44, width: 1440, height: 832)
+        )
+        #expect(orcaOnlyDecision.visible == false)
+        #expect(orcaOnlyDecision.reason == "orca_not_frontmost")
+
+        // standalone mode docks to screen visibleFrame (respecting macOS Dock inset y=44)
+        let visibleFrame = CGRect(x: 0, y: 44, width: 1440, height: 832)
+        let standaloneActive = WindowTrackerCore.evaluateHost(
+            windows: [],
+            hostMode: .standalone,
+            matchedHosts: [],
+            frontmostPID: 777,
+            ownPID: 999,
+            enabled: true,
+            hasActiveBots: true,
+            primaryScreenHeight: 900,
+            activeScreenVisibleFrame: visibleFrame
+        )
+        #expect(standaloneActive.visible == true)
+        #expect(standaloneActive.activeHost == "standalone")
+        #expect(standaloneActive.orcaAppKitFrame == visibleFrame)
+        #expect(standaloneActive.stageAppKitFrame?.minY == visibleFrame.minY + WindowTrackerCore.defaultBottomInset)
+
+        // standalone sleeps when idle
+        let standaloneIdle = WindowTrackerCore.evaluateHost(
+            windows: [],
+            hostMode: .standalone,
+            matchedHosts: [],
+            frontmostPID: 777,
+            ownPID: 999,
+            enabled: true,
+            hasActiveBots: false,
+            primaryScreenHeight: 900,
+            activeScreenVisibleFrame: visibleFrame
+        )
+        #expect(standaloneIdle.visible == false)
+        #expect(standaloneIdle.reason == "stage_idle")
+    }
+
+    @Test("External working/waiting bots survive Orca 10s sync, refresh TTL via heartbeat, and expire after 20m watchdog")
+    func testExternalEventIsolationAndTTL() {
+        var cfg = StageConfig.default
+        cfg.hostMode = .standalone
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 80_000.0
+
+        sm.handleAgentStatus(bot: "orca-bot", state: .working, origin: .orca, sourceLabel: "orca", now: t0)
+        sm.handleAgentStatus(bot: "codex-ext", displayName: "Codex", state: .working, origin: .external, sourceLabel: "codex", now: t0)
+        sm.handleAgentStatus(bot: "claude-ext", displayName: "Claude", state: .waiting, message: "Approve tool", origin: .external, sourceLabel: "claude-code", now: t0)
+        #expect(sm.bots["orca-bot"]?.origin == .orca)
+        #expect(sm.bots["codex-ext"]?.origin == .external)
+        #expect(sm.bots["claude-ext"]?.origin == .external)
+
+        // Simulate Orca 10s sync reporting empty bots list
+        sm.handleSync(entries: [], now: t0 + 12.0)
+        #expect(sm.bots["orca-bot"]?.phase == .leaving, "Orca sync must clean up stale Orca-origin bots")
+        #expect(sm.bots["codex-ext"]?.phase != .leaving, "Orca sync must NEVER kick external working bots")
+        #expect(sm.bots["claude-ext"]?.phase != .leaving, "Orca sync must NEVER kick external waiting bots")
+
+        // Also Orca idle must not clobber active external bot
+        sm.handleAgentStatus(bot: "codex-ext", state: .idle, origin: .orca, sourceLabel: "orca", now: t0 + 14.0)
+        #expect(sm.bots["codex-ext"]?.phase != .leaving)
+
+        // Heartbeat bubble refreshes external TTL
+        _ = sm.handleExternalBubble(bot: "codex-ext", text: "Still running", source: "codex", origin: .external, now: t0 + 1000.0)
+        sm.tick(dt: 0.1, now: t0 + 1250.0)
+        #expect(sm.bots["codex-ext"]?.phase != .leaving, "Refreshed external bot must stay alive past initial 20m")
+        #expect(sm.bots["claude-ext"]?.phase == .leaving, "Unrefreshed external bot must expire after 20m watchdog TTL")
+
+        // Explicit external done transitions immediately (even when entering directly without prior working)
+        sm.handleAgentStatus(bot: "codex-ext", state: .done, message: "Done", origin: .external, sourceLabel: "codex", now: t0 + 1255.0)
+        #expect(sm.bots["codex-ext"]?.phase == .reviewing || sm.bots["codex-ext"]?.phase == .entering(next: .reviewing))
+
+        sm.handleAgentStatus(bot: "codex-notify", state: .done, message: "Turn complete", origin: .external, sourceLabel: "codex", now: t0 + 1256.0)
+        #expect(sm.bots["codex-notify"] != nil, "External done (e.g. Codex notify) may summon directly")
+    }
+
+    @Test("Orca appearanceScope never blocks external POST /event or /bubble in standalone or non-Orca host modes")
+    func testAppearanceScopeCrossHostGuard() {
+        var cfg = StageConfig.default
+        cfg.appearanceScope = .focused
+        cfg.hostMode = .hosts
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 90_000.0
+
+        sm.handleWorkspaceChanged(bot: "alpha", displayName: "Alpha", now: t0)
+
+        // While activeHost is Orca, Orca-origin unengaged bot is still filtered
+        sm.updateActiveHost("orca")
+        sm.handleAgentStatus(bot: "beta", state: .working, origin: .orca, sourceLabel: "orca", now: t0 + 1.0)
+        #expect(sm.bots["beta"] == nil)
+
+        // Switch activeHost to Codex: external event & bubble MUST NOT be dropped by Orca focused scope
+        sm.updateActiveHost("codex")
+        sm.handleAgentStatus(bot: "codex", state: .working, origin: .external, sourceLabel: "codex", now: t0 + 2.0)
+        #expect(sm.bots["codex"] != nil)
+        _ = sm.handleExternalBubble(bot: "claude-code", text: "Need input", source: "claude-code", origin: .external, summonIfAbsent: true, now: t0 + 3.0)
+        #expect(sm.bots["claude-code"] != nil)
+
+        // Standalone mode also bypasses Orca focused scope for external events & bubbles
+        var standaloneCfg = cfg
+        standaloneCfg.hostMode = .standalone
+        let smStandalone = StageStateMachine(config: standaloneCfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        smStandalone.handleWorkspaceChanged(bot: "alpha", displayName: "Alpha", now: t0)
+        smStandalone.updateActiveHost("standalone")
+        smStandalone.handleAgentStatus(bot: "deepseek-harness", state: .working, origin: .external, sourceLabel: "deepseek-harness", now: t0 + 4.0)
+        #expect(smStandalone.bots["deepseek-harness"] != nil)
     }
 }

@@ -1022,3 +1022,54 @@ test('sends auth.token Bearer header, retries once on token rotation, and preser
     rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('tags all Orca events/sync with source: orca and syncs hostMode via POST /config', async () => {
+  const calls = installStageFetchMock({ appearanceScope: 'all' })
+  assert.equal(main.normalizeHostMode('hosts'), 'hosts')
+  assert.equal(main.normalizeHostMode('multi-host'), 'hosts')
+  assert.equal(main.normalizeHostMode('auto'), 'hosts')
+  assert.equal(main.normalizeHostMode('orca-only'), 'orca')
+  assert.equal(main.normalizeHostMode('desktop'), 'standalone')
+
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-atlas',
+        branch: '',
+        displayName: 'Atlas',
+        terminals: []
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-1',
+    sessionId: 'sess-1',
+    state: 'working',
+    receivedAt: Date.now()
+  })
+
+  const eventCalls = calls.filter((c) => c.path === '/event')
+  assert.ok(eventCalls.length >= 2)
+  for (const call of eventCalls) {
+    assert.equal(call.body?.source, 'orca')
+  }
+  assert.ok(eventCalls.some((c) => c.body?.type === 'sync' && c.body?.source === 'orca'))
+
+  const res = await worker.request('stage.setHostMode', { hostMode: 'standalone' })
+  assert.equal(res.ok, true)
+  const cfgCall = calls.filter((c) => c.path === '/config').at(-1)
+  assert.equal(cfgCall?.body?.hostMode, 'standalone')
+
+  await worker.deactivate()
+})

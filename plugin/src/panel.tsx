@@ -15,7 +15,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { AppearanceScope, DockEdge, StageActionResult, StagePanelSnapshot } from './protocol'
+import type { AppearanceScope, DockEdge, HostMode, StageActionResult, StagePanelSnapshot } from './protocol'
 
 const snapshot = atom<StagePanelSnapshot | null>('orcaPetStageSnapshot', null)
 const busy = atom<boolean>(false)
@@ -115,6 +115,15 @@ async function handleDemo(): Promise<void> {
 
 async function handleResetPositions(): Promise<void> {
   await runAction(() => plugin.request('stage.resetPositions'), '重置失败', 'Reset failed')
+}
+
+async function handleHostModeChange(val: string): Promise<void> {
+  const mode: HostMode = val === 'orca' || val === 'standalone' ? val : 'hosts'
+  await runAction(
+    () => plugin.request('stage.setHostMode', { hostMode: mode }),
+    '更新宿主失败',
+    'Failed to update host mode'
+  )
 }
 
 async function handleDockEdgeChange(val: string): Promise<void> {
@@ -219,6 +228,12 @@ export default function PetStagePanel() {
     state.discoveredBots.some((b) => b.anchored) ||
     state.activeBots.some((b) => b.anchored)
 
+  const hostModeOptions = [
+    { value: 'hosts', label: zh ? '主流桌面端' : 'Desktop Agents' },
+    { value: 'orca', label: zh ? '仅 Orca' : 'Orca Only' },
+    { value: 'standalone', label: zh ? '独立停靠' : 'Standalone' }
+  ]
+
   const dockOptions = [
     { value: 'auto', label: zh ? '自动' : 'Auto' },
     { value: 'bottom-left', label: zh ? '左下' : 'Bottom Left' },
@@ -292,6 +307,16 @@ export default function PetStagePanel() {
       <Separator />
 
       <Stack gap="sm">
+        <Select
+          label={zh ? '宿主模式' : 'Host Mode'}
+          value={state.hostMode}
+          options={hostModeOptions}
+          disabled={controlsDisabled}
+          onChange={(val) => {
+            void handleHostModeChange(val)
+          }}
+        />
+
         <Select
           label={zh ? '停靠' : 'Dock'}
           value={state.dockEdge}
