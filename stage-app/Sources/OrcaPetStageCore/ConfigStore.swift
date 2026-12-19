@@ -43,6 +43,26 @@ public enum DockEdge: String, Codable, Equatable, Sendable, CaseIterable {
     }
 }
 
+public enum HostMode: String, Codable, Equatable, Sendable, CaseIterable {
+    case hosts = "hosts"
+    case orca = "orca"
+    case standalone = "standalone"
+
+    public init?(fuzzy raw: String?) {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "hosts", "multi-host", "multi_host", "auto", "desktop-agents", "desktop_agents":
+            self = .hosts
+        case "orca", "orca-only", "orca_only":
+            self = .orca
+        case "standalone", "desktop", "always":
+            self = .standalone
+        default:
+            return nil
+        }
+    }
+}
+
 public enum ConfigPatchSource: Equatable, Sendable {
     case localFile
     case httpAPI
@@ -90,6 +110,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var bottomSafeInset: Double
     /// Horizontal roam radius (pt) around a user-dropped home anchor.
     public var roamRadiusPt: Double
+    /// Desktop host tracking mode (`hosts`, `orca`, `standalone`).
+    public var hostMode: HostMode
+    /// Additional user-configured desktop host bundle IDs or app names (local `config.json` only).
+    public var customHostApps: [String]
 
     public static let defaultPetsDirs: [String] = [
         "~/.config/orca-pet-stage/pets"
@@ -125,7 +149,9 @@ public struct StageConfig: Codable, Equatable, Sendable {
         maxConcurrentPets: 3,
         dockEdge: .auto,
         bottomSafeInset: 156.0,
-        roamRadiusPt: 75.0
+        roamRadiusPt: 75.0,
+        hostMode: .hosts,
+        customHostApps: []
     )
 
     public init(
@@ -155,7 +181,9 @@ public struct StageConfig: Codable, Equatable, Sendable {
         maxConcurrentPets: Int = 3,
         dockEdge: DockEdge = .auto,
         bottomSafeInset: Double = 156.0,
-        roamRadiusPt: Double = 75.0
+        roamRadiusPt: Double = 75.0,
+        hostMode: HostMode = .hosts,
+        customHostApps: [String] = []
     ) {
         self.enabled = enabled
         self.dutyBot = BotIdNormalizer.normalize(dutyBot)
@@ -214,6 +242,22 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.dockEdge = dockEdge
         self.bottomSafeInset = Self.clampBottomSafeInset(bottomSafeInset)
         self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
+        self.hostMode = hostMode
+        self.customHostApps = Self.cleanHostAppList(customHostApps)
+    }
+
+    public static func cleanHostAppList(_ list: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in list {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 
     public static func cleanPhraseList(_ list: [String]?) -> [String]? {
@@ -351,7 +395,11 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "bottom_safe_inset": bottomSafeInset,
             "bottomSafeInset": bottomSafeInset,
             "roam_radius_pt": roamRadiusPt,
-            "roamRadiusPt": roamRadiusPt
+            "roamRadiusPt": roamRadiusPt,
+            "host_mode": hostMode.rawValue,
+            "hostMode": hostMode.rawValue,
+            "custom_host_apps": sanitized ? customHostApps.map { ($0.hasPrefix("/") || $0.hasPrefix("~")) ? PathRedactor.redact($0) : $0 } : customHostApps,
+            "customHostApps": sanitized ? customHostApps.map { ($0.hasPrefix("/") || $0.hasPrefix("~")) ? PathRedactor.redact($0) : $0 } : customHostApps
         ]
     }
 }
@@ -388,6 +436,8 @@ public struct StageConfigPatch: Sendable {
     public var dockEdge: DockEdge?
     public var bottomSafeInset: Double?
     public var roamRadiusPt: Double?
+    public var hostMode: HostMode?
+    public var customHostApps: [String]?
 
     public init(
         enabled: Bool? = nil,
@@ -415,7 +465,9 @@ public struct StageConfigPatch: Sendable {
         maxConcurrentPets: Int? = nil,
         dockEdge: DockEdge? = nil,
         bottomSafeInset: Double? = nil,
-        roamRadiusPt: Double? = nil
+        roamRadiusPt: Double? = nil,
+        hostMode: HostMode? = nil,
+        customHostApps: [String]? = nil
     ) {
         self.enabled = enabled
         self.dutyBot = dutyBot
@@ -443,6 +495,8 @@ public struct StageConfigPatch: Sendable {
         self.dockEdge = dockEdge
         self.bottomSafeInset = bottomSafeInset
         self.roamRadiusPt = roamRadiusPt
+        self.hostMode = hostMode
+        self.customHostApps = customHostApps
     }
 
     public static let privilegedHTTPKeys: Set<String> = [
@@ -450,7 +504,8 @@ public struct StageConfigPatch: Sendable {
         "tts_speak_url", "ttsSpeakUrl",
         "tts_speak_command", "ttsSpeakCommand",
         "pets_dirs", "petsDirs",
-        "allow_non_loopback_tts", "allowNonLoopbackTts"
+        "allow_non_loopback_tts", "allowNonLoopbackTts",
+        "custom_host_apps", "customHostApps"
     ]
 
     /// Strict parser for HTTP `POST /config`: rejects privileged local-only fields and arbitrary filesystem paths in `botPets`.
@@ -671,6 +726,13 @@ public struct StageConfigPatch: Sendable {
         if let radius = JSONTypeHelper.double(obj["roam_radius_pt"] ?? obj["roamRadiusPt"]) {
             patch.roamRadiusPt = radius
         }
+        if let rawHostMode = (obj["host_mode"] ?? obj["hostMode"]) as? String,
+           let parsedHostMode = HostMode(fuzzy: rawHostMode) {
+            patch.hostMode = parsedHostMode
+        }
+        if let apps = (obj["custom_host_apps"] ?? obj["customHostApps"]) as? [String] {
+            patch.customHostApps = StageConfig.cleanHostAppList(apps)
+        }
         return patch
     }
 
@@ -744,6 +806,8 @@ public struct StageConfigPatch: Sendable {
         if let dockEdge { next.dockEdge = dockEdge }
         if let bottomSafeInset { next.bottomSafeInset = StageConfig.clampBottomSafeInset(bottomSafeInset) }
         if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }
+        if let hostMode { next.hostMode = hostMode }
+        if let customHostApps { next.customHostApps = StageConfig.cleanHostAppList(customHostApps) }
         return next
     }
 }
@@ -804,7 +868,9 @@ public final class ConfigStore: @unchecked Sendable {
             "maxConcurrentPets": config.maxConcurrentPets,
             "dockEdge": config.dockEdge.rawValue,
             "bottomSafeInset": config.bottomSafeInset,
-            "roamRadiusPt": config.roamRadiusPt
+            "roamRadiusPt": config.roamRadiusPt,
+            "hostMode": config.hostMode.rawValue,
+            "customHostApps": config.customHostApps
         ]
         if let phrases = config.clickPhrases {
             payload["clickPhrases"] = phrases

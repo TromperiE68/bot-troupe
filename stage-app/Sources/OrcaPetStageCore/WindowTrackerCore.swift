@@ -8,6 +8,7 @@ public struct CGWindowSnapshot: Equatable, Sendable {
     public let alpha: Double
     public let cgBounds: CGRect
     public let windowNumber: Int
+    public let ownerBundleId: String?
 
     public init(
         ownerName: String,
@@ -15,7 +16,8 @@ public struct CGWindowSnapshot: Equatable, Sendable {
         layer: Int,
         alpha: Double,
         cgBounds: CGRect,
-        windowNumber: Int = 0
+        windowNumber: Int = 0,
+        ownerBundleId: String? = nil
     ) {
         self.ownerName = ownerName
         self.ownerPID = ownerPID
@@ -23,12 +25,55 @@ public struct CGWindowSnapshot: Equatable, Sendable {
         self.alpha = alpha
         self.cgBounds = cgBounds
         self.windowNumber = windowNumber
+        self.ownerBundleId = ownerBundleId
+    }
+}
+
+public struct HostAppPreset: Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let bundleIds: Set<String>
+    public let ownerNames: Set<String>
+
+    public init(id: String, displayName: String, bundleIds: Set<String>, ownerNames: Set<String>) {
+        self.id = id
+        self.displayName = displayName
+        self.bundleIds = Set(bundleIds.map { $0.lowercased() })
+        self.ownerNames = Set(ownerNames.map { $0.lowercased() })
+    }
+}
+
+public struct RunningHostApp: Equatable, Sendable {
+    public let pid: Int32
+    public let bundleId: String?
+    public let appName: String
+    public let hostId: String
+    public let displayName: String
+    public let isHidden: Bool
+
+    public init(
+        pid: Int32,
+        bundleId: String? = nil,
+        appName: String,
+        hostId: String,
+        displayName: String,
+        isHidden: Bool = false
+    ) {
+        self.pid = pid
+        self.bundleId = bundleId
+        self.appName = appName
+        self.hostId = hostId
+        self.displayName = displayName
+        self.isHidden = isHidden
     }
 }
 
 public struct WindowTrackDecision: Equatable, Sendable {
     public let visible: Bool
     public let orcaFrontmost: Bool
+    public let activeHost: String?
+    public let activeHostName: String?
+    public let activeHostPID: Int32?
     public let orcaAppKitFrame: CGRect?
     public let stageAppKitFrame: CGRect?
     public let reason: String
@@ -38,10 +83,16 @@ public struct WindowTrackDecision: Equatable, Sendable {
         orcaFrontmost: Bool,
         orcaAppKitFrame: CGRect?,
         stageAppKitFrame: CGRect?,
-        reason: String
+        reason: String,
+        activeHost: String? = nil,
+        activeHostName: String? = nil,
+        activeHostPID: Int32? = nil
     ) {
         self.visible = visible
         self.orcaFrontmost = orcaFrontmost
+        self.activeHost = activeHost ?? (orcaFrontmost ? "orca" : nil)
+        self.activeHostName = activeHostName ?? (orcaFrontmost ? "Orca" : nil)
+        self.activeHostPID = activeHostPID
         self.orcaAppKitFrame = orcaAppKitFrame
         self.stageAppKitFrame = stageAppKitFrame
         self.reason = reason
@@ -49,10 +100,88 @@ public struct WindowTrackDecision: Equatable, Sendable {
 }
 
 public enum WindowTrackerCore {
+    public static let orcaBundleID = "com.stablyai.orca"
     public static let minOrcaWidth: CGFloat = 360.0
     public static let minOrcaHeight: CGFloat = 240.0
     public static let defaultStageHeight: CGFloat = 240.0
     public static let defaultBottomInset: CGFloat = 3.0
+
+    /// Built-in desktop agent hosts verified against real macOS app bundles and official vendor docs:
+    /// - Orca: `com.stablyai.orca` (verified locally)
+    /// - Codex / unified ChatGPT macOS app: `com.openai.codex` (verified locally; standalone Codex merged keeping `com.openai.codex`)
+    /// - Claude Desktop: `com.anthropic.claudefordesktop` (official Anthropic MDM docs)
+    /// - DeepSeek Harness: `com.deepseek.dsh` (verified locally)
+    public static let defaultHostPresets: [HostAppPreset] = [
+        HostAppPreset(
+            id: "orca",
+            displayName: "Orca",
+            bundleIds: ["com.stablyai.orca"],
+            ownerNames: ["Orca"]
+        ),
+        HostAppPreset(
+            id: "codex",
+            displayName: "Codex",
+            bundleIds: ["com.openai.codex"],
+            ownerNames: ["Codex"]
+        ),
+        HostAppPreset(
+            id: "claude",
+            displayName: "Claude",
+            bundleIds: ["com.anthropic.claudefordesktop"],
+            ownerNames: ["Claude"]
+        ),
+        HostAppPreset(
+            id: "deepseek-harness",
+            displayName: "DeepSeek Harness",
+            bundleIds: ["com.deepseek.dsh"],
+            ownerNames: ["DeepSeek Harness"]
+        )
+    ]
+
+    public static func matchHostApp(
+        bundleId: String?,
+        appName: String?,
+        hostMode: HostMode = .hosts,
+        customHostApps: [String] = []
+    ) -> (id: String, displayName: String)? {
+        let lowerBundle = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let trimmedName = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerName = trimmedName.lowercased()
+
+        if hostMode == .standalone {
+            return nil
+        }
+
+        if hostMode == .orca {
+            if lowerBundle == orcaBundleID || lowerName == "orca" {
+                return ("orca", "Orca")
+            }
+            return nil
+        }
+
+        for preset in defaultHostPresets {
+            if !lowerBundle.isEmpty && preset.bundleIds.contains(lowerBundle) {
+                return (preset.id, preset.displayName)
+            }
+        }
+        for preset in defaultHostPresets {
+            if !lowerName.isEmpty && preset.ownerNames.contains(lowerName) {
+                return (preset.id, preset.displayName)
+            }
+        }
+
+        for rawCustom in StageConfig.cleanHostAppList(customHostApps) {
+            let lowerCustom = rawCustom.lowercased()
+            if (!lowerBundle.isEmpty && lowerBundle == lowerCustom)
+                || (!lowerName.isEmpty && lowerName == lowerCustom) {
+                let sanitizedId = BotIdNormalizer.normalize(lowerBundle.isEmpty ? rawCustom : lowerBundle) ?? "custom"
+                let display = trimmedName.isEmpty ? rawCustom : trimmedName
+                return (sanitizedId, display)
+            }
+        }
+
+        return nil
+    }
 
     /// Converts CoreGraphics global coordinates (top-left of primary display) to AppKit screen coordinates (bottom-left of primary display).
     public static func convertCGToAppKit(cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
@@ -64,6 +193,7 @@ public enum WindowTrackerCore {
         )
     }
 
+    /// Legacy Orca-only evaluator kept for backwards compatibility with existing callers and tests.
     public static func evaluate(
         windows: [CGWindowSnapshot],
         orcaPID: Int32?,
@@ -77,105 +207,272 @@ public enum WindowTrackerCore {
         isInteracting: Bool = false,
         wasOrcaFrontmost: Bool = false
     ) -> WindowTrackDecision {
-        var bestOrcaIndex: Int?
-        var bestOrcaWindow: CGWindowSnapshot?
-        var bestArea: CGFloat = 0
-
-        for (idx, w) in windows.enumerated() {
-            guard w.layer == 0, w.alpha > 0.01 else { continue }
-            guard w.cgBounds.width >= minOrcaWidth, w.cgBounds.height >= minOrcaHeight else { continue }
-            let matchesPID = (orcaPID != nil && w.ownerPID == orcaPID)
-            let matchesName = (w.ownerName == "Orca")
-            guard matchesPID || matchesName else { continue }
-            let area = w.cgBounds.width * w.cgBounds.height
-            if area > bestArea {
-                bestArea = area
-                bestOrcaIndex = idx
-                bestOrcaWindow = w
-            }
+        var hosts: [RunningHostApp] = []
+        if let orcaPID {
+            hosts.append(RunningHostApp(
+                pid: orcaPID,
+                bundleId: orcaBundleID,
+                appName: "Orca",
+                hostId: "orca",
+                displayName: "Orca"
+            ))
         }
+        return evaluateHost(
+            windows: windows,
+            hostMode: .orca,
+            matchedHosts: hosts,
+            customHostApps: [],
+            frontmostPID: frontmostPID,
+            ownPID: ownPID,
+            enabled: enabled,
+            hasActiveBots: hasActiveBots,
+            primaryScreenHeight: primaryScreenHeight,
+            activeScreenVisibleFrame: nil,
+            stageHeight: stageHeight,
+            bottomInset: bottomInset,
+            isInteracting: isInteracting,
+            wasHostFrontmost: wasOrcaFrontmost,
+            previousActiveHostPID: orcaPID
+        )
+    }
 
-        let resolvedOrcaPID = orcaPID ?? bestOrcaWindow?.ownerPID
-        let directlyFrontmost = (resolvedOrcaPID != nil && frontmostPID == resolvedOrcaPID)
-        let ownAppFrontmost = (frontmostPID != nil && frontmostPID == ownPID)
-        // Guard against false hiding during pet hover, drag, or right-click NSMenu tracking
-        let isFrontmost = directlyFrontmost
-            || (ownAppFrontmost && (isInteracting || wasOrcaFrontmost))
-            || (isInteracting && wasOrcaFrontmost)
-
-        guard let orcaWindow = bestOrcaWindow, let orcaIdx = bestOrcaIndex else {
+    public static func evaluateHost(
+        windows: [CGWindowSnapshot],
+        hostMode: HostMode,
+        matchedHosts: [RunningHostApp],
+        customHostApps: [String] = [],
+        frontmostPID: Int32?,
+        ownPID: Int32,
+        enabled: Bool,
+        hasActiveBots: Bool,
+        primaryScreenHeight: CGFloat,
+        activeScreenVisibleFrame: CGRect?,
+        stageHeight: CGFloat = defaultStageHeight,
+        bottomInset: CGFloat = defaultBottomInset,
+        isInteracting: Bool = false,
+        wasHostFrontmost: Bool = false,
+        previousActiveHostPID: Int32? = nil
+    ) -> WindowTrackDecision {
+        if hostMode == .standalone {
+            let safeFrame = activeScreenVisibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let clampedStageHeight = min(stageHeight, max(120.0, safeFrame.height))
+            let stageAppKit = CGRect(
+                x: safeFrame.minX.rounded(),
+                y: (safeFrame.minY + bottomInset).rounded(),
+                width: safeFrame.width.rounded(),
+                height: clampedStageHeight.rounded()
+            )
+            if !enabled {
+                return WindowTrackDecision(
+                    visible: false,
+                    orcaFrontmost: false,
+                    orcaAppKitFrame: safeFrame,
+                    stageAppKitFrame: stageAppKit,
+                    reason: "disabled",
+                    activeHost: "standalone",
+                    activeHostName: "Standalone"
+                )
+            }
+            if !hasActiveBots {
+                return WindowTrackDecision(
+                    visible: false,
+                    orcaFrontmost: false,
+                    orcaAppKitFrame: safeFrame,
+                    stageAppKitFrame: stageAppKit,
+                    reason: "stage_idle",
+                    activeHost: "standalone",
+                    activeHostName: "Standalone"
+                )
+            }
             return WindowTrackDecision(
-                visible: false,
-                orcaFrontmost: isFrontmost,
-                orcaAppKitFrame: nil,
-                stageAppKitFrame: nil,
-                reason: "orca_window_not_visible"
+                visible: true,
+                orcaFrontmost: false,
+                orcaAppKitFrame: safeFrame,
+                stageAppKitFrame: stageAppKit,
+                reason: "standalone",
+                activeHost: "standalone",
+                activeHostName: "Standalone"
             )
         }
 
-        let orcaAppKit = convertCGToAppKit(cgRect: orcaWindow.cgBounds, primaryScreenHeight: primaryScreenHeight)
-        let clampedStageHeight = min(stageHeight, max(120.0, orcaAppKit.height))
+        // Build lookup of known matched host apps by PID
+        var hostsByPID: [Int32: RunningHostApp] = [:]
+        for host in matchedHosts {
+            hostsByPID[host.pid] = host
+        }
+
+        // Resolve effective frontmost PID while guarding against false hides during hover/drag/NSMenu tracking
+        let ownAppFrontmost = (frontmostPID != nil && frontmostPID == ownPID)
+        let keepPrevious = (ownAppFrontmost && (isInteracting || wasHostFrontmost))
+            || (isInteracting && wasHostFrontmost)
+
+        let effectiveFrontPID: Int32? = keepPrevious ? (previousActiveHostPID ?? frontmostPID) : frontmostPID
+
+        // Resolve target host info for the frontmost app
+        var targetHost: RunningHostApp? = nil
+        if let effectiveFrontPID, let known = hostsByPID[effectiveFrontPID] {
+            targetHost = known
+        } else if let effectiveFrontPID {
+            // Fallback when tests provide windows with ownerBundleId/ownerName without pre-populating matchedHosts
+            if let win = windows.first(where: { $0.ownerPID == effectiveFrontPID && $0.layer == 0 }),
+               let match = matchHostApp(
+                   bundleId: win.ownerBundleId,
+                   appName: win.ownerName,
+                   hostMode: hostMode,
+                   customHostApps: customHostApps
+               ) {
+                targetHost = RunningHostApp(
+                    pid: effectiveFrontPID,
+                    bundleId: win.ownerBundleId,
+                    appName: win.ownerName,
+                    hostId: match.id,
+                    displayName: match.displayName
+                )
+            }
+        }
+
+        // In Orca-only mode, preserve legacy fallback when `orcaPID` is nil and only `ownerName == "Orca"` is in `windows`
+        if targetHost == nil && hostMode == .orca {
+            if let orcaWin = windows.first(where: { $0.layer == 0 && $0.alpha > 0.01 && $0.ownerName == "Orca" }) {
+                let isFront = (frontmostPID == orcaWin.ownerPID) || keepPrevious
+                if isFront {
+                    targetHost = RunningHostApp(
+                        pid: orcaWin.ownerPID,
+                        bundleId: orcaBundleID,
+                        appName: "Orca",
+                        hostId: "orca",
+                        displayName: "Orca"
+                    )
+                }
+            }
+        }
+
+        guard let activeHost = targetHost else {
+            // Check if Orca-mode has a visible Orca window so legacy reason strings stay identical
+            if hostMode == .orca {
+                if let orcaWin = bestWindow(in: windows, matchingHostPID: matchedHosts.first?.pid, fallbackOwnerName: "Orca") {
+                    let orcaAppKit = convertCGToAppKit(cgRect: orcaWin.window.cgBounds, primaryScreenHeight: primaryScreenHeight)
+                    let clampedStageHeight = min(stageHeight, max(120.0, orcaAppKit.height))
+                    let stageAppKit = CGRect(
+                        x: orcaAppKit.minX.rounded(),
+                        y: (orcaAppKit.minY + bottomInset).rounded(),
+                        width: orcaAppKit.width.rounded(),
+                        height: clampedStageHeight.rounded()
+                    )
+                    return WindowTrackDecision(
+                        visible: false,
+                        orcaFrontmost: false,
+                        orcaAppKitFrame: orcaAppKit,
+                        stageAppKitFrame: stageAppKit,
+                        reason: enabled ? "orca_not_frontmost" : "disabled",
+                        activeHost: nil,
+                        activeHostName: nil
+                    )
+                }
+                return WindowTrackDecision(
+                    visible: false,
+                    orcaFrontmost: false,
+                    orcaAppKitFrame: nil,
+                    stageAppKitFrame: nil,
+                    reason: "orca_window_not_visible",
+                    activeHost: nil,
+                    activeHostName: nil
+                )
+            }
+            return WindowTrackDecision(
+                visible: false,
+                orcaFrontmost: false,
+                orcaAppKitFrame: nil,
+                stageAppKitFrame: nil,
+                reason: enabled ? "host_not_frontmost" : "disabled",
+                activeHost: nil,
+                activeHostName: nil
+            )
+        }
+
+        let isOrca = (activeHost.hostId == "orca")
+        let fallbackName: String? = isOrca ? "Orca" : activeHost.appName
+
+        guard !activeHost.isHidden,
+              let best = bestWindow(
+                  in: windows,
+                  matchingHostPID: activeHost.pid,
+                  fallbackOwnerName: hostMode == .orca ? "Orca" : fallbackName
+              ) else {
+            return WindowTrackDecision(
+                visible: false,
+                orcaFrontmost: isOrca,
+                orcaAppKitFrame: nil,
+                stageAppKitFrame: nil,
+                reason: hostMode == .orca ? "orca_window_not_visible" : "host_window_not_visible",
+                activeHost: activeHost.hostId,
+                activeHostName: activeHost.displayName,
+                activeHostPID: activeHost.pid
+            )
+        }
+
+        let hostAppKit = convertCGToAppKit(cgRect: best.window.cgBounds, primaryScreenHeight: primaryScreenHeight)
+        let clampedStageHeight = min(stageHeight, max(120.0, hostAppKit.height))
         let stageAppKit = CGRect(
-            x: orcaAppKit.minX.rounded(),
-            y: (orcaAppKit.minY + bottomInset).rounded(),
-            width: orcaAppKit.width.rounded(),
+            x: hostAppKit.minX.rounded(),
+            y: (hostAppKit.minY + bottomInset).rounded(),
+            width: hostAppKit.width.rounded(),
             height: clampedStageHeight.rounded()
         )
 
         if !enabled {
             return WindowTrackDecision(
                 visible: false,
-                orcaFrontmost: isFrontmost,
-                orcaAppKitFrame: orcaAppKit,
+                orcaFrontmost: isOrca,
+                orcaAppKitFrame: hostAppKit,
                 stageAppKitFrame: stageAppKit,
-                reason: "disabled"
-            )
-        }
-
-        if !isFrontmost {
-            return WindowTrackDecision(
-                visible: false,
-                orcaFrontmost: false,
-                orcaAppKitFrame: orcaAppKit,
-                stageAppKitFrame: stageAppKit,
-                reason: "orca_not_frontmost"
+                reason: "disabled",
+                activeHost: activeHost.hostId,
+                activeHostName: activeHost.displayName,
+                activeHostPID: activeHost.pid
             )
         }
 
         if !hasActiveBots {
             return WindowTrackDecision(
                 visible: false,
-                orcaFrontmost: true,
-                orcaAppKitFrame: orcaAppKit,
+                orcaFrontmost: isOrca,
+                orcaAppKitFrame: hostAppKit,
                 stageAppKitFrame: stageAppKit,
-                reason: "stage_idle"
+                reason: "stage_idle",
+                activeHost: activeHost.hostId,
+                activeHostName: activeHost.displayName,
+                activeHostPID: activeHost.pid
             )
         }
 
         // Skip occlusion check while actively dragging or showing a pet context menu
         if !isInteracting {
             let bottomStripCG = CGRect(
-                x: orcaWindow.cgBounds.minX,
-                y: orcaWindow.cgBounds.maxY - min(120.0, orcaWindow.cgBounds.height),
-                width: orcaWindow.cgBounds.width,
-                height: min(120.0, orcaWindow.cgBounds.height)
+                x: best.window.cgBounds.minX,
+                y: best.window.cgBounds.maxY - min(120.0, best.window.cgBounds.height),
+                width: best.window.cgBounds.width,
+                height: min(120.0, best.window.cgBounds.height)
             )
             let stripArea = max(1.0, bottomStripCG.width * bottomStripCG.height)
 
-            for idx in 0..<orcaIdx {
+            for idx in 0..<best.index {
                 let other = windows[idx]
                 guard other.layer == 0, other.alpha > 0.05 else { continue }
-                if other.ownerPID == resolvedOrcaPID || other.ownerPID == ownPID { continue }
+                if other.ownerPID == activeHost.pid || other.ownerPID == ownPID { continue }
                 let overlap = bottomStripCG.intersection(other.cgBounds)
                 if !overlap.isNull && !overlap.isEmpty {
                     let ratio = (overlap.width * overlap.height) / stripArea
                     if ratio >= 0.45 {
                         return WindowTrackDecision(
                             visible: false,
-                            orcaFrontmost: true,
-                            orcaAppKitFrame: orcaAppKit,
+                            orcaFrontmost: isOrca,
+                            orcaAppKitFrame: hostAppKit,
                             stageAppKitFrame: stageAppKit,
-                            reason: "occluded_by_\(other.ownerName)"
+                            reason: "occluded_by_\(other.ownerName)",
+                            activeHost: activeHost.hostId,
+                            activeHostName: activeHost.displayName,
+                            activeHostPID: activeHost.pid
                         )
                     }
                 }
@@ -184,10 +481,39 @@ public enum WindowTrackerCore {
 
         return WindowTrackDecision(
             visible: true,
-            orcaFrontmost: true,
-            orcaAppKitFrame: orcaAppKit,
+            orcaFrontmost: isOrca,
+            orcaAppKitFrame: hostAppKit,
             stageAppKitFrame: stageAppKit,
-            reason: "ok"
+            reason: "ok",
+            activeHost: activeHost.hostId,
+            activeHostName: activeHost.displayName,
+            activeHostPID: activeHost.pid
         )
+    }
+
+    private static func bestWindow(
+        in windows: [CGWindowSnapshot],
+        matchingHostPID: Int32?,
+        fallbackOwnerName: String?
+    ) -> (index: Int, window: CGWindowSnapshot)? {
+        var bestIndex: Int?
+        var bestWin: CGWindowSnapshot?
+        var bestArea: CGFloat = 0
+
+        for (idx, w) in windows.enumerated() {
+            guard w.layer == 0, w.alpha > 0.01 else { continue }
+            guard w.cgBounds.width >= minOrcaWidth, w.cgBounds.height >= minOrcaHeight else { continue }
+            let matchesPID = (matchingHostPID != nil && w.ownerPID == matchingHostPID)
+            let matchesName = (matchingHostPID == nil && fallbackOwnerName != nil && w.ownerName == fallbackOwnerName)
+            guard matchesPID || matchesName else { continue }
+            let area = w.cgBounds.width * w.cgBounds.height
+            if area > bestArea {
+                bestArea = area
+                bestIndex = idx
+                bestWin = w
+            }
+        }
+        guard let bestIndex, let bestWin else { return nil }
+        return (bestIndex, bestWin)
     }
 }

@@ -92,6 +92,80 @@ flowchart LR
 
 ---
 
+## 多宿主桌面端追踪与独立停靠
+
+在 `~/.config/orca-pet-stage/config.json` 或 Orca 侧边栏 **宿主模式** 中切换：
+
+| `hostMode` | 行为 |
+|---|---|
+| `"hosts"`（默认） | 自动跟随前台匹配的桌面端 Agent 主窗，切到普通浏览器/Finder 时隐藏（兼容 `"multi-host"` / `"auto"`）。 |
+| `"orca"` | 仅追踪 Orca（`com.stablyai.orca`），与旧版严格等价。 |
+| `"standalone"` | 不要求 Orca 运行或在前台，以当前屏幕 `visibleFrame`（避开 Dock 与菜单栏）为安全区常驻停靠；空闲或隐藏时保持零渲染 CPU 休眠（兼容 `"desktop"`）。 |
+
+内置桌面端宿主（均已核对真实 macOS `Info.plist` 或官方企业文档）：
+
+| 宿主 | Bundle ID | 应用名匹配 |
+|---|---|---|
+| Orca | `com.stablyai.orca` | `Orca` |
+| Codex（ChatGPT 桌面端） | `com.openai.codex` | `Codex` |
+| Claude Desktop | `com.anthropic.claudefordesktop` | `Claude` |
+| DeepSeek Harness | `com.deepseek.dsh` | `DeepSeek Harness` |
+
+可在本地 `config.json` 中通过 `customHostApps` 补充自定义桌面端 Bundle ID 或应用名（**仅限本地配置**，HTTP `POST /config` 写入返回 `403`）：
+
+```json
+{
+  "hostMode": "hosts",
+  "customHostApps": ["com.example.myagent", "My Agent"]
+}
+```
+
+### 外部 Agent / Bot 事件隔离与接入示例
+
+- Orca 插件上报的 `agent.status` 与每 10 秒的 `sync` 均携带 `"source": "orca"`。
+- 外部调用 `POST /event`（未标 `"source": "orca"`，或显式传 `"codex"` / `"claude-code"` / `"deepseek-harness"` / `"external"`）标记为 `.external`：**不会被 Orca 10 秒 `sync` 踢下台**，并自带 20 分钟防僵尸 TTL（后续状态/气泡刷新；发 `done`/`failed`/`idle` 立即退场）。
+- 处于 `standalone` 模式，或当前前台活跃宿主不是 Orca 时，Orca 的 `focused` / `engaged` 触发过滤**不会静默拦截**外部 `POST /event` 与 `POST /bubble`。
+
+**通用通知脚本（`scripts/notify-stage.sh`）**：
+
+```bash
+./scripts/notify-stage.sh --bot my-agent --state working
+./scripts/notify-stage.sh --bot my-agent --state done --message "构建完成"
+./scripts/notify-stage.sh --bot my-agent --bubble "等待确认" --duration 6
+```
+
+**Codex（`~/.codex/config.toml` 顶层 `notify`）** — 回合结束时将 `agent-turn-complete` JSON 作为最后一个命令行参数传给脚本：
+
+```toml
+notify = ["/path/to/orca-pet-stage/scripts/notify-stage.sh", "--codex-notify"]
+```
+
+**Claude Code（`~/.claude/settings.json` `hooks`）** — 通过 `stdin` 传入 Hook JSON：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/path/to/orca-pet-stage/scripts/notify-stage.sh --claude-hook working" }] }],
+    "Notification": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/path/to/orca-pet-stage/scripts/notify-stage.sh --claude-hook waiting" }] }],
+    "Stop": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/path/to/orca-pet-stage/scripts/notify-stage.sh --claude-hook done" }] }]
+  }
+}
+```
+
+**原生 `curl`（DeepSeek Harness 插件 / 任意脚本）**：
+
+```bash
+TOKEN="$(tr -d '\r\n' < ~/.local/share/orca-pet-stage/auth.token)"
+curl -sS -X POST http://127.0.0.1:19882/event \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -d '{"type":"agent.status","bot":"deepseek-harness","source":"deepseek-harness","state":"working"}'
+```
+
+> **真实边界说明**：Codex 顶层 `notify` 仅在回合完成（`agent-turn-complete`）时触发，因此外部 `done` / `failed` 允许在没有前置 `working` 时直接出场提醒。DeepSeek Harness（`com.deepseek.dsh`）采用插件化架构，通过任意通知插件或脚本调用 `notify-stage.sh` 或 `POST /event` 即可联动。
+
+---
+
 ## 语音接入指南：GPT-SoVITS（本地自建）与 Fish Audio（云端免部署）
 
 桌宠默认静音开箱即用；如果你想让桌宠在任务完成或左键互动时开口说话，推荐以下两套核心方案（若仅想零门槛试听，也可在本地 `config.json` 填一行 macOS 原生命令 `"ttsSpeakCommand": "/usr/bin/say {text}"`）：
@@ -149,6 +223,8 @@ flowchart LR
 ```json
 {
   "enabled": true,
+  "hostMode": "hosts",
+  "customHostApps": [],
   "dutyBot": null,
   "language": "auto",
   "spriteScale": 1.0,
@@ -184,7 +260,9 @@ flowchart LR
 
 | 配置项 | 默认值 | 取值范围 | 说明 |
 |---|---|---|---|
-| `dockEdge` | `"auto"` | `"auto"` / `"bottom-left"` / `"bottom-right"` / `"above-composer"` | 随窗口宽度自适应停靠（`>= 1280` 右下、`760–1279` 左下、`< 760` 输入框上方）。 |
+| `hostMode` | `"hosts"` | `"hosts"` / `"orca"` / `"standalone"` | `"hosts"`（别名 `"multi-host"` / `"auto"`）追踪内置及自定义桌面端 Agent；`"orca"` 仅追踪 Orca；`"standalone"`（别名 `"desktop"`）常驻当前屏幕 `visibleFrame`。 |
+| `customHostApps` | `[]` | Bundle ID 或应用名数组 | **仅限本地配置。** HTTP `POST /config` 写入返回 `403`，忽略大小写匹配。 |
+| `dockEdge` | `"auto"` | `"auto"` / `"bottom-left"` / `"bottom-right"` / `"above-composer"` | 随当前宿主窗口宽度自适应停靠（`>= 1280` 右下、`760–1279` 左下、`< 760` 输入框上方）。 |
 | `bottomSafeInset` | `156.0` | `0.0 – 320.0` pt | `above-composer` 或窄屏模式下距窗口底边的抬高留白。 |
 | `roamRadiusPt` | `75.0` | `0.0 – 300.0` pt | 拖拽固定落点后的小范围溜达半径。 |
 | `spriteScale` | `1.0` | `0.5 – 2.0` | 像素精灵与浮窗边界的等比缩放系数。 |
