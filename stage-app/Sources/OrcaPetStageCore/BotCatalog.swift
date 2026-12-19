@@ -248,6 +248,16 @@ public struct StatusMessageBank: Codable, Equatable, Sendable {
             defaults = language == .zh
                 ? ["等你确认。", "这边需要你看一下。", "等你下一步指示。", "暂停了，等你拍板。"]
                 : ["Waiting on you.", "Need your input.", "Ready for your call.", "Paused for confirmation."]
+        case .asking:
+            overrides = waiting
+            defaults = language == .zh
+                ? ["等你回答。", "需要你拍板。", "等你确认权限。", "这边停下来等你啦。"]
+                : ["Waiting for your answer.", "Need your call.", "Waiting for approval.", "Paused for your input."]
+        case .interaction:
+            overrides = nil
+            defaults = language == .zh
+                ? ["交接中。", "同步一下。"]
+                : ["Handing off.", "Syncing up."]
         case .failed:
             overrides = failed
             defaults = language == .zh

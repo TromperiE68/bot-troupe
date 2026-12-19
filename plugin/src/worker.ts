@@ -2,16 +2,33 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  classifyToolActivity,
+  isCompactPrompt,
+  normalizeActivityKind,
+  TurnToolCounter
+} from './activity-classifier'
+import {
+  detectInteractionFromPrompt,
+  detectInteractionFromTool,
+  InteractionDeduper,
+  normalizeInteractionKind,
+  type DetectedInteraction
+} from './handoff-detector'
 import type {
   AppearanceScope,
+  BotActivityKind,
   DiscoveredBot,
   DiscoveredPet,
   DockEdge,
   HostMode,
+  PeekEdge,
   ResolvedDockMode,
   StageActionResult,
   StageActiveBot,
+  StageConfigPatch,
   StageErrorKind,
+  StageInteractionSummary,
   StagePanelSnapshot
 } from './protocol'
 
@@ -21,6 +38,8 @@ const STATUS_POLL_MS = 2000
 const STARTUP_GRACE_MS = 3000
 const STALE_DONE_THRESHOLD_MS = 60_000
 const WORKSPACE_MISS_THROTTLE_MS = 5000
+const TERMINAL_INFO_MAX_ENTRIES = 512
+const TERMINAL_INFO_TTL_MS = 30 * 60_000
 const DEFAULT_ENGAGED_WINDOW_SEC = 600
 const DEFAULT_MAX_CONCURRENT_PETS = 3
 
@@ -109,6 +128,43 @@ function normalizeResolvedDockMode(raw: string | null | undefined): ResolvedDock
   return 'bottom-right'
 }
 
+function normalizePeekEdge(raw: string | null | undefined): PeekEdge {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (lower === 'left') return 'left'
+  if (lower === 'right') return 'right'
+  return 'none'
+}
+
+function normalizeFacing(raw: string | null | undefined): 'left' | 'right' | undefined {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (lower === 'left') return 'left'
+  if (lower === 'right') return 'right'
+  return undefined
+}
+
+const SAFE_CONFIG_KEYS: readonly (keyof StageConfigPatch)[] = [
+  'edgePeekEnabled',
+  'hideInFullscreen',
+  'optionPassthroughEnabled',
+  'askingSoundEnabled',
+  'doneSoundEnabled',
+  'interactionEffectsEnabled'
+]
+
+function pickSafeConfigPatch(input: unknown): StageConfigPatch {
+  const patch: StageConfigPatch = {}
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return patch
+  }
+  const record = input as Record<string, unknown>
+  for (const key of SAFE_CONFIG_KEYS) {
+    if (typeof record[key] === 'boolean') {
+      patch[key] = record[key]
+    }
+  }
+  return patch
+}
+
 type EffectiveBotState = 'working' | 'waiting' | 'failed' | 'done' | 'idle'
 
 interface Disposable {
@@ -119,6 +175,13 @@ interface WorkspaceBotIdentity {
   botId: string
   displayName: string
   isOrcaBot: boolean
+}
+
+interface TerminalBotEntry {
+  workspaceId: string
+  botId: string
+  displayName: string
+  updatedAt: number
 }
 
 interface SessionStateRecord {
@@ -164,6 +227,21 @@ interface StageStateResponse {
   resolved_dock_mode?: string
   engaged_window_sec?: number
   max_concurrent_pets?: number
+  fullscreen_hidden?: boolean
+  option_passthrough?: boolean
+  active_interactions?: Array<{
+    id?: string
+    from_bot?: string
+    fromBot?: string
+    to_bot?: string
+    toBot?: string
+    kind?: string
+    summary?: string | null
+    started_at?: number
+    startedAt?: number
+    expires_at?: number
+    expiresAt?: number
+  }>
   config?: {
     enabled?: boolean
     duty_bot?: string | null
@@ -189,6 +267,18 @@ interface StageStateResponse {
     maxConcurrentPets?: number
     tts_speak_enabled?: boolean
     ttsSpeakEnabled?: boolean
+    edge_peek_enabled?: boolean
+    edgePeekEnabled?: boolean
+    hide_in_fullscreen?: boolean
+    hideInFullscreen?: boolean
+    option_passthrough_enabled?: boolean
+    optionPassthroughEnabled?: boolean
+    asking_sound_enabled?: boolean
+    askingSoundEnabled?: boolean
+    done_sound_enabled?: boolean
+    doneSoundEnabled?: boolean
+    interaction_effects_enabled?: boolean
+    interactionEffectsEnabled?: boolean
   }
   discovered_bots?: Array<{
     id?: string
@@ -222,6 +312,14 @@ interface StageStateResponse {
     bubble_text?: string | null
     bubble_kind?: string | null
     bubble_from_tts?: boolean
+    activity?: string | null
+    tool_count?: number
+    toolCount?: number
+    facing?: string | null
+    peek_edge?: string | null
+    peekEdge?: string | null
+    host_app?: string | null
+    hostApp?: string | null
   }>
 }
 
@@ -412,11 +510,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   const workspaceBotMap = new Map<string, WorkspaceBotIdentity>()
+  const terminalInfoMap = new Map<string, TerminalBotEntry>()
+  const terminalSessionKeyMap = new Map<string, string>()
   const botDisplayNames = new Map<string, string>()
   const botSessions = new Map<string, Map<string, SessionStateRecord>>()
   const deletedSessionTombstones = new Map<string, number>()
   const lastEngagedAt = new Map<string, number>()
   const emittedActiveBots = new Set<string>()
+  const turnToolCounter = new TurnToolCounter()
+  const interactionDeduper = new InteractionDeduper()
+  const lastActivityByBot = new Map<string, BotActivityKind>()
   const activatedAt = currentTimeMs()
   let workspaceMapLoaded = false
   let lastWorkspaceMissRefreshAt = 0
@@ -432,6 +535,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let ttsSpeakEnabled = true
   let engagedWindowSec = DEFAULT_ENGAGED_WINDOW_SEC
   let maxConcurrentPets = DEFAULT_MAX_CONCURRENT_PETS
+  let edgePeekEnabled = true
+  let hideInFullscreen = true
+  let optionPassthroughEnabled = true
+  let askingSoundEnabled = true
+  let doneSoundEnabled = false
+  let interactionEffectsEnabled = true
   let focusedWorkspaceId: string | null = null
   let focusedBot: string | null = null
   let lastLanguage: 'en' | 'zh' = 'en'
@@ -439,6 +548,140 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let lastSnapshot: StagePanelSnapshot = buildOfflineSnapshot(null, 'unreachable')
   let reconcileInFlight: Promise<void> | null = null
   let reconcileQueued = false
+
+  function pruneTerminalInfoMap(nowMs: number = currentTimeMs()): void {
+    for (const [termId, entry] of terminalInfoMap.entries()) {
+      if (nowMs - entry.updatedAt > TERMINAL_INFO_TTL_MS) {
+        terminalInfoMap.delete(termId)
+        terminalSessionKeyMap.delete(termId)
+      }
+    }
+    if (terminalInfoMap.size <= TERMINAL_INFO_MAX_ENTRIES) return
+    const oldest = Array.from(terminalInfoMap.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+    const removeCount = terminalInfoMap.size - TERMINAL_INFO_MAX_ENTRIES
+    for (let i = 0; i < removeCount; i += 1) {
+      const termId = oldest[i][0]
+      terminalInfoMap.delete(termId)
+      terminalSessionKeyMap.delete(termId)
+    }
+  }
+
+  function recordTerminalBot(
+    terminalId: string | null | undefined,
+    workspaceId: string | null | undefined,
+    identity: WorkspaceBotIdentity | null | undefined
+  ): void {
+    if (!terminalId || !workspaceId || !identity) return
+    const nowMs = currentTimeMs()
+    terminalInfoMap.set(terminalId, {
+      workspaceId,
+      botId: identity.botId,
+      displayName: identity.displayName,
+      updatedAt: nowMs
+    })
+    if (terminalInfoMap.size > TERMINAL_INFO_MAX_ENTRIES) {
+      pruneTerminalInfoMap(nowMs)
+    }
+  }
+
+  function toolCounterKey(botId: string, sessionKey: string | null | undefined, terminalId?: string | null): string {
+    if (sessionKey) return `${botId}|${sessionKey}`
+    if (terminalId) {
+      const mappedSession = terminalSessionKeyMap.get(terminalId)
+      return mappedSession ? `${botId}|${mappedSession}` : `${botId}|t:${terminalId}`
+    }
+    return `${botId}|default`
+  }
+
+  function recordWorkspaceTerminals(
+    workspaceId: string | null | undefined,
+    identity: WorkspaceBotIdentity | null | undefined,
+    terminals: ReadonlyArray<{ id: string }> | null | undefined
+  ): void {
+    if (!workspaceId || !identity || !terminals) return
+    for (const term of terminals) {
+      recordTerminalBot(term.id, workspaceId, identity)
+    }
+  }
+
+  function resolveBotForHookEvent(input: {
+    workspaceId?: string | null
+    terminalId?: string | null
+  }): WorkspaceBotIdentity | null {
+    if (input.workspaceId) {
+      const wsIdentity = workspaceBotMap.get(input.workspaceId)
+      if (wsIdentity) {
+        recordTerminalBot(input.terminalId, input.workspaceId, wsIdentity)
+        return wsIdentity
+      }
+    }
+    if (input.terminalId) {
+      const mapped = terminalInfoMap.get(input.terminalId)
+      if (mapped) {
+        mapped.updatedAt = currentTimeMs()
+        return {
+          botId: mapped.botId,
+          displayName: botDisplayNames.get(mapped.botId) ?? mapped.displayName,
+          isOrcaBot: workspaceBotMap.get(mapped.workspaceId)?.isOrcaBot ?? true
+        }
+      }
+    }
+    return null
+  }
+
+  function scheduleHookTask(fn: () => Promise<void>): void {
+    queueMicrotask(() => {
+      if (disposed) return
+      void fn().catch(() => {
+        // Hook network delivery is strictly fire-and-forget.
+      })
+    })
+  }
+
+  function emitInteractionFireAndForget(interaction: DetectedInteraction): void {
+    const fromDisplayName = botDisplayNames.get(interaction.fromBot) ?? prettifyBotName(interaction.fromBot)
+    const toDisplayName = botDisplayNames.get(interaction.toBot) ?? prettifyBotName(interaction.toBot)
+    scheduleHookTask(async () => {
+      await fetchStage('/interaction', {
+        method: 'POST',
+        body: {
+          fromBot: interaction.fromBot,
+          toBot: interaction.toBot,
+          fromDisplayName,
+          toDisplayName,
+          kind: interaction.kind,
+          ...(interaction.summary ? { summary: interaction.summary } : {}),
+          source: 'orca',
+          summon: true
+        }
+      })
+    })
+  }
+
+  function emitCompactPromptFireAndForget(identity: WorkspaceBotIdentity, nowMs: number, terminalId?: string | null): void {
+    lastActivityByBot.set(identity.botId, 'compacting')
+    if (!isBotEligibleForScope(identity.botId, nowMs)) return
+    const toolCount = turnToolCounter.get(toolCounterKey(identity.botId, null, terminalId))
+    scheduleHookTask(async () => {
+      const res = await fetchStage('/event', {
+        method: 'POST',
+        body: {
+          type: 'agent.status',
+          source: 'orca',
+          bot: identity.botId,
+          displayName: identity.displayName,
+          state: 'working',
+          activity: 'compacting',
+          tool_count: toolCount,
+          host_app: 'orca',
+          timestamp: nowMs / 1000
+        }
+      })
+      if (res.ok && !disposed) {
+        emittedActiveBots.add(identity.botId)
+      }
+    })
+  }
 
   function markBotEngaged(botId: string | null, nowMs: number = currentTimeMs()): void {
     if (!botId) return
@@ -531,6 +774,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       resolvedDockMode,
       engagedWindowSec,
       maxConcurrentPets,
+      edgePeekEnabled,
+      hideInFullscreen,
+      optionPassthroughEnabled,
+      askingSoundEnabled,
+      doneSoundEnabled,
+      interactionEffectsEnabled,
+      fullscreenHidden: false,
+      optionPassthrough: false,
+      activeInteractions: [],
       discoveredPetsCount: 0,
       usingProceduralFallback: true,
       ttsConfigured: false,
@@ -572,6 +824,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
     maxConcurrentPets = Number(
       cfg?.maxConcurrentPets ?? cfg?.max_concurrent_pets ?? stateJson.max_concurrent_pets ?? maxConcurrentPets
+    )
+    edgePeekEnabled = Boolean(cfg?.edgePeekEnabled ?? cfg?.edge_peek_enabled ?? edgePeekEnabled)
+    hideInFullscreen = Boolean(cfg?.hideInFullscreen ?? cfg?.hide_in_fullscreen ?? hideInFullscreen)
+    optionPassthroughEnabled = Boolean(
+      cfg?.optionPassthroughEnabled ?? cfg?.option_passthrough_enabled ?? optionPassthroughEnabled
+    )
+    askingSoundEnabled = Boolean(cfg?.askingSoundEnabled ?? cfg?.asking_sound_enabled ?? askingSoundEnabled)
+    doneSoundEnabled = Boolean(cfg?.doneSoundEnabled ?? cfg?.done_sound_enabled ?? doneSoundEnabled)
+    interactionEffectsEnabled = Boolean(
+      cfg?.interactionEffectsEnabled ?? cfg?.interaction_effects_enabled ?? interactionEffectsEnabled
     )
     const nextTrackAll = Boolean(cfg?.trackAllWorkspaces ?? cfg?.track_all_workspaces ?? trackAllWorkspaces)
     if (nextTrackAll !== trackAllWorkspaces) {
@@ -660,7 +922,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         simulated: Boolean(raw.simulated),
         bubbleText: raw.bubble_text ?? null,
         bubbleKind: raw.bubble_kind ?? null,
-        bubbleFromTTS: Boolean(raw.bubble_from_tts)
+        bubbleFromTTS: Boolean(raw.bubble_from_tts),
+        activity: normalizeActivityKind(raw.activity),
+        toolCount: Number(raw.tool_count ?? raw.toolCount ?? 0),
+        facing: normalizeFacing(raw.facing),
+        peekEdge: normalizePeekEdge(raw.peek_edge ?? raw.peekEdge),
+        hostApp: (raw.host_app ?? raw.hostApp ?? null) || null
+      })
+    }
+
+    const activeInteractions: StageInteractionSummary[] = []
+    for (const raw of stateJson.active_interactions ?? []) {
+      const fromBot = normalizeBotId(raw.from_bot ?? raw.fromBot)
+      const toBot = normalizeBotId(raw.to_bot ?? raw.toBot)
+      if (!fromBot || !toBot) continue
+      activeInteractions.push({
+        id: String(raw.id ?? `${fromBot}-${toBot}-${raw.started_at ?? raw.startedAt ?? 0}`),
+        fromBot,
+        toBot,
+        kind: normalizeInteractionKind(raw.kind, 'handoff') ?? 'handoff',
+        summary: raw.summary ?? null,
+        startedAt: Number(raw.started_at ?? raw.startedAt ?? 0),
+        expiresAt: Number(raw.expires_at ?? raw.expiresAt ?? 0)
       })
     }
 
@@ -686,6 +969,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       resolvedDockMode,
       engagedWindowSec,
       maxConcurrentPets,
+      edgePeekEnabled,
+      hideInFullscreen,
+      optionPassthroughEnabled,
+      askingSoundEnabled,
+      doneSoundEnabled,
+      interactionEffectsEnabled,
+      fullscreenHidden: Boolean(stateJson.fullscreen_hidden),
+      optionPassthrough: Boolean(stateJson.option_passthrough),
+      activeInteractions,
       discoveredPetsCount,
       usingProceduralFallback: Boolean(stateJson.using_procedural_fallback ?? discoveredPetsCount === 0),
       ttsConfigured: Boolean(stateJson.tts_configured),
@@ -804,6 +1096,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           botDisplayNames.set(identity.botId, identity.displayName)
         }
       }
+      const nowMs = currentTimeMs()
+      for (const [termId, entry] of terminalInfoMap.entries()) {
+        const wsIdentity = workspaceBotMap.get(entry.workspaceId)
+        if (!wsIdentity || nowMs - entry.updatedAt > TERMINAL_INFO_TTL_MS) {
+          terminalInfoMap.delete(termId)
+          terminalSessionKeyMap.delete(termId)
+        } else {
+          entry.botId = wsIdentity.botId
+          entry.displayName = wsIdentity.displayName
+        }
+      }
+      pruneTerminalInfoMap(nowMs)
       workspaceMapLoaded = true
     } catch {
       // Ignore host errors.
@@ -887,6 +1191,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         try {
           const res = await orca.host.call('agents.list', { workspaceId: wsId })
           for (const agent of res.agents ?? []) {
+            if (agent.terminalId) {
+              recordTerminalBot(agent.terminalId, wsId, {
+                botId,
+                displayName: group.displayName,
+                isOrcaBot: workspaceBotMap.get(wsId)?.isOrcaBot ?? true
+              })
+            }
             const key = makeSessionKey({
               sessionId: agent.sessionId,
               terminalId: agent.terminalId,
@@ -1235,6 +1546,35 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  async function setConfigPatch(input: StageConfigPatch): Promise<StageActionResult> {
+    const patch = pickSafeConfigPatch(input)
+    if (Object.keys(patch).length === 0) {
+      const snapshot = await refreshSnapshot(false, false)
+      const zh = snapshot.language === 'zh'
+      return { ok: false, message: zh ? '无有效配置项' : 'No valid settings', snapshot }
+    }
+    const res = await fetchStage<{ ok?: boolean }>('/config', {
+      method: 'POST',
+      body: patch
+    })
+    const ok = res.ok && Boolean(res.data?.ok)
+    if (ok) {
+      if (patch.edgePeekEnabled !== undefined) edgePeekEnabled = patch.edgePeekEnabled
+      if (patch.hideInFullscreen !== undefined) hideInFullscreen = patch.hideInFullscreen
+      if (patch.optionPassthroughEnabled !== undefined) optionPassthroughEnabled = patch.optionPassthroughEnabled
+      if (patch.askingSoundEnabled !== undefined) askingSoundEnabled = patch.askingSoundEnabled
+      if (patch.doneSoundEnabled !== undefined) doneSoundEnabled = patch.doneSoundEnabled
+      if (patch.interactionEffectsEnabled !== undefined) interactionEffectsEnabled = patch.interactionEffectsEnabled
+    }
+    const snapshot = await refreshSnapshot(true, false)
+    const zh = snapshot.language === 'zh'
+    return {
+      ok,
+      message: ok ? (zh ? '已更新' : 'Updated') : errorMessageForOutcome(res.errorKind, zh),
+      snapshot
+    }
+  }
+
   async function unhideBot(botId: string): Promise<StageActionResult> {
     const normalized = normalizeBotId(botId)
     const zh = lastSnapshot.language === 'zh'
@@ -1371,6 +1711,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('stage.setHostMode', async (input) => setHostMode(input.hostMode))
   orca.panels.handle('stage.setDockEdge', async (input) => setDockEdge(input.dockEdge))
   orca.panels.handle('stage.setClickVoice', async (input) => setClickVoice(Boolean(input.ttsSpeakEnabled)))
+  orca.panels.handle('stage.setConfig', async (input) => setConfigPatch(input))
   orca.panels.handle('stage.unhideBot', async (input) => unhideBot(input.botId))
   orca.panels.handle('stage.showAllHidden', async () => showAllHidden())
   orca.panels.handle('stage.unpinBot', async (input) => unpinBot(input.botId))
@@ -1392,6 +1733,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     focusedWorkspaceId = ctx?.workspaceId ?? null
     const identity = await resolveIdentityForWorkspaceId(focusedWorkspaceId)
     if (disposed) return
+    recordWorkspaceTerminals(focusedWorkspaceId, identity, ctx?.terminals)
     focusedBot = identity?.botId ?? null
     const initNow = currentTimeMs()
     if (focusedBot) {
@@ -1411,6 +1753,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const nextWorkspaceId = context?.workspaceId ?? null
     const identity = await resolveIdentityForWorkspaceId(nextWorkspaceId)
     if (disposed) return
+    recordWorkspaceTerminals(nextWorkspaceId, identity, context?.terminals)
     const nextBot = identity?.botId ?? null
 
     if (nextWorkspaceId === focusedWorkspaceId && nextBot === focusedBot) {
@@ -1476,6 +1819,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const wsId = payload.workspaceListId ?? payload.workspaceId ?? null
     const identity = await resolveIdentityForWorkspaceId(wsId)
     if (disposed || !identity) return
+    recordTerminalBot(payload.terminalId, wsId, identity)
 
     const bot = identity.botId
     const displayName = identity.displayName
@@ -1485,6 +1829,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       paneKey: payload.paneKey,
       workspaceId: wsId
     })
+    if (payload.terminalId) {
+      terminalSessionKeyMap.set(payload.terminalId, sessionKey)
+    }
+    const perSessionCounterKey = toolCounterKey(bot, sessionKey, payload.terminalId)
     const sessions = getOrCreateSessions(bot)
     const wallNow = currentTimeMs()
     const eventNow = payload.receivedAt || wallNow
@@ -1542,6 +1890,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (allowFailed) {
         // Preserve parallel `working` OR `waiting` sessions instead of clobbering them with `failed`
         const stateToEmit = agg.state === 'working' ? 'working' : agg.state === 'waiting' ? 'waiting' : 'failed'
+        const turn = turnToolCounter.consumeTurn(perSessionCounterKey)
+        if (stateToEmit === 'failed') {
+          lastActivityByBot.delete(bot)
+        }
         const res = await fetchStage('/event', {
           method: 'POST',
           body: {
@@ -1552,6 +1904,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             session_id: payload.sessionId ?? null,
             state: stateToEmit,
             outcome: stateToEmit === 'failed' ? 'failure' : undefined,
+            ...(stateToEmit === 'failed' ? { tool_count: turn.toolCount, big_task: turn.bigTask } : {}),
             timestamp: eventNow / 1000
           }
         })
@@ -1560,6 +1913,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         await refreshSnapshot(true)
       } else if (hadSession && emittedActiveBots.has(bot)) {
+        turnToolCounter.reset(perSessionCounterKey)
+        if (agg.state === 'idle') {
+          lastActivityByBot.delete(bot)
+        }
         const res = await fetchStage('/event', {
           method: 'POST',
           body: {
@@ -1576,11 +1933,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           emittedActiveBots.delete(bot)
         }
         await refreshSnapshot(true)
+      } else {
+        turnToolCounter.reset(perSessionCounterKey)
+        if (agg.state === 'idle') {
+          lastActivityByBot.delete(bot)
+        }
       }
       return
     }
 
     if (outcome && IGNORED_DONE_OUTCOMES.has(outcome)) {
+      turnToolCounter.reset(perSessionCounterKey)
+      if (agg.state === 'idle') {
+        lastActivityByBot.delete(bot)
+      }
       if (hadSession && emittedActiveBots.has(bot)) {
         const res = await fetchStage('/event', {
           method: 'POST',
@@ -1611,6 +1977,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     if (agg.state === 'idle') {
       if (allowDone) {
+        const turn = turnToolCounter.consumeTurn(perSessionCounterKey)
+        lastActivityByBot.delete(bot)
         const res = await fetchStage('/event', {
           method: 'POST',
           body: {
@@ -1621,6 +1989,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             session_id: payload.sessionId ?? null,
             state: 'done',
             outcome: outcome ?? 'success',
+            tool_count: turn.toolCount,
+            big_task: turn.bigTask,
             timestamp: eventNow / 1000
           }
         })
@@ -1628,25 +1998,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           emittedActiveBots.delete(bot)
         }
         await refreshSnapshot(true)
-      } else if (hadSession && emittedActiveBots.has(bot)) {
-        const res = await fetchStage('/event', {
-          method: 'POST',
-          body: {
-            type: 'agent.status',
-            source: 'orca',
-            bot,
-            displayName,
-            session_id: payload.sessionId ?? null,
-            state: 'idle',
-            timestamp: eventNow / 1000
+      } else {
+        turnToolCounter.reset(perSessionCounterKey)
+        lastActivityByBot.delete(bot)
+        if (hadSession && emittedActiveBots.has(bot)) {
+          const res = await fetchStage('/event', {
+            method: 'POST',
+            body: {
+              type: 'agent.status',
+              source: 'orca',
+              bot,
+              displayName,
+              session_id: payload.sessionId ?? null,
+              state: 'idle',
+              timestamp: eventNow / 1000
+            }
+          })
+          if (res.ok) {
+            emittedActiveBots.delete(bot)
           }
-        })
-        if (res.ok) {
-          emittedActiveBots.delete(bot)
+          await refreshSnapshot(true)
         }
-        await refreshSnapshot(true)
       }
     } else if (hadSession && wasSessionEmitted && (eligible || emittedActiveBots.has(bot))) {
+      turnToolCounter.reset(perSessionCounterKey)
       await fetchStage('/event', {
         method: 'POST',
         body: {
@@ -1663,6 +2038,143 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
   activeDisposables.push(subAgent)
+
+  // Hooks: strictly synchronous immediate return; all HTTP delivery is microtask fire-and-forget.
+  const hookToolBefore = orca.hooks.on('agent.tool.before', (event, next) => {
+    try {
+      if (!disposed) {
+        const identity = resolveBotForHookEvent({
+          workspaceId: event.workspaceId,
+          terminalId: event.terminalId
+        })
+        if (identity) {
+          const wallNow = currentTimeMs()
+          const classified = classifyToolActivity(event.tool, event.input)
+          if (classified) {
+            const toolCount = turnToolCounter.increment(toolCounterKey(identity.botId, null, event.terminalId))
+            lastActivityByBot.set(identity.botId, classified.activity)
+            if (isBotEligibleForScope(identity.botId, wallNow)) {
+              const eventBody: Record<string, unknown> = {
+                type: 'agent.status',
+                source: 'orca',
+                bot: identity.botId,
+                displayName: identity.displayName,
+                state: classified.activity === 'asking' ? 'waiting' : 'working',
+                activity: classified.activity,
+                tool: classified.tool,
+                tool_count: toolCount,
+                host_app: 'orca',
+                timestamp: wallNow / 1000
+              }
+              if (classified.isAsyncAsk) {
+                eventBody.async_ask_ts = wallNow / 1000
+              }
+              scheduleHookTask(async () => {
+                const res = await fetchStage('/event', {
+                  method: 'POST',
+                  body: eventBody
+                })
+                if (res.ok && !disposed) {
+                  emittedActiveBots.add(identity.botId)
+                }
+              })
+            }
+          }
+
+          const interaction = detectInteractionFromTool({
+            tool: event.tool,
+            input: event.input,
+            senderBot: identity.botId
+          })
+          if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
+            emitInteractionFireAndForget(interaction)
+          }
+        }
+      }
+    } catch {
+      // Never block or throw inside a host hook.
+    }
+    return next(event)
+  })
+  activeDisposables.push(hookToolBefore)
+
+  const hookToolAfter = orca.hooks.on('agent.tool.after', (event) => {
+    try {
+      if (disposed) return
+      const identity = resolveBotForHookEvent({
+        workspaceId: event.workspaceId,
+        terminalId: event.terminalId
+      })
+      if (!identity) return
+      const wallNow = currentTimeMs()
+      const interaction = detectInteractionFromTool({
+        tool: event.tool,
+        input: event.input,
+        senderBot: identity.botId
+      })
+      if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
+        emitInteractionFireAndForget(interaction)
+      }
+    } catch {
+      // Observe-only hook; swallow errors.
+    }
+  })
+  activeDisposables.push(hookToolAfter)
+
+  const hookPromptBefore = orca.hooks.on('agent.prompt.before', (event, next) => {
+    try {
+      if (!disposed) {
+        const identity = resolveBotForHookEvent({ terminalId: event.terminalId })
+        if (identity) {
+          const wallNow = currentTimeMs()
+          if (isCompactPrompt(event.prompt)) {
+            emitCompactPromptFireAndForget(identity, wallNow, event.terminalId)
+          }
+          if (event.inputKind === 'orchestration') {
+            const interaction = detectInteractionFromPrompt({
+              prompt: event.prompt,
+              inputKind: event.inputKind,
+              recipientBot: identity.botId
+            })
+            if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
+              emitInteractionFireAndForget(interaction)
+            }
+          }
+        }
+      }
+    } catch {
+      // Never block or throw inside a host hook.
+    }
+    return next(event)
+  })
+  activeDisposables.push(hookPromptBefore)
+
+  const hookTerminalSend = orca.hooks.on('terminal.send', (event, next) => {
+    try {
+      if (!disposed) {
+        const identity = resolveBotForHookEvent({ terminalId: event.terminalId })
+        if (identity) {
+          const wallNow = currentTimeMs()
+          if (event.inputKind === 'orchestration') {
+            const interaction = detectInteractionFromPrompt({
+              prompt: event.text,
+              inputKind: event.inputKind,
+              recipientBot: identity.botId
+            })
+            if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
+              emitInteractionFireAndForget(interaction)
+            }
+          } else if (isCompactPrompt(event.text)) {
+            emitCompactPromptFireAndForget(identity, wallNow, event.terminalId)
+          }
+        }
+      }
+    } catch {
+      // Never block or throw inside a host hook.
+    }
+    return next(event)
+  })
+  activeDisposables.push(hookTerminalSend)
 
   await scheduleReconcileAllBots()
   await refreshSnapshot(true, false)

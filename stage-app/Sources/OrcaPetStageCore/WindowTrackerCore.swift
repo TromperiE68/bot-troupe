@@ -111,6 +111,8 @@ public enum WindowTrackerCore {
     /// - Codex / unified ChatGPT macOS app: `com.openai.codex` (verified locally; standalone Codex merged keeping `com.openai.codex`)
     /// - Claude Desktop: `com.anthropic.claudefordesktop` (official Anthropic MDM docs)
     /// - DeepSeek Harness: `com.deepseek.dsh` (verified locally)
+    /// - Cursor: `com.todesktop.230313mzl4w4u92` (official Cursor bundle ID)
+    /// - Antigravity: `com.google.antigravity` (verified locally)
     public static let defaultHostPresets: [HostAppPreset] = [
         HostAppPreset(
             id: "orca",
@@ -135,8 +137,134 @@ public enum WindowTrackerCore {
             displayName: "DeepSeek Harness",
             bundleIds: ["com.deepseek.dsh"],
             ownerNames: ["DeepSeek Harness"]
+        ),
+        HostAppPreset(
+            id: "cursor",
+            displayName: "Cursor",
+            bundleIds: ["com.todesktop.230313mzl4w4u92"],
+            ownerNames: ["Cursor"]
+        ),
+        HostAppPreset(
+            id: "antigravity",
+            displayName: "Antigravity",
+            bundleIds: ["com.google.antigravity"],
+            ownerNames: ["Antigravity"]
         )
     ]
+
+    public static let defaultAllowedHostBundleIds: Set<String> = {
+        var ids = Set<String>()
+        for preset in defaultHostPresets {
+            ids.formUnion(preset.bundleIds)
+        }
+        return ids
+    }()
+
+    /// Determines whether a non-host foreground window occupies the display in fullscreen mode.
+    /// Includes notch (`safeAreaTop`) tolerance on MacBook displays so native fullscreen windows sitting
+    /// beneath the camera housing are still recognized while ordinary maximized windows are not misclassified.
+    public static func isFullscreenOccluded(
+        frontWindowBounds: CGRect?,
+        frontBundleId: String?,
+        screenFrame: CGRect,
+        screenVisibleFrame: CGRect,
+        safeAreaTop: CGFloat = 0.0,
+        dockHasFullOverlay: Bool = false,
+        allowedHostBundleIds: Set<String> = WindowTrackerCore.defaultAllowedHostBundleIds
+    ) -> Bool {
+        if let bundle = frontBundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !bundle.isEmpty {
+            let normalizedAllowed = Set(allowedHostBundleIds.map { $0.lowercased() })
+            if normalizedAllowed.contains(bundle) {
+                return false
+            }
+        }
+
+        if dockHasFullOverlay {
+            return true
+        }
+
+        guard let win = frontWindowBounds,
+              screenFrame.width > 0,
+              screenFrame.height > 0 else {
+            return false
+        }
+
+        let tol: CGFloat = 2.0
+        let topInset = max(0.0, safeAreaTop)
+        let coversWidth = win.width >= (screenFrame.width - tol)
+            && abs(win.minX - screenFrame.minX) <= tol
+            && abs(win.maxX - screenFrame.maxX) <= tol
+        guard coversWidth else { return false }
+
+        // Must reach the bottom screen edge (excludes ordinary maximized windows stopped above a visible Dock).
+        let coversBottom = abs(win.minY - screenFrame.minY) <= tol
+        guard coversBottom else { return false }
+
+        // Full coverage including menu bar / notch band (e.g. fullscreen video/presentation overlay).
+        let coversFullTop = win.maxY >= (screenFrame.maxY - tol)
+        if coversFullTop {
+            return true
+        }
+
+        // Notched display native fullscreen: window fills up to the notch housing (`safeAreaTop`),
+        // AND the system menu bar chrome is collapsed (`screenFrame.maxY - screenVisibleFrame.maxY <= tol`).
+        let menuBarHidden = (screenFrame.maxY - screenVisibleFrame.maxY) <= tol
+        if topInset > 0 && menuBarHidden {
+            let coversBelowNotch = win.maxY >= (screenFrame.maxY - topInset - tol)
+                && win.height >= (screenFrame.height - topInset - tol)
+            if coversBelowNotch {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Detects whether a pet dragged near the outer left or right edge of `visibleFrame` should snap into half-body peek.
+    /// Edges shared with an adjacent display in `adjacentScreenFrames` (matched against full `currentScreenFrame` when provided,
+    /// avoiding Dock-gap false positives) never snap.
+    public static func detectEdgePeek(
+        petFrame: CGRect,
+        visibleFrame: CGRect,
+        adjacentScreenFrames: [CGRect] = [],
+        currentScreenFrame: CGRect? = nil,
+        snapThresholdPt: CGFloat = 18.0
+    ) -> PeekEdge {
+        let threshold = max(0.0, snapThresholdPt)
+        let distLeft = petFrame.minX - visibleFrame.minX
+        let distRight = visibleFrame.maxX - petFrame.maxX
+
+        let nearLeft = distLeft <= threshold
+        let nearRight = distRight <= threshold
+        guard nearLeft || nearRight else { return .none }
+
+        let selfFull = currentScreenFrame ?? visibleFrame
+
+        func isSharedEdge(isLeft: Bool) -> Bool {
+            let seamX = isLeft ? selfFull.minX : selfFull.maxX
+            for other in adjacentScreenFrames {
+                if other.equalTo(selfFull) { continue }
+                let otherSeamX = isLeft ? other.maxX : other.minX
+                guard abs(otherSeamX - seamX) <= 12.0 else { continue }
+                let overlapY = min(other.maxY, petFrame.maxY) - max(other.minY, petFrame.minY)
+                if overlapY > 0 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let leftCandidate = nearLeft && !isSharedEdge(isLeft: true)
+        let rightCandidate = nearRight && !isSharedEdge(isLeft: false)
+
+        if leftCandidate && rightCandidate {
+            return distLeft <= distRight ? .left : .right
+        }
+        if leftCandidate { return .left }
+        if rightCandidate { return .right }
+        return .none
+    }
 
     public static func matchHostApp(
         bundleId: String?,

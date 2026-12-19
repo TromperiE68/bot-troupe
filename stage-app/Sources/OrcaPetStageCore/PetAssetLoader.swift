@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 
@@ -90,6 +91,9 @@ public final class LoadedPetPack: @unchecked Sendable {
     public let sheet: CGImage
     public let framesByAnimation: [PetAnimationName: [CGImage]]
     public let durationsByAnimation: [PetAnimationName: [Double]]
+    /// Optional Phase-2 extended animation rows (e.g. `thinking`, `coding`, `asking`, `proud`, `handoff`).
+    public let extendedFramesByAnimation: [String: [CGImage]]
+    public let extendedDurationsByAnimation: [String: [Double]]
 
     public init(
         id: String,
@@ -99,7 +103,9 @@ public final class LoadedPetPack: @unchecked Sendable {
         manifest: PetManifest,
         sheet: CGImage,
         framesByAnimation: [PetAnimationName: [CGImage]],
-        durationsByAnimation: [PetAnimationName: [Double]]
+        durationsByAnimation: [PetAnimationName: [Double]],
+        extendedFramesByAnimation: [String: [CGImage]] = [:],
+        extendedDurationsByAnimation: [String: [Double]] = [:]
     ) {
         self.id = id
         self.directoryName = directoryName
@@ -109,21 +115,49 @@ public final class LoadedPetPack: @unchecked Sendable {
         self.sheet = sheet
         self.framesByAnimation = framesByAnimation
         self.durationsByAnimation = durationsByAnimation
+        self.extendedFramesByAnimation = extendedFramesByAnimation
+        self.extendedDurationsByAnimation = extendedDurationsByAnimation
+    }
+
+    public func hasExtendedAnimation(_ rawKey: String?) -> Bool {
+        guard let key = PetAssetLoader.normalizeExtendedAnimationKey(rawKey) else { return false }
+        return extendedFramesByAnimation[key]?.isEmpty == false
     }
 
     public func frame(for animation: PetAnimationName, index: Int) -> CGImage? {
+        frame(for: animation, preferredExtendedKey: nil, index: index).image
+    }
+
+    public func frame(
+        for animation: PetAnimationName,
+        preferredExtendedKey: String?,
+        index: Int
+    ) -> (image: CGImage?, usedExtended: Bool) {
+        if let key = PetAssetLoader.normalizeExtendedAnimationKey(preferredExtendedKey),
+           let ext = extendedFramesByAnimation[key], !ext.isEmpty {
+            let safeIndex = ((index % ext.count) + ext.count) % ext.count
+            return (ext[safeIndex], true)
+        }
         if let list = framesByAnimation[animation], !list.isEmpty {
             let safeIndex = ((index % list.count) + list.count) % list.count
-            return list[safeIndex]
+            return (list[safeIndex], false)
         }
         if let idle = framesByAnimation[.idle], !idle.isEmpty {
             let safeIndex = ((index % idle.count) + idle.count) % idle.count
-            return idle[safeIndex]
+            return (idle[safeIndex], false)
         }
-        return framesByAnimation.values.first?.first
+        return (framesByAnimation.values.first?.first, false)
     }
 
     public func durations(for animation: PetAnimationName) -> [Double] {
+        durations(for: animation, preferredExtendedKey: nil)
+    }
+
+    public func durations(for animation: PetAnimationName, preferredExtendedKey: String?) -> [Double] {
+        if let key = PetAssetLoader.normalizeExtendedAnimationKey(preferredExtendedKey),
+           let ext = extendedDurationsByAnimation[key], !ext.isEmpty {
+            return ext
+        }
         if let list = durationsByAnimation[animation], !list.isEmpty {
             return list
         }
@@ -283,15 +317,98 @@ public enum PetAssetLoader {
         return found
     }
 
+    public static let maxManifestBytes: Int = 262_144 // 256 KiB
     public static let maxFrameDimension: Int = 1024
+    public static let maxSpritesheetDimension: Int = 4096
+    public static let maxDecodedPixelBytes: Int64 = 32 * 1024 * 1024 // 32 MiB RGBA cap
+    public static let maxAnimationRowIndex: Int = 256
     public static let maxFramesPerAnimation: Int = 256
+    public static let supportedExtendedAnimationKeys: Set<String> = [
+        "thinking", "reading", "coding", "running_cmd", "searching", "compacting", "asking", "proud",
+        "handoff", "question", "reply", "dispatch", "worker_done", "collab"
+    ]
+
+    public static func normalizeExtendedAnimationKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let norm = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        guard supportedExtendedAnimationKeys.contains(norm) else { return nil }
+        return norm
+    }
+
+    private static func readBoundedNonSymlinkFile(at url: URL, maxBytes: Int) throws -> Data {
+        var lst = stat()
+        guard lstat(url.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "Asset file must be a regular non-symlink file"]
+            )
+        }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to safely open asset file"]
+            )
+        }
+        defer { close(fd) }
+
+        var fst = stat()
+        guard fstat(fd, &fst) == 0, (fst.st_mode & S_IFMT) == S_IFREG else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "Asset file descriptor is not a regular file"]
+            )
+        }
+        guard fst.st_size > 0, fst.st_size <= off_t(maxBytes) else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Asset manifest exceeds maximum allowed size (\(maxBytes) bytes)"]
+            )
+        }
+
+        let capacity = maxBytes + 1
+        var buffer = [UInt8](repeating: 0, count: capacity)
+        var totalRead = 0
+        while totalRead < capacity {
+            let remaining = capacity - totalRead
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: totalRead), remaining)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw NSError(
+                    domain: "OrcaPetStage.PetAssetLoader",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed reading asset manifest"]
+                )
+            }
+            if n == 0 { break }
+            totalRead += n
+        }
+        guard totalRead > 0, totalRead <= maxBytes else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Asset manifest exceeds maximum allowed size (\(maxBytes) bytes)"]
+            )
+        }
+        return Data(buffer[0..<totalRead])
+    }
 
     public static func loadPack(bundleURL: URL) throws -> LoadedPetPack {
         let canonicalBundle = bundleURL.resolvingSymlinksInPath().standardizedFileURL
         let bundlePrefix = canonicalBundle.path.hasSuffix("/") ? canonicalBundle.path : (canonicalBundle.path + "/")
 
         let manifestURL = canonicalBundle.appendingPathComponent("pet.json")
-        let manifestData = try Data(contentsOf: manifestURL)
+        let manifestData = try readBoundedNonSymlinkFile(at: manifestURL, maxBytes: maxManifestBytes)
         let manifest = try JSONDecoder().decode(PetManifest.self, from: manifestData)
 
         let rawSheetURL = canonicalBundle.appendingPathComponent(manifest.spritesheetPath)
@@ -301,15 +418,6 @@ public enum PetAssetLoader {
                 domain: "OrcaPetStage.PetAssetLoader",
                 code: 4,
                 userInfo: [NSLocalizedDescriptionKey: "Spritesheet path escapes pet bundle directory"]
-            )
-        }
-
-        guard let source = CGImageSourceCreateWithURL(canonicalSheetURL as CFURL, nil),
-              let sheet = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            throw NSError(
-                domain: "OrcaPetStage.PetAssetLoader",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to decode spritesheet"]
             )
         }
 
@@ -323,58 +431,134 @@ public enum PetAssetLoader {
             )
         }
 
-        let sheetBounds = CGRect(x: 0, y: 0, width: sheet.width, height: sheet.height)
+        guard let source = CGImageSourceCreateWithURL(canonicalSheetURL as CFURL, nil) else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to open spritesheet image source"]
+            )
+        }
+
+        // Check declared PNG dimensions BEFORE decoding the full bitmap into memory (anti-OOM / image bomb guard).
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let propW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let propH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to read spritesheet pixel dimensions"]
+            )
+        }
+        let (propPixels, propPixelsOverflow) = Int64(propW).multipliedReportingOverflow(by: Int64(propH))
+        let (propDecodedBytes, propBytesOverflow) = propPixels.multipliedReportingOverflow(by: 4)
+        guard propW >= 1, propW <= maxSpritesheetDimension,
+              propH >= 1, propH <= maxSpritesheetDimension,
+              !propPixelsOverflow, !propBytesOverflow,
+              propDecodedBytes <= maxDecodedPixelBytes else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Spritesheet \(propW)x\(propH) exceeds safety limit"]
+            )
+        }
+
+        guard let sheet = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to decode spritesheet"]
+            )
+        }
+
+        // Re-verify decoded image bounds against safety cap.
+        let (sheetPixels, sheetPixelsOverflow) = Int64(sheet.width).multipliedReportingOverflow(by: Int64(sheet.height))
+        let (decodedBytes, decodedBytesOverflow) = sheetPixels.multipliedReportingOverflow(by: 4)
+        guard sheet.width >= 1, sheet.width <= maxSpritesheetDimension,
+              sheet.height >= 1, sheet.height <= maxSpritesheetDimension,
+              !sheetPixelsOverflow, !decodedBytesOverflow,
+              decodedBytes <= maxDecodedPixelBytes else {
+            throw NSError(
+                domain: "OrcaPetStage.PetAssetLoader",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Spritesheet \(sheet.width)x\(sheet.height) exceeds safety limit"]
+            )
+        }
+
         let fallbackDuration = 1.0 / max(1.0, min(60.0, manifest.fps ?? 8.0))
         var framesMap: [PetAnimationName: [CGImage]] = [:]
         var durationsMap: [PetAnimationName: [Double]] = [:]
+        let baseRawNames = Set(PetAnimationName.allCases.map { $0.rawValue })
 
-        for animName in PetAnimationName.allCases {
-            guard let spec = manifest.animations[animName.rawValue],
-                  spec.row >= 0,
+        func sliceAnimation(spec: PetAnimationSpec) -> ([CGImage], [Double])? {
+            guard spec.row >= 0,
+                  spec.row < maxAnimationRowIndex,
                   spec.frames >= 1,
                   spec.frames <= maxFramesPerAnimation else {
-                continue
+                return nil
             }
+            let (originY, yOverflow) = spec.row.multipliedReportingOverflow(by: fh)
+            let (maxY, maxYOverflow) = originY.addingReportingOverflow(fh)
+            guard !yOverflow, !maxYOverflow, originY >= 0, maxY <= sheet.height else {
+                return nil
+            }
+
             var frames: [CGImage] = []
             frames.reserveCapacity(spec.frames)
             for col in 0..<spec.frames {
-                let cropRect = CGRect(
-                    x: col * fw,
-                    y: spec.row * fh,
-                    width: fw,
-                    height: fh
-                )
-                guard cropRect.minX >= 0,
-                      cropRect.minY >= 0,
-                      cropRect.maxX <= sheetBounds.maxX,
-                      cropRect.maxY <= sheetBounds.maxY else {
+                let (originX, xOverflow) = col.multipliedReportingOverflow(by: fw)
+                let (maxX, maxXOverflow) = originX.addingReportingOverflow(fw)
+                guard !xOverflow, !maxXOverflow, originX >= 0, maxX <= sheet.width else {
                     break
                 }
+                let cropRect = CGRect(x: originX, y: originY, width: fw, height: fh)
                 if let cropped = sheet.cropping(to: cropRect) {
                     frames.append(cropped)
                 }
             }
-            if !frames.isEmpty {
-                framesMap[animName] = frames
-                var durs: [Double] = []
-                durs.reserveCapacity(frames.count)
-                for idx in 0..<frames.count {
-                    if let msList = spec.frameDurationsMs, idx < msList.count, msList[idx] > 0 {
-                        durs.append(min(max(Double(msList[idx]) / 1000.0, 0.02), 10.0))
-                    } else {
-                        durs.append(fallbackDuration)
-                    }
+            guard !frames.isEmpty else { return nil }
+            var durs: [Double] = []
+            durs.reserveCapacity(frames.count)
+            for idx in 0..<frames.count {
+                if let msList = spec.frameDurationsMs, idx < msList.count, msList[idx] > 0 {
+                    durs.append(min(max(Double(msList[idx]) / 1000.0, 0.02), 10.0))
+                } else {
+                    durs.append(fallbackDuration)
                 }
-                durationsMap[animName] = durs
             }
+            return (frames, durs)
         }
 
+        for animName in PetAnimationName.allCases {
+            guard let spec = manifest.animations[animName.rawValue],
+                  let (frames, durs) = sliceAnimation(spec: spec) else {
+                continue
+            }
+            framesMap[animName] = frames
+            durationsMap[animName] = durs
+        }
+
+        // Require at least one valid base animation row before attaching optional extended rows.
         guard !framesMap.isEmpty else {
             throw NSError(
                 domain: "OrcaPetStage.PetAssetLoader",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No valid animation frames within spritesheet bounds"]
+                userInfo: [NSLocalizedDescriptionKey: "No valid base animation frames within spritesheet bounds"]
             )
+        }
+
+        // Load optional Phase-2 extended animation rows in deterministic sorted order.
+        var extendedFramesMap: [String: [CGImage]] = [:]
+        var extendedDurationsMap: [String: [Double]] = [:]
+        for rawKey in manifest.animations.keys.sorted() {
+            if baseRawNames.contains(rawKey) { continue }
+            guard let spec = manifest.animations[rawKey],
+                  let key = normalizeExtendedAnimationKey(rawKey),
+                  extendedFramesMap[key] == nil,
+                  let (frames, durs) = sliceAnimation(spec: spec) else {
+                continue
+            }
+            extendedFramesMap[key] = frames
+            extendedDurationsMap[key] = durs
         }
 
         let packId = manifest.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -389,7 +573,9 @@ public enum PetAssetLoader {
             manifest: manifest,
             sheet: sheet,
             framesByAnimation: framesMap,
-            durationsByAnimation: durationsMap
+            durationsByAnimation: durationsMap,
+            extendedFramesByAnimation: extendedFramesMap,
+            extendedDurationsByAnimation: extendedDurationsMap
         )
     }
 }

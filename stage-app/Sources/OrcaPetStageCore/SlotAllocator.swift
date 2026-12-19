@@ -193,6 +193,17 @@ public enum SlotAllocator {
         return result
     }
 
+    /// Computes horizontal X offset so an edge-peeked pet hides half its body off-edge until revealed.
+    public static func peekOffsetX(
+        edge: PeekEdge,
+        spriteWidth: Double,
+        revealed: Bool
+    ) -> Double {
+        guard edge != .none, !revealed else { return 0.0 }
+        let tuck = (spriteWidth * 0.44).rounded()
+        return edge == .left ? -tuck : tuck
+    }
+
     /// Re-clamps occupied slots after minor Orca window resize without reshuffling everyone.
     public static func reclampSlots(
         occupied: [String: Double],

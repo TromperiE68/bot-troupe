@@ -54,10 +54,14 @@ jobs:
         run: |
           bash -n scripts/*.sh
           shellcheck -S warning scripts/*.sh
+          python3 -m py_compile scripts/integrate-tools.py
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Run multi-tool hook script tests
+        run: bash scripts/test-tools.sh
 
       - name: TypeScript syntax & interface check (plugin/src)
         run: |
@@ -132,6 +136,8 @@ jobs:
             --strictNullChecks false \
             "$TMP_TS/orca-ci-shims.d.ts" \
             plugin/src/protocol.ts \
+            plugin/src/activity-classifier.ts \
+            plugin/src/handoff-detector.ts \
             plugin/src/worker.ts \
             plugin/src/panel.tsx \
             plugin/src/panel.check.ts \

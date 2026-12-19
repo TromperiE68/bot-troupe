@@ -1326,4 +1326,943 @@ struct OrcaPetStageCoreTests {
         smStandalone.handleAgentStatus(bot: "deepseek-harness", state: .working, origin: .external, sourceLabel: "deepseek-harness", now: t0 + 4.0)
         #expect(smStandalone.bots["deepseek-harness"] != nil)
     }
+
+    // MARK: - v0.4.0 Track 1 Tests
+
+    @Test("BotActivityKind fuzzy aliases cover all 8 fine-grained activities")
+    func testBotActivityKindFuzzyAliases() {
+        #expect(BotActivityKind.allCases.count == 8)
+        #expect(BotActivityKind(fuzzy: "thinking") == .thinking)
+        #expect(BotActivityKind(fuzzy: " REASONING ") == .thinking)
+        #expect(BotActivityKind(fuzzy: "subagent") == .thinking)
+        #expect(BotActivityKind(fuzzy: "delegating") == .thinking)
+
+        #expect(BotActivityKind(fuzzy: "reading") == .reading)
+        #expect(BotActivityKind(fuzzy: "grep") == .reading)
+        #expect(BotActivityKind(fuzzy: "GLOB") == .reading)
+        #expect(BotActivityKind(fuzzy: "inspect") == .reading)
+        #expect(BotActivityKind(fuzzy: "view") == .reading)
+
+        #expect(BotActivityKind(fuzzy: "coding") == .coding)
+        #expect(BotActivityKind(fuzzy: "write") == .coding)
+        #expect(BotActivityKind(fuzzy: "patch") == .coding)
+        #expect(BotActivityKind(fuzzy: "drawing") == .coding)
+
+        #expect(BotActivityKind(fuzzy: "running-cmd") == .running_cmd)
+        #expect(BotActivityKind(fuzzy: "bash") == .running_cmd)
+        #expect(BotActivityKind(fuzzy: "terminal") == .running_cmd)
+        #expect(BotActivityKind(fuzzy: "exec") == .running_cmd)
+
+        #expect(BotActivityKind(fuzzy: "searching") == .searching)
+        #expect(BotActivityKind(fuzzy: "web") == .searching)
+        #expect(BotActivityKind(fuzzy: "browse") == .searching)
+        #expect(BotActivityKind(fuzzy: "fetch") == .searching)
+
+        #expect(BotActivityKind(fuzzy: "compacting") == .compacting)
+        #expect(BotActivityKind(fuzzy: "compress") == .compacting)
+
+        #expect(BotActivityKind(fuzzy: "asking") == .asking)
+        #expect(BotActivityKind(fuzzy: "permission") == .asking)
+        #expect(BotActivityKind(fuzzy: "elicitation") == .asking)
+        #expect(BotActivityKind(fuzzy: "approval") == .asking)
+
+        #expect(BotActivityKind(fuzzy: "proud") == .proud)
+        #expect(BotActivityKind(fuzzy: "big-task") == .proud)
+        #expect(BotActivityKind(fuzzy: "victory") == .proud)
+        #expect(BotActivityKind(fuzzy: "nonexistent") == nil)
+    }
+
+    @Test("BotActivityKind.classify separates code search (reading) from web search (searching)")
+    func testBotActivityKindToolClassification() {
+        #expect(BotActivityKind.classify(toolName: "read_file") == .reading)
+        #expect(BotActivityKind.classify(toolName: "grep_search") == .reading)
+        #expect(BotActivityKind.classify(toolName: "codebase_search") == .reading)
+        #expect(BotActivityKind.classify(toolName: "search_web") == .searching)
+        #expect(BotActivityKind.classify(toolName: "WebFetch") == .searching)
+        #expect(BotActivityKind.classify(toolName: "edit_file") == .coding)
+        #expect(BotActivityKind.classify(toolName: "replace_file_content") == .coding)
+        #expect(BotActivityKind.classify(toolName: "run_command") == .running_cmd)
+        #expect(BotActivityKind.classify(toolName: "AskUserQuestion") == .asking)
+        #expect(BotActivityKind.classify(toolName: "ask_question") == .asking)
+        #expect(BotActivityKind.classify(toolName: "invoke_subagent") == .thinking)
+        #expect(BotActivityKind.classify(toolName: "compact_context") == .compacting)
+        #expect(BotActivityKind.classify(toolName: "unknown_custom_xyz") == nil)
+    }
+
+    @Test("BotInteractionKind aliases and StageInteraction summary sanitization")
+    func testInteractionKindAndSummarySanitization() {
+        #expect(BotInteractionKind.allCases.count == 6)
+        #expect(BotInteractionKind(fuzzy: "handover") == .handoff)
+        #expect(BotInteractionKind(fuzzy: "ask") == .question)
+        #expect(BotInteractionKind(fuzzy: "answer") == .reply)
+        #expect(BotInteractionKind(fuzzy: "delegate") == .dispatch)
+        #expect(BotInteractionKind(fuzzy: "done") == .worker_done)
+        #expect(BotInteractionKind(fuzzy: "collab") == .collab)
+        #expect(BotInteractionKind(fuzzy: "bogus") == nil)
+
+        let raw = "  line1\n\tline2\u{0007}\r\n   line3  "
+        #expect(StageInteraction.sanitizeSummary(raw) == "line1 line2 line3")
+
+        let long = String(repeating: "a", count: 120)
+        let truncated = StageInteraction.sanitizeSummary(long, maxLength: 80)
+        #expect(truncated.count == 80)
+        #expect(truncated.hasSuffix("…"))
+
+        let ix = StageInteraction(
+            id: "ix-1",
+            fromBot: "alpha",
+            toBot: "beta",
+            kind: .handoff,
+            summary: raw,
+            startedAt: 100.0,
+            expiresAt: 107.0,
+            source: "orca"
+        )
+        let json = ix.jsonObject()
+        #expect(json["id"] as? String == "ix-1")
+        #expect(json["from_bot"] as? String == "alpha")
+        #expect(json["to_bot"] as? String == "beta")
+        #expect(json["kind"] as? String == "handoff")
+        #expect(json["summary"] as? String == "line1 line2 line3")
+        #expect(json["started_at"] as? Double == 100.0)
+        #expect(json["expires_at"] as? Double == 107.0)
+    }
+
+    @Test("v0.4.0 StageConfig defaults, legacy Codable decode, safe HTTP keys, and privileged CrossPet key blocking")
+    func testV4ConfigSecurityAndBackwardCompat() throws {
+        let def = StageConfig.default
+        #expect(def.edgePeekEnabled == true)
+        #expect(def.hideInFullscreen == true)
+        #expect(def.optionPassthroughEnabled == true)
+        #expect(def.askingSoundEnabled == true)
+        #expect(def.doneSoundEnabled == false)
+        #expect(def.interactionEffectsEnabled == true)
+        #expect(def.crosspetBridgeEnabled == false)
+        #expect(def.crosspetStateDir == "/tmp/crosspet")
+
+        // Legacy JSON missing all new keys decodes cleanly with defaults
+        let legacyData = Data(#"{"enabled":false,"spriteScale":1.2}"#.utf8)
+        let decoded = try JSONDecoder().decode(StageConfig.self, from: legacyData)
+        #expect(decoded.enabled == false)
+        #expect(decoded.spriteScale == 1.2)
+        #expect(decoded.edgePeekEnabled == true)
+        #expect(decoded.crosspetBridgeEnabled == false)
+        #expect(decoded.crosspetStateDir == "/tmp/crosspet")
+
+        // HTTP allows all 6 safe keys in snake_case / camelCase
+        let safeRes = StageConfigPatch.fromHTTPJSONObject([
+            "edge_peek_enabled": false,
+            "hideInFullscreen": false,
+            "option_passthrough_enabled": false,
+            "askingSoundEnabled": false,
+            "done_sound_enabled": true,
+            "interactionEffectsEnabled": false
+        ], allowedPackIds: [])
+        #expect(!safeRes.hasRejections)
+        let patched = safeRes.patch.apply(to: .default)
+        #expect(patched.edgePeekEnabled == false)
+        #expect(patched.hideInFullscreen == false)
+        #expect(patched.optionPassthroughEnabled == false)
+        #expect(patched.askingSoundEnabled == false)
+        #expect(patched.doneSoundEnabled == true)
+        #expect(patched.interactionEffectsEnabled == false)
+
+        // HTTP MUST reject CrossPet privileged keys (both camelCase and snake_case)
+        let privRes = StageConfigPatch.fromHTTPJSONObject([
+            "crosspetBridgeEnabled": true,
+            "crosspet_bridge_enabled": true,
+            "crosspetStateDir": "/Users/evil/x",
+            "crosspet_state_dir": "/tmp/evil"
+        ], allowedPackIds: [])
+        #expect(privRes.hasRejections)
+        #expect(privRes.rejectedFields == [
+            "crosspetBridgeEnabled",
+            "crosspetStateDir",
+            "crosspet_bridge_enabled",
+            "crosspet_state_dir"
+        ])
+        let unchanged = privRes.patch.apply(to: .default)
+        #expect(unchanged.crosspetBridgeEnabled == false)
+        #expect(unchanged.crosspetStateDir == "/tmp/crosspet")
+
+        // Local file config allows CrossPet keys and sanitized JSON redacts user home path
+        let localCfg = StageConfigPatch.fromJSONObject([
+            "crosspet_bridge_enabled": true,
+            "crosspet_state_dir": "/Users/alice/crosspet-state"
+        ]).apply(to: .default)
+        #expect(localCfg.crosspetBridgeEnabled == true)
+        #expect(localCfg.crosspetStateDir == "/Users/alice/crosspet-state")
+        let sanitized = localCfg.jsonObject(sanitized: true)
+        #expect(sanitized["crosspet_state_dir"] as? String == "~/crosspet-state")
+        #expect(sanitized["crosspetStateDir"] as? String == "~/crosspet-state")
+    }
+
+    @Test("state=asking normalizes to waiting+asking, never dims after 20s, and survives temporary click bubble")
+    func testAskingStateNeverDimsAndSurvivesClick() {
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 100_000.0
+
+        sm.handleEvent(bot: "agent-a", state: .asking, message: "Approve deploy?", turnId: "t1", now: t0)
+        // Walk into steady waiting phase
+        for step in 1...40 {
+            sm.tick(dt: 0.1, now: t0 + Double(step) * 0.1)
+        }
+        let settled = sm.bots["agent-a"]!
+        #expect(settled.phase == .waiting)
+        #expect(settled.activity == .asking)
+        #expect(settled.bubble?.kind == .asking)
+        #expect(settled.bubble?.alpha == 1.0)
+
+        // Advance well past 20s waiting dim threshold: .asking MUST remain alpha 1.0
+        sm.tick(dt: 0.1, now: t0 + 120.0)
+        #expect(sm.bots["agent-a"]?.bubble?.kind == .asking)
+        #expect(sm.bots["agent-a"]?.bubble?.alpha == 1.0)
+
+        // Click temporarily replaces bubble, then restores .asking reminder intact
+        let clickRes = sm.handlePetClicked(botId: "agent-a", now: t0 + 121.0)
+        #expect(clickRes?.visualTriggered == true)
+        #expect(sm.bots["agent-a"]?.bubble?.source == "pet-click")
+        sm.tick(dt: 0.1, now: t0 + 126.0)
+        #expect(sm.bots["agent-a"]?.bubble?.kind == .asking)
+        #expect(sm.bots["agent-a"]?.bubble?.text == "Approve deploy?")
+        #expect(sm.bots["agent-a"]?.bubble?.alpha == 1.0)
+    }
+
+    @Test("toolCallsInTurn increments per turn, resets on new turn/done/failed, and >=8 tools promotes done to proud for >=5s")
+    func testBigTaskToolCountAndProudPromotion() {
+        var cfg = StageConfig.default
+        cfg.bubbleDurationSec = 3.0 // shorter than proudHoldSec (5.0)
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 110_000.0
+
+        // 7 tools: ordinary done
+        sm.handleEvent(bot: "builder", state: .working, toolName: "read_file", turnId: "t1", now: t0)
+        #expect(sm.bots["builder"]?.activity == .reading)
+        #expect(sm.bots["builder"]?.toolCallsInTurn == 1)
+        for i in 2...7 {
+            sm.handleEvent(bot: "builder", state: .working, toolName: "edit_file", turnId: "t1", now: t0 + Double(i) * 0.2)
+        }
+        #expect(sm.bots["builder"]?.activity == .coding)
+        #expect(sm.bots["builder"]?.toolCallsInTurn == 7)
+        sm.handleEvent(bot: "builder", state: .done, turnId: "t1", now: t0 + 3.0)
+        #expect(sm.bots["builder"]?.activity != .proud)
+        #expect(sm.bots["builder"]?.toolCallsInTurn == 0)
+
+        // New turn with 8 tools -> proud
+        for i in 1...8 {
+            sm.handleEvent(bot: "builder", state: .working, toolName: "run_command", turnId: "t2", now: t0 + 10.0 + Double(i) * 0.1)
+        }
+        // Walk builder into steady working position before finishing
+        for step in 1...30 {
+            sm.tick(dt: 0.1, now: t0 + 11.0 + Double(step) * 0.02)
+        }
+        #expect(sm.bots["builder"]?.toolCallsInTurn == 8)
+        #expect(sm.bots["builder"]?.activity == .running_cmd)
+        sm.handleEvent(bot: "builder", state: .done, turnId: "t2", now: t0 + 12.0)
+        #expect(sm.bots["builder"]?.phase == .reviewing)
+        #expect(sm.bots["builder"]?.activity == .proud)
+        #expect(sm.bots["builder"]?.toolCallsInTurn == 0)
+        // Still proud & reviewing at +3.5s (even though bubbleDurationSec is 3.0)
+        sm.tick(dt: 0.1, now: t0 + 15.5)
+        #expect(sm.bots["builder"]?.phase == .reviewing)
+        #expect(sm.bots["builder"]?.activity == .proud)
+        // Done after 5s proud hold
+        sm.tick(dt: 0.1, now: t0 + 17.5)
+        #expect(sm.bots["builder"]?.phase != .reviewing)
+
+        // Failure with >=8 tools MUST NOT promote to proud
+        sm.handleEvent(bot: "builder", state: .working, toolCount: 10, turnId: "t3", now: t0 + 25.0)
+        sm.handleEvent(bot: "builder", state: .done, outcome: "failure", turnId: "t3", now: t0 + 26.0)
+        #expect(sm.bots["builder"]?.activity == nil)
+        #expect(sm.bots["builder"]?.toolCallsInTurn == 0)
+        #expect(sm.bots["builder"]?.phase == .failed || sm.bots["builder"]?.phase == .entering(next: .failed))
+
+        // External explicit bigTask=true triggers proud directly
+        sm.handleEvent(bot: "codex-ext", state: .done, origin: .external, bigTask: true, now: t0 + 30.0)
+        #expect(sm.bots["codex-ext"]?.activity == .proud)
+    }
+
+    @Test("Sound alerts deduplicate asking per turn, honor asyncAskTs 5s window, and gate done on doneSoundEnabled")
+    func testSoundAlertDeduplicationAndAsyncAskWindow() {
+        var cfg = StageConfig.default
+        cfg.askingSoundEnabled = true
+        cfg.doneSoundEnabled = false
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 120_000.0
+
+        // Repeated asking heartbeats on same turn produce only one alert
+        sm.handleEvent(bot: "alpha", state: .asking, turnId: "t1", now: t0)
+        sm.handleEvent(bot: "alpha", state: .asking, turnId: "t1", now: t0 + 1.0)
+        let first = sm.drainSoundAlerts()
+        #expect(first.count == 1)
+        #expect(first[0].kind == .asking)
+        #expect(sm.drainSoundAlerts().isEmpty)
+
+        // Stale asyncAskTs (> 5s old) does not fire asking sound
+        sm.handleEvent(bot: "beta", state: .working, asyncAskTs: t0 - 12.0, now: t0 + 2.0)
+        #expect(sm.drainSoundAlerts().isEmpty)
+
+        // Fresh asyncAskTs (within 5s window) fires once and dedupes
+        sm.handleEvent(bot: "beta", state: .working, asyncAskTs: t0 + 1.0, now: t0 + 3.0)
+        sm.handleEvent(bot: "beta", state: .working, asyncAskTs: t0 + 1.0, now: t0 + 3.5)
+        let asyncAlerts = sm.drainSoundAlerts()
+        #expect(asyncAlerts.count == 1)
+        #expect(asyncAlerts[0].kind == .asking)
+
+        // doneSoundEnabled=false suppresses done alert
+        sm.handleEvent(bot: "beta", state: .done, turnId: "tb1", now: t0 + 4.0)
+        #expect(sm.drainSoundAlerts().isEmpty)
+
+        // doneSoundEnabled=true emits done alert once
+        cfg.doneSoundEnabled = true
+        sm.updateConfig(cfg, now: t0 + 5.0)
+        sm.handleEvent(bot: "beta", state: .working, turnId: "tb2", now: t0 + 6.0)
+        sm.handleEvent(bot: "beta", state: .done, turnId: "tb2", now: t0 + 7.0)
+        let doneAlerts = sm.drainSoundAlerts()
+        #expect(doneAlerts.count == 1)
+        #expect(doneAlerts[0].kind == .done)
+    }
+
+    @Test("handleInteraction rejects self/empty IDs and respects interactionEffectsEnabled")
+    func testInteractionValidationAndToggle() {
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 130_000.0
+        #expect(sm.handleInteraction(fromBot: "alpha", toBot: "alpha", kind: .handoff, now: t0) == nil)
+        #expect(sm.handleInteraction(fromBot: "", toBot: "beta", kind: .handoff, now: t0) == nil)
+        #expect(sm.handleInteraction(fromBot: "alpha", toBot: "none", kind: .handoff, now: t0) == nil)
+
+        var cfg = StageConfig.default
+        cfg.interactionEffectsEnabled = false
+        sm.updateConfig(cfg, now: t0)
+        #expect(sm.handleInteraction(fromBot: "alpha", toBot: "beta", kind: .handoff, now: t0) == nil)
+        #expect(sm.activeInteractions(now: t0).isEmpty)
+    }
+
+    @Test("handleInteraction summons pair, brings them closer facing each other, replies at 1.2s, and cleans up on expiry")
+    func testInteractionChoreographyReplyAndExpiry() {
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 140_000.0
+
+        let ix = sm.handleInteraction(
+            fromBot: "planner",
+            toBot: "builder",
+            kind: .handoff,
+            summary: "Hand off check\nscript",
+            durationSec: 7.0,
+            summon: true,
+            now: t0
+        )
+        #expect(ix != nil)
+        #expect(ix?.summary == "Hand off check script")
+        #expect(sm.bots["planner"] != nil)
+        #expect(sm.bots["builder"] != nil)
+
+        let from = sm.bots["planner"]!
+        let to = sm.bots["builder"]!
+        #expect(abs(from.targetX - to.targetX) <= StageStateMachine.maxInteractionPairSpacingPt + 1.0)
+        #expect(from.facingOverride != nil && to.facingOverride != nil)
+        #expect(from.facingOverride != to.facingOverride)
+        #expect(from.activeInteractionId == ix?.id)
+        #expect(to.activeInteractionId == ix?.id)
+        #expect(from.bubble?.kind == .interaction)
+        #expect(from.bubble?.text == "Hand off check script")
+        #expect(to.bubble == nil)
+
+        // Before 1.2s: no reply bubble yet
+        sm.tick(dt: 0.1, now: t0 + 0.8)
+        #expect(sm.bots["builder"]?.bubble == nil)
+
+        // At 1.3s: restrained reply bubble appears on toBot
+        sm.tick(dt: 0.1, now: t0 + 1.3)
+        #expect(sm.bots["builder"]?.bubble?.kind == .interaction)
+        #expect(sm.bots["builder"]?.bubble?.text.isEmpty == false)
+
+        // Active interaction list reflects link
+        #expect(sm.activeInteractions(now: t0 + 2.0).count == 1)
+
+        // After 7s expiry: activeInteractionId and facingOverride cleared cleanly
+        sm.tick(dt: 0.1, now: t0 + 7.2)
+        #expect(sm.activeInteractions(now: t0 + 7.2).isEmpty)
+        #expect(sm.bots["planner"]?.activeInteractionId == nil)
+        #expect(sm.bots["planner"]?.facingOverride == nil)
+        #expect(sm.bots["builder"]?.activeInteractionId == nil)
+        #expect(sm.bots["builder"]?.facingOverride == nil)
+    }
+
+    @Test("handleInteraction reply bubble never overwrites toBot protected asking bubble")
+    func testInteractionDoesNotClobberAskingBubble() {
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 145_000.0
+
+        sm.handleEvent(bot: "reviewer", state: .asking, message: "Need approval", now: t0)
+        for step in 1...30 {
+            sm.tick(dt: 0.1, now: t0 + Double(step) * 0.1)
+        }
+        _ = sm.handleInteraction(fromBot: "planner", toBot: "reviewer", kind: .question, summary: "Status?", now: t0 + 3.0)
+        sm.tick(dt: 0.1, now: t0 + 4.5)
+        #expect(sm.bots["reviewer"]?.bubble?.kind == .asking)
+        #expect(sm.bots["reviewer"]?.bubble?.text == "Need approval")
+    }
+
+    @Test("Multi-bot concurrent soft inference triggers collab without fake text and enforces 120s/300s cooldowns")
+    func testInferredCollabAndCooldowns() {
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 150_000.0
+
+        sm.handleEvent(bot: "alpha", state: .working, now: t0)
+        sm.handleEvent(bot: "alpha", state: .done, now: t0 + 2.0)
+        // Bot B starts within 4s -> inferred collab
+        sm.handleEvent(bot: "beta", state: .working, now: t0 + 3.5)
+
+        let active = sm.activeInteractions(now: t0 + 3.6)
+        #expect(active.count == 1)
+        #expect(active[0].kind == .collab)
+        #expect(active[0].summary == "")
+        #expect(sm.bots["beta"]?.bubble == nil)
+
+        // Wait past global 120s cooldown but inside 300s pair cooldown: same pair MUST NOT re-trigger
+        sm.handleEvent(bot: "alpha", state: .working, now: t0 + 130.0)
+        sm.handleEvent(bot: "alpha", state: .done, now: t0 + 131.0)
+        sm.handleEvent(bot: "beta", state: .working, now: t0 + 132.0)
+        #expect(sm.activeInteractions(now: t0 + 132.1).isEmpty)
+
+        // Different pair after 120s global cooldown triggers cleanly
+        sm.handleEvent(bot: "gamma", state: .working, now: t0 + 135.0)
+        sm.handleEvent(bot: "gamma", state: .done, now: t0 + 136.0)
+        sm.handleEvent(bot: "delta", state: .working, now: t0 + 137.0)
+        #expect(sm.activeInteractions(now: t0 + 137.1).count == 1)
+        #expect(sm.activeInteractions(now: t0 + 137.1)[0].fromBot == "gamma")
+        #expect(sm.activeInteractions(now: t0 + 137.1)[0].toBot == "delta")
+
+        // Immediately within 120s global cooldown: new pair MUST NOT trigger
+        sm.handleEvent(bot: "echo", state: .working, now: t0 + 160.0)
+        sm.handleEvent(bot: "echo", state: .done, now: t0 + 161.0)
+        sm.handleEvent(bot: "foxtrot", state: .working, now: t0 + 162.0)
+        #expect(sm.activeInteractions(now: t0 + 162.1).isEmpty)
+    }
+
+    @Test("Edge-peek persists in PetStateStore, reveals after 0.15s hover, hides after 0.3s, auto-reveals on work and auto-hides 10s after done")
+    func testEdgePeekStateMachineAndPersistence() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("orca-pet-peek-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stateURL = dir.appendingPathComponent("state.json")
+        // Verify legacy state.json lacking peekEdges loads cleanly
+        try Data(#"{"placements":{},"hiddenBots":[]}"#.utf8).write(to: stateURL)
+        let store = PetStateStore(fileURL: stateURL)
+        #expect(store.load().peekEdges.isEmpty)
+
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = true
+        let botsDir = dir.appendingPathComponent("bots")
+        let botDir = botsDir.appendingPathComponent("peeker")
+        try FileManager.default.createDirectory(at: botDir, withIntermediateDirectories: true)
+        try Data(#"{"name":"Peeker"}"#.utf8).write(to: botDir.appendingPathComponent("bot.json"))
+        let reg = BotRegistry(botsDirectory: botsDir, scanImmediately: true)
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: reg, stateStore: store)
+        let t0 = 160_000.0
+        sm.setPeekEdge(botId: "peeker", edge: .right, now: t0)
+        #expect(sm.bots["peeker"]?.peekEdge == .right)
+        #expect(sm.bots["peeker"]?.peekRevealed == false)
+        #expect(store.load().peekEdges["peeker"] == .right)
+
+        // Hover < 0.15s does not reveal yet; >= 0.15s reveals
+        sm.setPeekHovered(botId: "peeker", hovered: true, now: t0 + 1.0)
+        sm.tick(dt: 0.05, now: t0 + 1.1)
+        #expect(sm.bots["peeker"]?.peekRevealed == false)
+        sm.tick(dt: 0.05, now: t0 + 1.16)
+        #expect(sm.bots["peeker"]?.peekRevealed == true)
+
+        // Leave < 0.30s stays revealed; >= 0.30s tucks back
+        sm.setPeekHovered(botId: "peeker", hovered: false, now: t0 + 2.0)
+        sm.tick(dt: 0.05, now: t0 + 2.2)
+        #expect(sm.bots["peeker"]?.peekRevealed == true)
+        sm.tick(dt: 0.05, now: t0 + 2.35)
+        #expect(sm.bots["peeker"]?.peekRevealed == false)
+
+        // Incoming work auto-reveals immediately; done auto-tucks after 10s
+        sm.handleEvent(bot: "peeker", state: .working, now: t0 + 5.0)
+        #expect(sm.bots["peeker"]?.peekRevealed == true)
+        sm.handleEvent(bot: "peeker", state: .done, now: t0 + 6.0)
+        sm.tick(dt: 0.1, now: t0 + 14.0)
+        #expect(sm.bots["peeker"]?.peekRevealed == true)
+        sm.tick(dt: 0.1, now: t0 + 16.2)
+        #expect(sm.bots["peeker"]?.peekRevealed == false)
+
+        // Reload restores persisted peekEdge
+        let smReload = StageStateMachine(config: cfg, stageWidth: 1280, registry: reg, stateStore: store)
+        #expect(smReload.bots["peeker"]?.peekEdge == .right)
+    }
+
+    @Test("SlotAllocator.peekOffsetX tucks left/right and returns 0 when revealed or unpeeked")
+    func testSlotAllocatorPeekOffset() {
+        #expect(SlotAllocator.peekOffsetX(edge: .none, spriteWidth: 100, revealed: false) == 0.0)
+        #expect(SlotAllocator.peekOffsetX(edge: .left, spriteWidth: 100, revealed: true) == 0.0)
+        #expect(SlotAllocator.peekOffsetX(edge: .left, spriteWidth: 100, revealed: false) < 0.0)
+        #expect(SlotAllocator.peekOffsetX(edge: .right, spriteWidth: 100, revealed: false) > 0.0)
+    }
+
+    @Test("OptionPassthroughGate latches while Option alone is held and exits on release or drag")
+    func testOptionPassthroughGate() {
+        // Not hovering: pressing Option alone must NOT activate
+        #expect(OptionPassthroughGate.nextState(yielding: false, over: false, optionOnly: true, dragging: false) == false)
+        // Hovering + Option alone activates
+        #expect(OptionPassthroughGate.nextState(yielding: false, over: true, optionOnly: true, dragging: false) == true)
+        // Latch stays true even if cursor slides off pet while Option remains held
+        #expect(OptionPassthroughGate.nextState(yielding: true, over: false, optionOnly: true, dragging: false) == true)
+        // Release or extra modifier exits
+        #expect(OptionPassthroughGate.nextState(yielding: true, over: true, optionOnly: false, dragging: false) == false)
+        // Dragging cancels/blocks passthrough
+        #expect(OptionPassthroughGate.nextState(yielding: true, over: true, optionOnly: true, dragging: true) == false)
+        #expect(OptionPassthroughGate.nextState(yielding: false, over: true, optionOnly: true, dragging: true) == false)
+    }
+
+    @Test("WindowTrackerCore.isFullscreenOccluded handles notch tolerance, maximized windows, and AI host exemptions")
+    func testFullscreenOcclusionDetection() {
+        let nonNotch = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let nonNotchVisible = CGRect(x: 0, y: 44, width: 1440, height: 831)
+        // Maximized above visible Dock is NOT fullscreen
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: nonNotchVisible,
+            frontBundleId: "com.apple.Safari",
+            screenFrame: nonNotch,
+            screenVisibleFrame: nonNotchVisible
+        ) == false)
+        // Fullscreen video covers entire display
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: nonNotch,
+            frontBundleId: "com.apple.Safari",
+            screenFrame: nonNotch,
+            screenVisibleFrame: nonNotch
+        ) == true)
+        // Allowed AI hosts are exempt even when fullscreen
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: nonNotch,
+            frontBundleId: "com.stablyai.orca",
+            screenFrame: nonNotch,
+            screenVisibleFrame: nonNotch
+        ) == false)
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: nonNotch,
+            frontBundleId: "com.todesktop.230313mzl4w4u92",
+            screenFrame: nonNotch,
+            screenVisibleFrame: nonNotch
+        ) == false)
+
+        // Notched MacBook display
+        let notched = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let notchedAutoHiddenDockVisible = CGRect(x: 0, y: 0, width: 1512, height: 944)
+        // Ordinary maximized window with auto-hidden Dock (menu bar still visible -> visibleFrame.maxY == 944)
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: notchedAutoHiddenDockVisible,
+            frontBundleId: "com.apple.Safari",
+            screenFrame: notched,
+            screenVisibleFrame: notchedAutoHiddenDockVisible,
+            safeAreaTop: 38.0
+        ) == false)
+        // Native fullscreen sitting beneath notch (menu bar collapsed -> visibleFrame.maxY == 982)
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: CGRect(x: 0, y: 0, width: 1512, height: 944),
+            frontBundleId: "com.apple.Safari",
+            screenFrame: notched,
+            screenVisibleFrame: notched,
+            safeAreaTop: 38.0
+        ) == true)
+        // dockHasFullOverlay forces true for non-host, false for AI host
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: nil,
+            frontBundleId: "com.apple.QuickTimePlayerX",
+            screenFrame: notched,
+            screenVisibleFrame: notchedAutoHiddenDockVisible,
+            dockHasFullOverlay: true
+        ) == true)
+        #expect(WindowTrackerCore.isFullscreenOccluded(
+            frontWindowBounds: nil,
+            frontBundleId: "com.google.antigravity",
+            screenFrame: notched,
+            screenVisibleFrame: notchedAutoHiddenDockVisible,
+            dockHasFullOverlay: true
+        ) == false)
+    }
+
+    @Test("WindowTrackerCore.detectEdgePeek snaps outer edges and ignores seams shared with adjacent displays")
+    func testMultiDisplayEdgePeekDetection() {
+        let leftScreen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let rightScreen = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+        let both = [leftScreen, rightScreen]
+
+        // Outer left edge of left screen snaps left
+        #expect(WindowTrackerCore.detectEdgePeek(
+            petFrame: CGRect(x: 4, y: 120, width: 96, height: 104),
+            visibleFrame: leftScreen,
+            adjacentScreenFrames: both
+        ) == .left)
+
+        // Shared seam between leftScreen.maxX and rightScreen.minX MUST NOT snap
+        #expect(WindowTrackerCore.detectEdgePeek(
+            petFrame: CGRect(x: 1340, y: 120, width: 96, height: 104),
+            visibleFrame: leftScreen,
+            adjacentScreenFrames: both
+        ) == .none)
+        #expect(WindowTrackerCore.detectEdgePeek(
+            petFrame: CGRect(x: 1446, y: 120, width: 96, height: 104),
+            visibleFrame: rightScreen,
+            adjacentScreenFrames: both
+        ) == .none)
+
+        // Outer right edge of right screen snaps right
+        #expect(WindowTrackerCore.detectEdgePeek(
+            petFrame: CGRect(x: 2780, y: 120, width: 96, height: 104),
+            visibleFrame: rightScreen,
+            adjacentScreenFrames: both
+        ) == .right)
+
+        // Middle of screen returns .none
+        #expect(WindowTrackerCore.detectEdgePeek(
+            petFrame: CGRect(x: 600, y: 120, width: 96, height: 104),
+            visibleFrame: leftScreen,
+            adjacentScreenFrames: both
+        ) == .none)
+    }
+
+    @Test("WindowTrackerCore expanded host presets include Cursor and Antigravity alongside existing 4 hosts")
+    func testExpandedHostPresets() {
+        #expect(WindowTrackerCore.defaultHostPresets.count >= 6)
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.stablyai.orca", appName: "Orca")?.id == "orca")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.openai.codex", appName: "Codex")?.id == "codex")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.anthropic.claudefordesktop", appName: "Claude")?.id == "claude")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.deepseek.dsh", appName: "DeepSeek Harness")?.id == "deepseek-harness")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.todesktop.230313mzl4w4u92", appName: "Cursor")?.id == "cursor")
+        #expect(WindowTrackerCore.matchHostApp(bundleId: "com.google.antigravity", appName: "Antigravity")?.id == "antigravity")
+    }
+
+    @Test("CrossPetBridgeCore parses <char>-state.json and <char>@<client>-state.json, maps poses, and rejects stale ts")
+    func testCrossPetBridgeParsing() {
+        let now = 1_730_000_000.0
+        let codingJSON = Data("""
+        {"pose":"coding","tool":"edit_file","ts":\(now - 2.0),"async_ask_ts":\(now - 1.0),"message":"Patching"}
+        """.utf8)
+        let ev1 = CrossPetBridgeCore.parseStateJSON(data: codingJSON, fileName: "fox-state.json", now: now)
+        #expect(ev1 != nil)
+        #expect(ev1?.botId == "fox")
+        #expect(ev1?.character == "fox")
+        #expect(ev1?.client == nil)
+        #expect(ev1?.sourceLabel == "crosspet")
+        #expect(ev1?.state == .working)
+        #expect(ev1?.activity == .coding)
+        #expect(ev1?.toolName == "edit_file")
+        #expect(ev1?.asyncAskTs == now - 1.0)
+        #expect(ev1?.message == "Patching")
+
+        // @client filename and millisecond timestamp
+        let askJSON = Data("""
+        {"pose":"asking","ts":\(Int((now - 3.0) * 1000.0)),"tool":"AskUserQuestion"}
+        """.utf8)
+        let ev2 = CrossPetBridgeCore.parseStateJSON(data: askJSON, fileName: "owl@codex-state.json", now: now)
+        #expect(ev2?.botId == "owl-codex")
+        #expect(ev2?.client == "codex")
+        #expect(ev2?.sourceLabel == "crosspet:codex")
+        #expect(ev2?.state == .waiting)
+        #expect(ev2?.activity == .asking)
+
+        // Proud pose maps to done + proud
+        let proudJSON = Data("""
+        {"pose":"proud","ts":\(now - 1.0)}
+        """.utf8)
+        let ev3 = CrossPetBridgeCore.parseStateJSON(data: proudJSON, fileName: "cat-state.json", now: now)
+        #expect(ev3?.state == .done)
+        #expect(ev3?.activity == .proud)
+
+        // Stale ts (> 30s) is rejected
+        let staleJSON = Data("""
+        {"pose":"coding","ts":\(now - 45.0)}
+        """.utf8)
+        #expect(CrossPetBridgeCore.parseStateJSON(data: staleJSON, fileName: "fox-state.json", now: now) == nil)
+    }
+
+    @Test("CrossPetBridgeCore.scanDirectory rejects symlink dir, symlink file, oversized file, and stale mtime")
+    func testCrossPetBridgeSecurityGuards() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("crosspet-sec-\(UUID().uuidString)")
+        let realDir = root.appendingPathComponent("real")
+        let linkDir = root.appendingPathComponent("link")
+        try fm.createDirectory(at: realDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try fm.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+        let now = Date().timeIntervalSince1970
+
+        // Valid fresh file
+        let validURL = realDir.appendingPathComponent("mint-state.json")
+        try Data("""
+        {"pose":"reading","tool":"grep_search","ts":\(now - 1.0)}
+        """.utf8).write(to: validURL)
+
+        // Symlinked state file (MUST be rejected)
+        let externalTarget = root.appendingPathComponent("outside.json")
+        try Data("""
+        {"pose":"coding","ts":\(now - 1.0)}
+        """.utf8).write(to: externalTarget)
+        try fm.createSymbolicLink(at: realDir.appendingPathComponent("sym-state.json"), withDestinationURL: externalTarget)
+
+        // Oversized file > 65536 bytes (MUST be rejected)
+        let padding = String(repeating: "x", count: 70_000)
+        try Data("""
+        {"pose":"coding","ts":\(now - 1.0),"message":"\(padding)"}
+        """.utf8).write(to: realDir.appendingPathComponent("big-state.json"))
+
+        // Stale mtime > 600s (MUST be rejected even if internal ts looks fresh)
+        let staleURL = realDir.appendingPathComponent("old-state.json")
+        try Data("""
+        {"pose":"coding","ts":\(now - 1.0)}
+        """.utf8).write(to: staleURL)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: now - 700.0)], ofItemAtPath: staleURL.path)
+
+        // Symlinked directory itself MUST return empty
+        #expect(CrossPetBridgeCore.scanDirectory(at: linkDir.path, now: now).isEmpty)
+
+        // Real directory MUST return only the single valid regular fresh file
+        let results = CrossPetBridgeCore.scanDirectory(at: realDir.path, now: now)
+        #expect(results.count == 1)
+        #expect(results[0].botId == "mint")
+        #expect(results[0].activity == .reading)
+    }
+
+    @Test("StageBotState.jsonObject exposes contract v0.4.0 fields and needsHighRefreshRate covers asking/interaction/peek")
+    func testStateJSONFieldsAndHighRefreshRate() {
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 170_000.0
+
+        sm.handleEvent(bot: "worker", state: .working, activity: .coding, hostApp: "Orca", turnId: "t1", now: t0)
+        let botJson = sm.bots["worker"]!.jsonObject()
+        #expect(botJson["activity"] as? String == "coding")
+        #expect(botJson["tool_count"] as? Int == 0)
+        #expect(botJson["facing"] as? String == "right" || botJson["facing"] as? String == "left")
+        #expect(botJson["peek_edge"] as? String == "none")
+        #expect(botJson["host_app"] as? String == "orca")
+
+        // Settle into asking -> sustained .asking MUST NOT lock 60fps (low-power timer handles calm breathing/badge).
+        sm.handleEvent(bot: "worker", state: .asking, turnId: "t1", now: t0 + 1.0)
+        for step in 1...40 {
+            sm.tick(dt: 0.1, now: t0 + 1.0 + Double(step) * 0.1)
+        }
+        #expect(sm.needsHighRefreshRate(now: t0 + 6.0) == false)
+
+        // Settle into idle interaction -> needsHighRefreshRate true during interaction, false after expiry
+        sm.handleEvent(bot: "worker", state: .done, turnId: "t1", now: t0 + 10.0)
+        sm.tick(dt: 0.1, now: t0 + 20.0)
+        _ = sm.handleInteraction(fromBot: "a", toBot: "b", kind: .handoff, durationSec: 4.0, now: t0 + 25.0)
+        #expect(sm.needsHighRefreshRate(now: t0 + 26.0) == true)
+        sm.tick(dt: 0.1, now: t0 + 30.0)
+        #expect(sm.activeInteractions(now: t0 + 30.0).isEmpty)
+
+        // Pending peek hover keeps high refresh active
+        sm.setPeekEdge(botId: "a", edge: .left, now: t0 + 31.0)
+        sm.setPeekHovered(botId: "a", hovered: true, now: t0 + 31.1)
+        #expect(sm.needsHighRefreshRate(now: t0 + 31.15) == true)
+        sm.tick(dt: 0.05, now: t0 + 31.3)
+        #expect(sm.bots["a"]?.peekRevealed == true)
+    }
+
+    @Test("All 6 defaultHostPresets and StatusMessageBank handle asking and interaction kinds")
+    func testStatusMessagesAndAskingSerialization() {
+        let bank = StatusMessageBank.empty
+        let zhAsking = bank.message(for: .asking, botId: "b1", language: .zh)
+        let enAsking = bank.message(for: .asking, botId: "b1", language: .en)
+        let zhIx = bank.message(for: .interaction, botId: "b1", language: .zh)
+        let enIx = bank.message(for: .interaction, botId: "b1", language: .en)
+        #expect(!zhAsking.isEmpty && !enAsking.isEmpty)
+        #expect(!zhIx.isEmpty && !enIx.isEmpty)
+    }
+
+    @Test("PetAssetLoader supports 128x128 Phase-2 sprites, optional extended animation rows, and keeps legacy 9-row fallback")
+    func testPetAssetLoaderExtendedAnimationsAndHighResCap() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let bundle = tmp.appendingPathComponent("phase2.codex-pet", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+
+        // Create a 256x256 sheet (2x2 grid of 128x128 frames): row 0 = idle, row 1 = coding (optional extended row)
+        let width = 256
+        let height = 256
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(CGColor(srgbRed: 0.2, green: 0.5, blue: 0.9, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let img = ctx.makeImage()!
+        let sheetURL = bundle.appendingPathComponent("sheet.png")
+        let dest = CGImageDestinationCreateWithURL(sheetURL as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, img, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let manifest: [String: Any] = [
+            "id": "phase2-pack",
+            "displayName": "Phase 2 Pack",
+            "spritesheetPath": "sheet.png",
+            "frame": ["width": 128, "height": 128],
+            "fps": 6,
+            "animations": [
+                "idle": ["row": 0, "frames": 2],
+                "coding": ["row": 1, "frames": 2, "frameDurationsMs": [140, 160]]
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: bundle.appendingPathComponent("pet.json"))
+
+        let pack = try PetAssetLoader.loadPack(bundleURL: bundle)
+        #expect(pack.hasExtendedAnimation("coding") == true)
+        #expect(pack.hasExtendedAnimation("thinking") == false)
+        let extFrame = pack.frame(for: .running, preferredExtendedKey: "coding", index: 0)
+        #expect(extFrame.usedExtended == true)
+        #expect(extFrame.image?.width == 128 && extFrame.image?.height == 128)
+        #expect(pack.durations(for: .running, preferredExtendedKey: "coding") == [0.14, 0.16])
+
+        // Absent extended row falls back seamlessly to base animation
+        let fallbackFrame = pack.frame(for: .idle, preferredExtendedKey: "thinking", index: 0)
+        #expect(fallbackFrame.usedExtended == false)
+        #expect(fallbackFrame.image != nil)
+
+        // Legacy PetContextMenuModel adds Unpeek only when isPeeked == true
+        let unpeekedMenu = PetContextMenuModel.buildItems(botId: "a", isAnchored: false, language: .zh, isPeeked: false)
+        #expect(!unpeekedMenu.contains { if case .action(_, .unpeek) = $0 { return true }; return false })
+        let peekedMenu = PetContextMenuModel.buildItems(botId: "a", isAnchored: false, language: .zh, isPeeked: true)
+        #expect(peekedMenu.contains { if case .action("取消贴边", .unpeek(botId: "a")) = $0 { return true }; return false })
+    }
+
+    // MARK: - Audit P0/P1 Regression Tests
+
+    @Test("PetAssetLoader rejects oversized/symlinked pet.json, pre-decode oversized PNG, extended-only packs, and row >= 256")
+    func testPetAssetLoaderAuditHardening() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        // Helper to write a tiny valid PNG
+        func writePNG(width: Int, height: Int, to url: URL) throws {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            let img = ctx.makeImage()!
+            let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, img, nil)
+            #expect(CGImageDestinationFinalize(dest))
+        }
+
+        // 1) Oversized pet.json (> 256 KB) must throw
+        let bigManifestDir = tmp.appendingPathComponent("big-manifest", isDirectory: true)
+        try fm.createDirectory(at: bigManifestDir, withIntermediateDirectories: true)
+        let pad = String(repeating: "a", count: PetAssetLoader.maxManifestBytes + 1024)
+        try Data("{\"id\":\"x\",\"displayName\":\"\(pad)\",\"spritesheetPath\":\"s.png\",\"frame\":{\"width\":16,\"height\":16},\"animations\":{\"idle\":{\"row\":0,\"frames\":1}}}".utf8)
+            .write(to: bigManifestDir.appendingPathComponent("pet.json"))
+        #expect(throws: Error.self) { _ = try PetAssetLoader.loadPack(bundleURL: bigManifestDir) }
+
+        // 2) Symlinked pet.json must throw
+        let symManifestDir = tmp.appendingPathComponent("sym-manifest", isDirectory: true)
+        try fm.createDirectory(at: symManifestDir, withIntermediateDirectories: true)
+        let outsideJson = tmp.appendingPathComponent("outside.json")
+        try Data(#"{"id":"s","displayName":"S","spritesheetPath":"s.png","frame":{"width":16,"height":16},"animations":{"idle":{"row":0,"frames":1}}}"#.utf8)
+            .write(to: outsideJson)
+        try fm.createSymbolicLink(at: symManifestDir.appendingPathComponent("pet.json"), withDestinationURL: outsideJson)
+        #expect(throws: Error.self) { _ = try PetAssetLoader.loadPack(bundleURL: symManifestDir) }
+
+        // 3) Pre-decode oversized PNG (> 4096 width) must throw
+        let hugePngDir = tmp.appendingPathComponent("huge-png", isDirectory: true)
+        try fm.createDirectory(at: hugePngDir, withIntermediateDirectories: true)
+        try writePNG(width: 4097, height: 16, to: hugePngDir.appendingPathComponent("s.png"))
+        try Data(#"{"id":"h","displayName":"H","spritesheetPath":"s.png","frame":{"width":16,"height":16},"animations":{"idle":{"row":0,"frames":1}}}"#.utf8)
+            .write(to: hugePngDir.appendingPathComponent("pet.json"))
+        #expect(throws: Error.self) { _ = try PetAssetLoader.loadPack(bundleURL: hugePngDir) }
+
+        // 4) Extended-only manifest with zero valid base rows must throw
+        let extOnlyDir = tmp.appendingPathComponent("ext-only", isDirectory: true)
+        try fm.createDirectory(at: extOnlyDir, withIntermediateDirectories: true)
+        try writePNG(width: 32, height: 32, to: extOnlyDir.appendingPathComponent("s.png"))
+        try Data(#"{"id":"e","displayName":"E","spritesheetPath":"s.png","frame":{"width":16,"height":16},"animations":{"coding":{"row":0,"frames":1}}}"#.utf8)
+            .write(to: extOnlyDir.appendingPathComponent("pet.json"))
+        #expect(throws: Error.self) { _ = try PetAssetLoader.loadPack(bundleURL: extOnlyDir) }
+
+        // 5) Out-of-bounds row >= 256 is skipped cleanly while base row succeeds
+        let rowOobDir = tmp.appendingPathComponent("row-oob", isDirectory: true)
+        try fm.createDirectory(at: rowOobDir, withIntermediateDirectories: true)
+        try writePNG(width: 32, height: 32, to: rowOobDir.appendingPathComponent("s.png"))
+        try Data(#"{"id":"r","displayName":"R","spritesheetPath":"s.png","frame":{"width":16,"height":16},"animations":{"idle":{"row":0,"frames":1},"coding":{"row":300,"frames":1}}}"#.utf8)
+            .write(to: rowOobDir.appendingPathComponent("pet.json"))
+        let okPack = try PetAssetLoader.loadPack(bundleURL: rowOobDir)
+        #expect(okPack.hasExtendedAnimation("coding") == false)
+    }
+
+    @Test("Edge-peek resetPositions/beginDrag/cancelDrag, Dock-gap dual-monitor seam, interaction TTS protection, and leaving cancellation")
+    func testPeekResetInteractionTTSAndSeamRegressions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
+
+        // Dock-gap dual-screen seam: right screen has left-docked Dock (visibleFrame.minX=1504, screenFrame.minX=1440)
+        // adjacent to left screen (0..1440). Pet at visibleFrame.minX MUST NOT snap because full frames share seam at 1440!
+        let leftFull = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let rightFull = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+        let rightVisibleWithDock = CGRect(x: 1504, y: 0, width: 1376, height: 900)
+        #expect(WindowTrackerCore.detectEdgePeek(
+            petFrame: CGRect(x: 1508, y: 200, width: 96, height: 104),
+            visibleFrame: rightVisibleWithDock,
+            adjacentScreenFrames: [leftFull, rightFull],
+            currentScreenFrame: rightFull
+        ) == .none)
+
+        let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false), stateStore: store)
+        let t0 = 200_000.0
+        _ = sm.handleInteraction(fromBot: "a", toBot: "b", kind: .handoff, durationSec: 7.0, now: t0)
+        sm.setPeekEdge(botId: "a", edge: .left, now: t0 + 0.1)
+        #expect(sm.bots["a"]?.peekEdge == .left)
+        #expect(store.load().peekEdges["a"] == .left)
+
+        // beginDrag immediately clears peekEdge; cancelDrag restores it
+        sm.beginDrag(botId: "a", screenCenterX: 100, screenBottomY: 100, now: t0 + 0.2)
+        #expect(sm.bots["a"]?.peekEdge == PeekEdge.none)
+        sm.cancelDrag(botId: "a", now: t0 + 0.3)
+        #expect(sm.bots["a"]?.peekEdge == .left)
+
+        // resetPositions clears peekEdge & persists empty peekEdges
+        sm.resetPositions(now: t0 + 0.4)
+        #expect(sm.bots["a"]?.peekEdge == PeekEdge.none)
+        #expect(store.load().peekEdges.isEmpty)
+
+        // Non-streaming unexpired TTS bubble on toBot must NOT be overwritten by interaction reply
+        _ = sm.handleExternalBubble(bot: "b", text: "Fixed TTS line", source: "tts", playing: false, durationSec: 8.0, now: t0 + 1.0)
+        _ = sm.handleInteraction(fromBot: "c", toBot: "b", kind: .question, summary: "Ping?", durationSec: 7.0, now: t0 + 1.2)
+        sm.tick(dt: 0.1, now: t0 + 2.6)
+        #expect(sm.bots["b"]?.bubble?.isFromTTS == true)
+        #expect(sm.bots["b"]?.bubble?.text == "Fixed TTS line")
+
+        // clearSimulatedBots cancels active interaction involving the simulated bot
+        sm.handleEvent(bot: "sim-x", state: .working, isSimulated: true, now: t0 + 5.0)
+        _ = sm.handleInteraction(fromBot: "sim-x", toBot: "real-y", kind: .handoff, durationSec: 7.0, now: t0 + 5.1)
+        #expect(sm.bots["real-y"]?.activeInteractionId != nil)
+        sm.clearSimulatedBots(now: t0 + 5.2)
+        #expect(sm.bots["real-y"]?.activeInteractionId == nil)
+        #expect(sm.bots["real-y"]?.facingOverride == nil)
+    }
+
+    @Test("CrossPetBridgeCore caps directory scan at 64 files")
+    func testCrossPetBridgeScanCap() throws {
+        let fm = FileManager.default
+        let dir = try makeTempDir()
+        defer { try? fm.removeItem(at: dir) }
+        let now = Date().timeIntervalSince1970
+        for i in 0..<80 {
+            let name = String(format: "bot%02d-state.json", i)
+            try Data("{\"pose\":\"coding\",\"ts\":\(now - 1.0)}".utf8).write(to: dir.appendingPathComponent(name))
+        }
+        let events = CrossPetBridgeCore.scanDirectory(at: dir.path, now: now)
+        #expect(events.count == CrossPetBridgeCore.maxFilesPerScan)
+    }
 }

@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import type { StagePanelSnapshot } from './protocol'
+import type { StageConfigPatch, StagePanelSnapshot } from './protocol'
 
 let view: TestPanel | undefined
 afterEach(() => view?.unmount())
@@ -26,6 +26,15 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
     resolvedDockMode: 'bottom-right',
     engagedWindowSec: 600,
     maxConcurrentPets: 3,
+    edgePeekEnabled: true,
+    hideInFullscreen: true,
+    optionPassthroughEnabled: true,
+    askingSoundEnabled: true,
+    doneSoundEnabled: false,
+    interactionEffectsEnabled: true,
+    fullscreenHidden: false,
+    optionPassthrough: false,
+    activeInteractions: [],
     discoveredPetsCount: 2,
     usingProceduralFallback: false,
     ttsConfigured: false,
@@ -145,9 +154,19 @@ test('renders minimalist settings panel without debug clutter and wires demo, re
   assert.equal(view.find({ text: /Click to interact/ }), null)
   assert.equal(view.find({ text: /2 \.codex-pet/ }), null)
   assert.equal(view.find({ label: 'Code Workspaces' }), null)
+  assert.equal(view.find({ label: 'Sound' }), null)
+  assert.equal(view.find({ label: 'Edge Peek' }), null)
+  assert.equal(view.find({ label: 'Collab' }), null)
+  assert.equal(view.find({ label: 'Fullscreen Hide' }), null)
+  assert.equal(view.find({ label: 'Option Click-Through' }), null)
 
-  // Advanced disclosure reveals Code Workspaces cleanly
+  // Advanced disclosure reveals Code Workspaces and v0.4.0 short switches cleanly
   await view.press({ text: 'Advanced' })
+  assert.ok(view.find({ label: 'Sound' }))
+  assert.ok(view.find({ label: 'Edge Peek' }))
+  assert.ok(view.find({ label: 'Collab' }))
+  assert.ok(view.find({ label: 'Fullscreen Hide' }))
+  assert.ok(view.find({ label: 'Option Click-Through' }))
   assert.ok(view.find({ label: 'Code Workspaces' }))
 
   // Actions wire directly to RPC handlers and stay quiet on success
@@ -230,6 +249,49 @@ test('shows concise offline hint, disables Trigger when Keep All is on, and disa
   assert.equal(resetBtn?.props.disabled, true)
   assert.equal(view.find({ text: 'Unpin' }), null)
   assert.equal(view.find({ text: 'Show' }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('wires Advanced v0.4.0 switches to stage.setConfig with concise labels', async () => {
+  let state = createSnapshot()
+  const patches: StageConfigPatch[] = []
+
+  const host = mockHost({
+    requests: {
+      'stage.status': () => state,
+      'stage.setConfig': (patch) => {
+        patches.push(patch)
+        state = createSnapshot({ ...state, ...patch })
+        return { ok: true, message: 'Updated', snapshot: state }
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  await view.press({ text: 'Advanced' })
+
+  await view.toggle({ label: 'Sound' })
+  await view.toggle({ label: 'Edge Peek' })
+  await view.toggle({ label: 'Collab' })
+  await view.toggle({ label: 'Fullscreen Hide' })
+  await view.toggle({ label: 'Option Click-Through' })
+
+  assert.deepEqual(patches, [
+    { askingSoundEnabled: false },
+    { edgePeekEnabled: false },
+    { interactionEffectsEnabled: false },
+    { hideInFullscreen: false },
+    { optionPassthroughEnabled: false }
+  ])
+
+  assert.equal(view.valueOf({ label: 'Sound' }), false)
+  assert.equal(view.valueOf({ label: 'Edge Peek' }), false)
+  assert.equal(view.valueOf({ label: 'Collab' }), false)
+  assert.equal(view.valueOf({ label: 'Fullscreen Hide' }), false)
+  assert.equal(view.valueOf({ label: 'Option Click-Through' }), false)
+
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])

@@ -114,10 +114,66 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var hostMode: HostMode
     /// Additional user-configured desktop host bundle IDs or app names (local `config.json` only).
     public var customHostApps: [String]
+    /// Snap pets dragged to the left/right screen edge into half-body peek mode.
+    public var edgePeekEnabled: Bool
+    /// Hide pets when a non-host foreground window enters fullscreen on the same display.
+    public var hideInFullscreen: Bool
+    /// Temporarily pass clicks through hovered pets while holding Option alone.
+    public var optionPassthroughEnabled: Bool
+    /// Play a light native tap chime when a bot enters `asking` state.
+    public var askingSoundEnabled: Bool
+    /// Play a soft native double chime when a bot finishes a task (off by default to avoid competing with TTS).
+    public var doneSoundEnabled: Bool
+    /// Show cross-bot handoff/collab animations, links, and facing choreography.
+    public var interactionEffectsEnabled: Bool
+    /// Optional read-only listener for CrossPet state files (local `config.json` only).
+    public var crosspetBridgeEnabled: Bool
+    /// CrossPet state directory path (local `config.json` only; validated non-symlink directory).
+    public var crosspetStateDir: String
 
     public static let defaultPetsDirs: [String] = [
         "~/.config/orca-pet-stage/pets"
     ]
+    public static let defaultCrosspetStateDir: String = "/tmp/crosspet"
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case dutyBot
+        case spriteScale
+        case bubbleDurationSec
+        case languageOverride
+        case petsDirs
+        case botPets
+        case botColors
+        case statusMessages
+        case ttsStatusUrl
+        case ttsSpeakUrl
+        case ttsSpeakCommand
+        case allowNonLoopbackTts
+        case ttsSpeakEnabled
+        case ttsSpeakEmotion
+        case clickCooldownSec
+        case clickPhrases
+        case botClickPhrases
+        case trackAllWorkspaces
+        case showDiscoveredBots
+        case appearanceScope
+        case engagedWindowSec
+        case maxConcurrentPets
+        case dockEdge
+        case bottomSafeInset
+        case roamRadiusPt
+        case hostMode
+        case customHostApps
+        case edgePeekEnabled
+        case hideInFullscreen
+        case optionPassthroughEnabled
+        case askingSoundEnabled
+        case doneSoundEnabled
+        case interactionEffectsEnabled
+        case crosspetBridgeEnabled
+        case crosspetStateDir
+    }
 
     public var language: StageLanguage {
         languageOverride ?? StageLanguage.systemPreferred()
@@ -151,7 +207,15 @@ public struct StageConfig: Codable, Equatable, Sendable {
         bottomSafeInset: 156.0,
         roamRadiusPt: 75.0,
         hostMode: .hosts,
-        customHostApps: []
+        customHostApps: [],
+        edgePeekEnabled: true,
+        hideInFullscreen: true,
+        optionPassthroughEnabled: true,
+        askingSoundEnabled: true,
+        doneSoundEnabled: false,
+        interactionEffectsEnabled: true,
+        crosspetBridgeEnabled: false,
+        crosspetStateDir: defaultCrosspetStateDir
     )
 
     public init(
@@ -183,7 +247,15 @@ public struct StageConfig: Codable, Equatable, Sendable {
         bottomSafeInset: Double = 156.0,
         roamRadiusPt: Double = 75.0,
         hostMode: HostMode = .hosts,
-        customHostApps: [String] = []
+        customHostApps: [String] = [],
+        edgePeekEnabled: Bool = true,
+        hideInFullscreen: Bool = true,
+        optionPassthroughEnabled: Bool = true,
+        askingSoundEnabled: Bool = true,
+        doneSoundEnabled: Bool = false,
+        interactionEffectsEnabled: Bool = true,
+        crosspetBridgeEnabled: Bool = false,
+        crosspetStateDir: String = StageConfig.defaultCrosspetStateDir
     ) {
         self.enabled = enabled
         self.dutyBot = BotIdNormalizer.normalize(dutyBot)
@@ -244,6 +316,58 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
         self.hostMode = hostMode
         self.customHostApps = Self.cleanHostAppList(customHostApps)
+        self.edgePeekEnabled = edgePeekEnabled
+        self.hideInFullscreen = hideInFullscreen
+        self.optionPassthroughEnabled = optionPassthroughEnabled
+        self.askingSoundEnabled = askingSoundEnabled
+        self.doneSoundEnabled = doneSoundEnabled
+        self.interactionEffectsEnabled = interactionEffectsEnabled
+        self.crosspetBridgeEnabled = crosspetBridgeEnabled
+        let trimmedCrosspetDir = crosspetStateDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.crosspetStateDir = trimmedCrosspetDir.isEmpty ? Self.defaultCrosspetStateDir : trimmedCrosspetDir
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = StageConfig.default
+        self.init(
+            enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled,
+            dutyBot: try c.decodeIfPresent(String.self, forKey: .dutyBot),
+            spriteScale: try c.decodeIfPresent(Double.self, forKey: .spriteScale) ?? d.spriteScale,
+            bubbleDurationSec: try c.decodeIfPresent(Double.self, forKey: .bubbleDurationSec) ?? d.bubbleDurationSec,
+            languageOverride: try c.decodeIfPresent(StageLanguage.self, forKey: .languageOverride),
+            petsDirs: try c.decodeIfPresent([String].self, forKey: .petsDirs) ?? d.petsDirs,
+            botPets: try c.decodeIfPresent([String: String].self, forKey: .botPets) ?? d.botPets,
+            botColors: try c.decodeIfPresent([String: String].self, forKey: .botColors) ?? d.botColors,
+            statusMessages: try c.decodeIfPresent(StatusMessageBank.self, forKey: .statusMessages) ?? d.statusMessages,
+            ttsStatusUrl: try c.decodeIfPresent(String.self, forKey: .ttsStatusUrl),
+            ttsSpeakUrl: try c.decodeIfPresent(String.self, forKey: .ttsSpeakUrl),
+            ttsSpeakCommand: try c.decodeIfPresent(String.self, forKey: .ttsSpeakCommand),
+            allowNonLoopbackTts: try c.decodeIfPresent(Bool.self, forKey: .allowNonLoopbackTts) ?? d.allowNonLoopbackTts,
+            ttsSpeakEnabled: try c.decodeIfPresent(Bool.self, forKey: .ttsSpeakEnabled) ?? d.ttsSpeakEnabled,
+            ttsSpeakEmotion: try c.decodeIfPresent(String.self, forKey: .ttsSpeakEmotion) ?? d.ttsSpeakEmotion,
+            clickCooldownSec: try c.decodeIfPresent(Double.self, forKey: .clickCooldownSec) ?? d.clickCooldownSec,
+            clickPhrases: try c.decodeIfPresent([String].self, forKey: .clickPhrases),
+            botClickPhrases: try c.decodeIfPresent([String: [String]].self, forKey: .botClickPhrases) ?? d.botClickPhrases,
+            trackAllWorkspaces: try c.decodeIfPresent(Bool.self, forKey: .trackAllWorkspaces) ?? d.trackAllWorkspaces,
+            showDiscoveredBots: try c.decodeIfPresent(Bool.self, forKey: .showDiscoveredBots) ?? d.showDiscoveredBots,
+            appearanceScope: try c.decodeIfPresent(AppearanceScope.self, forKey: .appearanceScope) ?? d.appearanceScope,
+            engagedWindowSec: try c.decodeIfPresent(Double.self, forKey: .engagedWindowSec) ?? d.engagedWindowSec,
+            maxConcurrentPets: try c.decodeIfPresent(Int.self, forKey: .maxConcurrentPets) ?? d.maxConcurrentPets,
+            dockEdge: try c.decodeIfPresent(DockEdge.self, forKey: .dockEdge) ?? d.dockEdge,
+            bottomSafeInset: try c.decodeIfPresent(Double.self, forKey: .bottomSafeInset) ?? d.bottomSafeInset,
+            roamRadiusPt: try c.decodeIfPresent(Double.self, forKey: .roamRadiusPt) ?? d.roamRadiusPt,
+            hostMode: try c.decodeIfPresent(HostMode.self, forKey: .hostMode) ?? d.hostMode,
+            customHostApps: try c.decodeIfPresent([String].self, forKey: .customHostApps) ?? d.customHostApps,
+            edgePeekEnabled: try c.decodeIfPresent(Bool.self, forKey: .edgePeekEnabled) ?? d.edgePeekEnabled,
+            hideInFullscreen: try c.decodeIfPresent(Bool.self, forKey: .hideInFullscreen) ?? d.hideInFullscreen,
+            optionPassthroughEnabled: try c.decodeIfPresent(Bool.self, forKey: .optionPassthroughEnabled) ?? d.optionPassthroughEnabled,
+            askingSoundEnabled: try c.decodeIfPresent(Bool.self, forKey: .askingSoundEnabled) ?? d.askingSoundEnabled,
+            doneSoundEnabled: try c.decodeIfPresent(Bool.self, forKey: .doneSoundEnabled) ?? d.doneSoundEnabled,
+            interactionEffectsEnabled: try c.decodeIfPresent(Bool.self, forKey: .interactionEffectsEnabled) ?? d.interactionEffectsEnabled,
+            crosspetBridgeEnabled: try c.decodeIfPresent(Bool.self, forKey: .crosspetBridgeEnabled) ?? d.crosspetBridgeEnabled,
+            crosspetStateDir: try c.decodeIfPresent(String.self, forKey: .crosspetStateDir) ?? d.crosspetStateDir
+        )
     }
 
     public static func cleanHostAppList(_ list: [String]) -> [String] {
@@ -399,7 +523,23 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "host_mode": hostMode.rawValue,
             "hostMode": hostMode.rawValue,
             "custom_host_apps": sanitized ? customHostApps.map { ($0.hasPrefix("/") || $0.hasPrefix("~")) ? PathRedactor.redact($0) : $0 } : customHostApps,
-            "customHostApps": sanitized ? customHostApps.map { ($0.hasPrefix("/") || $0.hasPrefix("~")) ? PathRedactor.redact($0) : $0 } : customHostApps
+            "customHostApps": sanitized ? customHostApps.map { ($0.hasPrefix("/") || $0.hasPrefix("~")) ? PathRedactor.redact($0) : $0 } : customHostApps,
+            "edge_peek_enabled": edgePeekEnabled,
+            "edgePeekEnabled": edgePeekEnabled,
+            "hide_in_fullscreen": hideInFullscreen,
+            "hideInFullscreen": hideInFullscreen,
+            "option_passthrough_enabled": optionPassthroughEnabled,
+            "optionPassthroughEnabled": optionPassthroughEnabled,
+            "asking_sound_enabled": askingSoundEnabled,
+            "askingSoundEnabled": askingSoundEnabled,
+            "done_sound_enabled": doneSoundEnabled,
+            "doneSoundEnabled": doneSoundEnabled,
+            "interaction_effects_enabled": interactionEffectsEnabled,
+            "interactionEffectsEnabled": interactionEffectsEnabled,
+            "crosspet_bridge_enabled": crosspetBridgeEnabled,
+            "crosspetBridgeEnabled": crosspetBridgeEnabled,
+            "crosspet_state_dir": sanitized ? PathRedactor.redact(crosspetStateDir) : crosspetStateDir,
+            "crosspetStateDir": sanitized ? PathRedactor.redact(crosspetStateDir) : crosspetStateDir
         ]
     }
 }
@@ -438,6 +578,14 @@ public struct StageConfigPatch: Sendable {
     public var roamRadiusPt: Double?
     public var hostMode: HostMode?
     public var customHostApps: [String]?
+    public var edgePeekEnabled: Bool?
+    public var hideInFullscreen: Bool?
+    public var optionPassthroughEnabled: Bool?
+    public var askingSoundEnabled: Bool?
+    public var doneSoundEnabled: Bool?
+    public var interactionEffectsEnabled: Bool?
+    public var crosspetBridgeEnabled: Bool?
+    public var crosspetStateDir: String?
 
     public init(
         enabled: Bool? = nil,
@@ -467,7 +615,15 @@ public struct StageConfigPatch: Sendable {
         bottomSafeInset: Double? = nil,
         roamRadiusPt: Double? = nil,
         hostMode: HostMode? = nil,
-        customHostApps: [String]? = nil
+        customHostApps: [String]? = nil,
+        edgePeekEnabled: Bool? = nil,
+        hideInFullscreen: Bool? = nil,
+        optionPassthroughEnabled: Bool? = nil,
+        askingSoundEnabled: Bool? = nil,
+        doneSoundEnabled: Bool? = nil,
+        interactionEffectsEnabled: Bool? = nil,
+        crosspetBridgeEnabled: Bool? = nil,
+        crosspetStateDir: String? = nil
     ) {
         self.enabled = enabled
         self.dutyBot = dutyBot
@@ -497,6 +653,14 @@ public struct StageConfigPatch: Sendable {
         self.roamRadiusPt = roamRadiusPt
         self.hostMode = hostMode
         self.customHostApps = customHostApps
+        self.edgePeekEnabled = edgePeekEnabled
+        self.hideInFullscreen = hideInFullscreen
+        self.optionPassthroughEnabled = optionPassthroughEnabled
+        self.askingSoundEnabled = askingSoundEnabled
+        self.doneSoundEnabled = doneSoundEnabled
+        self.interactionEffectsEnabled = interactionEffectsEnabled
+        self.crosspetBridgeEnabled = crosspetBridgeEnabled
+        self.crosspetStateDir = crosspetStateDir
     }
 
     public static let privilegedHTTPKeys: Set<String> = [
@@ -505,7 +669,9 @@ public struct StageConfigPatch: Sendable {
         "tts_speak_command", "ttsSpeakCommand",
         "pets_dirs", "petsDirs",
         "allow_non_loopback_tts", "allowNonLoopbackTts",
-        "custom_host_apps", "customHostApps"
+        "custom_host_apps", "customHostApps",
+        "crosspet_bridge_enabled", "crosspetBridgeEnabled",
+        "crosspet_state_dir", "crosspetStateDir"
     ]
 
     /// Strict parser for HTTP `POST /config`: rejects privileged local-only fields and arbitrary filesystem paths in `botPets`.
@@ -733,6 +899,33 @@ public struct StageConfigPatch: Sendable {
         if let apps = (obj["custom_host_apps"] ?? obj["customHostApps"]) as? [String] {
             patch.customHostApps = StageConfig.cleanHostAppList(apps)
         }
+        if let val = JSONTypeHelper.bool(obj["edge_peek_enabled"] ?? obj["edgePeekEnabled"]) {
+            patch.edgePeekEnabled = val
+        }
+        if let val = JSONTypeHelper.bool(obj["hide_in_fullscreen"] ?? obj["hideInFullscreen"]) {
+            patch.hideInFullscreen = val
+        }
+        if let val = JSONTypeHelper.bool(obj["option_passthrough_enabled"] ?? obj["optionPassthroughEnabled"]) {
+            patch.optionPassthroughEnabled = val
+        }
+        if let val = JSONTypeHelper.bool(obj["asking_sound_enabled"] ?? obj["askingSoundEnabled"]) {
+            patch.askingSoundEnabled = val
+        }
+        if let val = JSONTypeHelper.bool(obj["done_sound_enabled"] ?? obj["doneSoundEnabled"]) {
+            patch.doneSoundEnabled = val
+        }
+        if let val = JSONTypeHelper.bool(obj["interaction_effects_enabled"] ?? obj["interactionEffectsEnabled"]) {
+            patch.interactionEffectsEnabled = val
+        }
+        if let val = JSONTypeHelper.bool(obj["crosspet_bridge_enabled"] ?? obj["crosspetBridgeEnabled"]) {
+            patch.crosspetBridgeEnabled = val
+        }
+        if let rawDir = (obj["crosspet_state_dir"] ?? obj["crosspetStateDir"]) as? String {
+            let trimmed = rawDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                patch.crosspetStateDir = trimmed
+            }
+        }
         return patch
     }
 
@@ -808,6 +1001,17 @@ public struct StageConfigPatch: Sendable {
         if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }
         if let hostMode { next.hostMode = hostMode }
         if let customHostApps { next.customHostApps = StageConfig.cleanHostAppList(customHostApps) }
+        if let edgePeekEnabled { next.edgePeekEnabled = edgePeekEnabled }
+        if let hideInFullscreen { next.hideInFullscreen = hideInFullscreen }
+        if let optionPassthroughEnabled { next.optionPassthroughEnabled = optionPassthroughEnabled }
+        if let askingSoundEnabled { next.askingSoundEnabled = askingSoundEnabled }
+        if let doneSoundEnabled { next.doneSoundEnabled = doneSoundEnabled }
+        if let interactionEffectsEnabled { next.interactionEffectsEnabled = interactionEffectsEnabled }
+        if let crosspetBridgeEnabled { next.crosspetBridgeEnabled = crosspetBridgeEnabled }
+        if let crosspetStateDir {
+            let trimmed = crosspetStateDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.crosspetStateDir = trimmed.isEmpty ? StageConfig.defaultCrosspetStateDir : trimmed
+        }
         return next
     }
 }
@@ -870,7 +1074,15 @@ public final class ConfigStore: @unchecked Sendable {
             "bottomSafeInset": config.bottomSafeInset,
             "roamRadiusPt": config.roamRadiusPt,
             "hostMode": config.hostMode.rawValue,
-            "customHostApps": config.customHostApps
+            "customHostApps": config.customHostApps,
+            "edgePeekEnabled": config.edgePeekEnabled,
+            "hideInFullscreen": config.hideInFullscreen,
+            "optionPassthroughEnabled": config.optionPassthroughEnabled,
+            "askingSoundEnabled": config.askingSoundEnabled,
+            "doneSoundEnabled": config.doneSoundEnabled,
+            "interactionEffectsEnabled": config.interactionEffectsEnabled,
+            "crosspetBridgeEnabled": config.crosspetBridgeEnabled,
+            "crosspetStateDir": config.crosspetStateDir
         ]
         if let phrases = config.clickPhrases {
             payload["clickPhrases"] = phrases

@@ -21,6 +21,25 @@ const activeSnapshot: StagePanelSnapshot = {
   resolvedDockMode: 'bottom-right',
   engagedWindowSec: 600,
   maxConcurrentPets: 3,
+  edgePeekEnabled: true,
+  hideInFullscreen: true,
+  optionPassthroughEnabled: true,
+  askingSoundEnabled: true,
+  doneSoundEnabled: false,
+  interactionEffectsEnabled: true,
+  fullscreenHidden: false,
+  optionPassthrough: false,
+  activeInteractions: [
+    {
+      id: 'int-1',
+      fromBot: 'atlas',
+      toBot: 'nova',
+      kind: 'handoff',
+      summary: 'Review release check',
+      startedAt: 1730000000,
+      expiresAt: 1730000007
+    }
+  ],
   discoveredPetsCount: 2,
   usingProceduralFallback: false,
   ttsConfigured: false,
@@ -81,7 +100,12 @@ const activeSnapshot: StagePanelSnapshot = {
       simulated: false,
       bubbleText: null,
       bubbleKind: null,
-      bubbleFromTTS: false
+      bubbleFromTTS: false,
+      activity: 'coding',
+      toolCount: 4,
+      facing: 'right',
+      peekEdge: 'none',
+      hostApp: 'orca'
     },
     {
       bot: 'nova',
@@ -94,7 +118,12 @@ const activeSnapshot: StagePanelSnapshot = {
       simulated: true,
       bubbleText: 'Build finished and tests are green.',
       bubbleKind: 'tts',
-      bubbleFromTTS: true
+      bubbleFromTTS: true,
+      activity: 'reading',
+      toolCount: 2,
+      facing: 'left',
+      peekEdge: 'left',
+      hostApp: 'orca'
     }
   ]
 }
@@ -131,6 +160,15 @@ const offlineSnapshot: StagePanelSnapshot = {
   resolvedDockMode: 'bottom-right',
   engagedWindowSec: 600,
   maxConcurrentPets: 3,
+  edgePeekEnabled: true,
+  hideInFullscreen: true,
+  optionPassthroughEnabled: true,
+  askingSoundEnabled: true,
+  doneSoundEnabled: false,
+  interactionEffectsEnabled: true,
+  fullscreenHidden: false,
+  optionPassthrough: false,
+  activeInteractions: [],
   discoveredPetsCount: 0,
   usingProceduralFallback: true,
   ttsConfigured: false,
@@ -145,10 +183,40 @@ const offlineSnapshot: StagePanelSnapshot = {
   discoveredPets: []
 }
 
+const askingAndCollabSnapshot: StagePanelSnapshot = {
+  ...activeSnapshot,
+  activeBots: [
+    {
+      bot: 'atlas',
+      displayName: 'Atlas',
+      accentColor: '#6C9BD2',
+      petPackId: 'fox-pixel',
+      phase: 'waiting',
+      animation: 'idle',
+      anchored: false,
+      simulated: false,
+      bubbleText: 'Need confirmation',
+      bubbleKind: 'asking',
+      bubbleFromTTS: false,
+      activity: 'asking',
+      toolCount: 8,
+      facing: 'right',
+      peekEdge: 'none',
+      hostApp: 'orca'
+    }
+  ],
+  activeCount: 1
+}
+
 export default defineCheck({
   activeStage: {
     requests: {
       'stage.status': () => activeSnapshot
+    }
+  },
+  askingAndCollabStage: {
+    requests: {
+      'stage.status': () => askingAndCollabSnapshot
     }
   },
   idleFallbackStage: {

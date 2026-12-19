@@ -4,7 +4,7 @@ import Foundation
 import OrcaPetStageCore
 
 final class StageController: PetSpriteViewDelegate {
-    static let versionString = "0.3.0"
+    static let versionString = "0.4.0"
 
     let startedAt: Double = Date().timeIntervalSince1970
     let port: UInt16
@@ -18,17 +18,25 @@ final class StageController: PetSpriteViewDelegate {
     private let windowTracker: OrcaWindowTracker
     private let ttsClient: TTSClient
     private let ttsSpeaker: TTSSpeaker
+    private let alertSoundPlayer: AlertSoundPlayer
+    private let interactionOverlay: InteractionOverlayPanel
     private let httpServer: LocalHTTPServer
 
     private var petWindows: [String: PetWindowPair] = [:]
     private var renderTimer: DispatchSourceTimer?
+    private var optionPassthroughTimer: DispatchSourceTimer?
+    private var crosspetTimer: DispatchSourceTimer?
     private var currentRenderIntervalMs: Int = 110
     private var lastTickTime: Double = Date().timeIntervalSince1970
     private var isStageVisible: Bool = false
+    private var isFullscreenHidden: Bool = false
+    private var isOptionPassthroughActive: Bool = false
     private var lastOrcaAppKitFrame: CGRect = CGRect(x: 100, y: 100, width: 1280, height: 760)
     private var lastScreenFrames: [CGRect] = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
     private var draggingBotId: String?
     private var isMenuOpen: Bool = false
+    private var smoothedPeekOffsetByBot: [String: Double] = [:]
+    private var lastCrosspetSignatureByBot: [String: String] = [:]
 
     init() {
         let envPort = ProcessInfo.processInfo.environment["ORCA_PET_STAGE_PORT"].flatMap { UInt16($0) }
@@ -76,6 +84,8 @@ final class StageController: PetSpriteViewDelegate {
             speakCommand: initialConfig.effectiveTTSSpeakCommand(),
             allowNonLoopback: initialConfig.allowNonLoopbackTts
         )
+        self.alertSoundPlayer = AlertSoundPlayer()
+        self.interactionOverlay = InteractionOverlayPanel()
         self.httpServer = LocalHTTPServer(port: port, authToken: authToken)
 
         let smRef = stateMachine
@@ -83,7 +93,8 @@ final class StageController: PetSpriteViewDelegate {
             let cfg = smRef?.config ?? initialConfig
             let profile = registryRef.profile(for: botId, config: cfg)
             let pack = resolverRef.resolvePack(for: profile, config: cfg)
-            return pack.durations(for: anim)
+            let extKey = smRef?.bots[botId]?.activity?.rawValue
+            return pack.durations(for: anim, preferredExtendedKey: extKey)
         }
     }
 
@@ -124,19 +135,26 @@ final class StageController: PetSpriteViewDelegate {
             enabled: stateMachine.config.enabled,
             hasActiveBots: !stateMachine.isIdle,
             hostMode: stateMachine.config.hostMode,
-            customHostApps: stateMachine.config.customHostApps
+            customHostApps: stateMachine.config.customHostApps,
+            hideInFullscreen: stateMachine.config.hideInFullscreen
         )
         windowTracker.start()
         ttsClient.start()
+        syncCrossPetTimer()
         syncRuntimeState()
     }
 
     func stop() {
         stopRenderTimer()
+        stopOptionPassthroughTimer()
+        stopCrossPetTimer()
         httpServer.stop()
         ttsClient.stop()
         ttsSpeaker.stop()
+        alertSoundPlayer.stop()
         windowTracker.stop()
+        interactionOverlay.orderOut(nil)
+        interactionOverlay.close()
         for pair in petWindows.values {
             pair.close()
         }
@@ -175,6 +193,23 @@ final class StageController: PetSpriteViewDelegate {
         let becameVisible = decision.visible && !isStageVisible
         isStageVisible = decision.visible
 
+        // Evaluate fullscreen occlusion independently per pet screen (never hide secondary-screen pets for primary fullscreen).
+        var anyVisibleUnoccluded = false
+        for pair in petWindows.values {
+            let suppressed = stateMachine.config.hideInFullscreen && windowTracker.isFullscreen(on: pair.petPanel.screen)
+            pair.setSuppressedForFullscreen(suppressed)
+            if !suppressed { anyVisibleUnoccluded = true }
+        }
+        let nextFullscreenHidden = stateMachine.config.hideInFullscreen && (
+            petWindows.isEmpty ? windowTracker.isFullscreenHidden : !anyVisibleUnoccluded
+        )
+        if nextFullscreenHidden != isFullscreenHidden {
+            isFullscreenHidden = nextFullscreenHidden
+            if isFullscreenHidden && isOptionPassthroughActive {
+                setOptionPassthroughActive(false)
+            }
+        }
+
         if decision.visible {
             if becameVisible {
                 stateMachine.tick(dt: 0.016, now: now)
@@ -185,6 +220,7 @@ final class StageController: PetSpriteViewDelegate {
             hideAllPetWindows()
             stopRenderTimer()
         }
+        syncOptionPassthroughTimer()
     }
 
     private func syncRuntimeState() {
@@ -194,7 +230,8 @@ final class StageController: PetSpriteViewDelegate {
             enabled: stateMachine.config.enabled,
             hasActiveBots: active,
             hostMode: stateMachine.config.hostMode,
-            customHostApps: stateMachine.config.customHostApps
+            customHostApps: stateMachine.config.customHostApps,
+            hideInFullscreen: stateMachine.config.hideInFullscreen
         )
         ttsClient.setActivePlayback(stateMachine.ttsMatcher.isPlayingAny)
         if active && isStageVisible {
@@ -203,7 +240,169 @@ final class StageController: PetSpriteViewDelegate {
             stopRenderTimer()
             if !active {
                 pruneStaleWindows(keeping: [])
+                interactionOverlay.update(links: [], screenFrame: .zero, darkMode: PixelBubbleRenderer.isSystemDarkMode())
             }
+        }
+        syncOptionPassthroughTimer()
+        syncCrossPetTimer()
+    }
+
+    // MARK: - Option-Key Temporary Click-Through Timer (runs only when visible pets exist)
+
+    private func syncOptionPassthroughTimer() {
+        let shouldRun = isStageVisible
+            && !isFullscreenHidden
+            && !petWindows.isEmpty
+            && stateMachine.config.optionPassthroughEnabled
+        if shouldRun {
+            guard optionPassthroughTimer == nil else { return }
+            let t = DispatchSource.makeTimerSource(queue: .main)
+            t.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
+            t.setEventHandler { [weak self] in
+                self?.pollOptionPassthrough()
+            }
+            t.resume()
+            optionPassthroughTimer = t
+        } else {
+            stopOptionPassthroughTimer()
+        }
+    }
+
+    private func stopOptionPassthroughTimer() {
+        optionPassthroughTimer?.cancel()
+        optionPassthroughTimer = nil
+        if isOptionPassthroughActive {
+            setOptionPassthroughActive(false)
+        }
+    }
+
+    private func pollOptionPassthrough() {
+        guard isStageVisible, !isFullscreenHidden, stateMachine.config.optionPassthroughEnabled else {
+            stopOptionPassthroughTimer()
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        let mods = NSEvent.modifierFlags.intersection([.option, .command, .control, .shift])
+        let optionOnly = (mods == .option)
+        let mouse = NSEvent.mouseLocation
+        let over = petWindows.values.contains { $0.containsScreenPoint(mouse) }
+
+        // Also keep edge-peek hover stable across the union of tucked + revealed frames (no edge oscillation).
+        var peekChanged = false
+        for (botId, pair) in petWindows {
+            guard let bot = stateMachine.bots[botId], bot.peekEdge != .none else { continue }
+            let insideUnion = pair.containsPeekHoverPoint(mouse)
+            if insideUnion && bot.peekHoverStartedAt == nil && !bot.peekRevealed {
+                stateMachine.setPeekHovered(botId: botId, hovered: true, now: now)
+                peekChanged = true
+            } else if !insideUnion && (bot.peekRevealed || bot.peekHoverStartedAt != nil) && bot.peekHoverEndedAt == nil {
+                stateMachine.setPeekHovered(botId: botId, hovered: false, now: now)
+                peekChanged = true
+            }
+        }
+        if peekChanged {
+            ensureRenderTimerRunning(now: now)
+        }
+
+        let next = OptionPassthroughGate.nextState(
+            yielding: isOptionPassthroughActive,
+            over: over,
+            optionOnly: optionOnly,
+            dragging: draggingBotId != nil
+        )
+        if next != isOptionPassthroughActive {
+            setOptionPassthroughActive(next)
+        }
+    }
+
+    private func setOptionPassthroughActive(_ active: Bool) {
+        isOptionPassthroughActive = active
+        for pair in petWindows.values {
+            pair.setOptionPassthrough(active)
+        }
+    }
+
+    // MARK: - Optional Read-Only CrossPet Bridge Timer (default off, zero overhead)
+
+    private func syncCrossPetTimer() {
+        guard stateMachine.config.crosspetBridgeEnabled else {
+            stopCrossPetTimer()
+            return
+        }
+        guard crosspetTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + .milliseconds(800), repeating: .milliseconds(800), leeway: .milliseconds(100))
+        t.setEventHandler { [weak self] in
+            self?.pollCrossPetBridge()
+        }
+        t.resume()
+        crosspetTimer = t
+    }
+
+    private func stopCrossPetTimer() {
+        crosspetTimer?.cancel()
+        crosspetTimer = nil
+        lastCrosspetSignatureByBot.removeAll()
+    }
+
+    private func pollCrossPetBridge() {
+        guard stateMachine.config.crosspetBridgeEnabled else {
+            stopCrossPetTimer()
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        let events = CrossPetBridgeCore.scanDirectory(at: stateMachine.config.crosspetStateDir, now: now)
+        guard !events.isEmpty else { return }
+
+        var mutated = false
+        for ev in events {
+            let sig = "\(ev.timestamp)|\(ev.state.rawValue)|\(ev.activity?.rawValue ?? "")|\(ev.toolName ?? "")|\(ev.message ?? "")|\(ev.asyncAskTs ?? -1.0)"
+            if lastCrosspetSignatureByBot[ev.botId] == sig {
+                continue
+            }
+            lastCrosspetSignatureByBot[ev.botId] = sig
+            stateMachine.handleEvent(
+                bot: ev.botId,
+                displayName: ev.character.capitalized,
+                state: ev.state,
+                message: ev.message,
+                origin: .external,
+                sourceLabel: ev.sourceLabel,
+                activity: ev.activity,
+                toolName: ev.toolName,
+                asyncAskTs: ev.asyncAskTs,
+                hostApp: ev.client,
+                now: now
+            )
+            mutated = true
+        }
+        if mutated {
+            drainAndPlaySoundAlerts(now: now)
+            syncRuntimeState()
+            windowTracker.pollNow()
+            if isStageVisible {
+                ensureRenderTimerRunning(now: now)
+                syncAllPetWindows(now: now)
+            }
+        }
+    }
+
+    // MARK: - Native Alert Sound Gating
+
+    private func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    private func drainAndPlaySoundAlerts(now: Double) {
+        let alerts = stateMachine.drainSoundAlerts()
+        guard !alerts.isEmpty else { return }
+        guard stateMachine.config.enabled, !isFullscreenHidden, !isScreenLocked() else { return }
+        for alert in alerts {
+            let soundKind: AlertSoundKind = (alert.kind == .asking) ? .asking : .done
+            _ = alertSoundPlayer.play(kind: soundKind, dedupeKey: alert.dedupeKey, now: alert.timestamp)
         }
     }
 
@@ -240,6 +439,7 @@ final class StageController: PetSpriteViewDelegate {
         lastTickTime = now
 
         let stillActive = stateMachine.tick(dt: dt, now: now)
+        drainAndPlaySoundAlerts(now: now)
         if isStageVisible {
             syncAllPetWindows(now: now)
             if stillActive {
@@ -273,22 +473,79 @@ final class StageController: PetSpriteViewDelegate {
         let bubbleBias = SlotAllocator.bubbleBias(for: stateMachine.resolvedDockMode)
         let isDark = PixelBubbleRenderer.isSystemDarkMode()
         let reduceMotion = shouldReduceMotion
+        let badgeFrame = Int(now * 4.0)
 
         var plannedBubbles: [String: PlannedBubblePlacement] = [:]
 
         for bot in bots {
+            let profile = botRegistry.profile(for: bot.botId, config: cfg)
+            let pack = petResolver.resolvePack(for: profile, config: cfg)
+            let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
+
             let pair: PetWindowPair
             if let existing = petWindows[bot.botId] {
                 pair = existing
             } else {
                 let created = PetWindowPair(botId: bot.botId, initialSize: spriteSize, delegate: self)
+                let screenForPos = NSScreen.screens.first(where: { $0.frame.contains(pos) }) ?? NSScreen.main
+                created.setSuppressedForFullscreen(cfg.hideInFullscreen && windowTracker.isFullscreen(on: screenForPos))
+                created.setOptionPassthrough(isOptionPassthroughActive)
                 petWindows[bot.botId] = created
                 pair = created
             }
 
-            let profile = botRegistry.profile(for: bot.botId, config: cfg)
-            let pack = petResolver.resolvePack(for: profile, config: cfg)
-            let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
+            // Re-evaluate fullscreen occlusion per pet's actual screen.
+            let petScreen = pair.petPanel.screen ?? NSScreen.screens.first(where: { $0.frame.contains(pos) })
+            pair.setSuppressedForFullscreen(cfg.hideInFullscreen && windowTracker.isFullscreen(on: petScreen))
+
+            // Smooth horizontal edge-peek slide (snap instantly when Reduce Motion is enabled).
+            let targetPeekOffset = cfg.edgePeekEnabled
+                ? SlotAllocator.peekOffsetX(edge: bot.peekEdge, spriteWidth: stateMachine.spriteWidth, revealed: bot.peekRevealed)
+                : 0.0
+            let currentPeekOffset: Double = {
+                if reduceMotion { return targetPeekOffset }
+                let prev = smoothedPeekOffsetByBot[bot.botId] ?? targetPeekOffset
+                let diff = targetPeekOffset - prev
+                return abs(diff) <= 0.75 ? targetPeekOffset : (prev + diff * 0.28)
+            }()
+            smoothedPeekOffsetByBot[bot.botId] = currentPeekOffset
+
+            // Union of tucked and revealed sprite rects eliminates edge-peek hover flicker during sliding.
+            if cfg.edgePeekEnabled && bot.peekEdge != .none {
+                let tuckedOffset = SlotAllocator.peekOffsetX(edge: bot.peekEdge, spriteWidth: stateMachine.spriteWidth, revealed: false)
+                let revealedRect = CGRect(
+                    x: Double(pos.x) - stateMachine.spriteWidth * 0.5,
+                    y: Double(pos.y),
+                    width: stateMachine.spriteWidth,
+                    height: stateMachine.spriteHeight
+                )
+                let tuckedRect = revealedRect.offsetBy(dx: tuckedOffset, dy: 0.0)
+                pair.peekUnionScreenRect = revealedRect.union(tuckedRect)
+            } else {
+                pair.peekUnionScreenRect = nil
+            }
+
+            // Resolve optional Phase-2 extended animation row; show activity badge overlay when base 9 rows are used
+            // or always for `asking` / `proud` unless an extended row explicitly covers it.
+            let preferredExtKey = bot.activity?.rawValue
+            let usedExtended = pack.hasExtendedAnimation(preferredExtKey)
+            let badgeImage: CGImage?
+            let badgeKey: String
+            if let act = bot.activity,
+               !usedExtended,
+               let badgeKind = ActivityBadgeKind(rawValue: act.rawValue) {
+                badgeImage = ActivityBadgeRenderer.renderBadge(kind: badgeKind, frameIndex: badgeFrame, darkMode: isDark)
+                badgeKey = "\(act.rawValue)|\(badgeFrame % badgeKind.frameCount)|\(isDark)"
+            } else {
+                badgeImage = nil
+                badgeKey = ""
+            }
+
+            let baseFacesLeft = (bot.animation == .runningLeft)
+            let facingMirrored: Bool = {
+                guard let wantRight = bot.facingOverride else { return false }
+                return wantRight ? baseFacesLeft : !baseFacesLeft
+            }()
 
             let hopOffset = pair.updateSprite(
                 bot: bot,
@@ -298,14 +555,19 @@ final class StageController: PetSpriteViewDelegate {
                 screenBottomY: Double(pos.y),
                 visible: isStageVisible,
                 reduceMotion: reduceMotion,
-                now: now
+                now: now,
+                peekOffsetX: currentPeekOffset,
+                badgeImage: badgeImage,
+                badgeKey: badgeKey,
+                preferredExtendedKey: usedExtended ? preferredExtKey : nil,
+                facingMirrored: facingMirrored
             )
 
             if isStageVisible,
                let plan = pair.planBubblePlacement(
                    bot: bot,
                    spriteSize: spriteSize,
-                   screenCenterX: Double(pos.x),
+                   screenCenterX: Double(pos.x) + currentPeekOffset,
                    screenBottomY: Double(pos.y),
                    hopOffset: hopOffset,
                    language: cfg.language,
@@ -326,6 +588,56 @@ final class StageController: PetSpriteViewDelegate {
             guard let pair = petWindows[bot.botId] else { continue }
             pair.applyBubblePlacement(plannedBubbles[bot.botId], bot: bot, language: cfg.language, isDark: isDark)
         }
+
+        syncInteractionOverlay(now: now, isDark: isDark)
+        if !petWindows.isEmpty {
+            isFullscreenHidden = cfg.hideInFullscreen && petWindows.values.allSatisfy { $0.isFullscreenSuppressed }
+        }
+    }
+
+    private func syncInteractionOverlay(now: Double, isDark: Bool) {
+        let active = stateMachine.config.interactionEffectsEnabled ? stateMachine.activeInteractions(now: now) : []
+        guard isStageVisible, !active.isEmpty else {
+            interactionOverlay.update(links: [], screenFrame: .zero, darkMode: isDark)
+            return
+        }
+
+        var links: [InteractionVisualLink] = []
+        var unionRect: CGRect? = nil
+        for ix in active {
+            guard let fromPair = petWindows[ix.fromBot],
+                  let toPair = petWindows[ix.toBot],
+                  !fromPair.isFullscreenSuppressed,
+                  !toPair.isFullscreenSuppressed else {
+                continue
+            }
+            let fromPt = fromPair.spriteCenterScreenPoint()
+            let toPt = toPair.spriteCenterScreenPoint()
+            let duration = max(0.1, ix.expiresAt - ix.startedAt)
+            let progress = CGFloat(min(max((now - ix.startedAt) / duration, 0.0), 1.0))
+            links.append(InteractionVisualLink(
+                id: ix.id,
+                fromPoint: fromPt,
+                toPoint: toPt,
+                kindRaw: ix.kind.rawValue,
+                progress: progress,
+                summary: ix.summary.isEmpty ? nil : ix.summary
+            ))
+            let pairBox = CGRect(
+                x: min(fromPt.x, toPt.x) - 64.0,
+                y: min(fromPt.y, toPt.y) - 48.0,
+                width: abs(toPt.x - fromPt.x) + 128.0,
+                height: abs(toPt.y - fromPt.y) + 170.0
+            )
+            unionRect = unionRect.map { $0.union(pairBox) } ?? pairBox
+        }
+
+        guard let frame = unionRect, !links.isEmpty else {
+            interactionOverlay.update(links: [], screenFrame: .zero, darkMode: isDark)
+            return
+        }
+        interactionOverlay.alphaValue = isFullscreenHidden ? 0.0 : 1.0
+        interactionOverlay.update(links: links, screenFrame: frame.integral, darkMode: isDark)
     }
 
     private func resolveBubbleCollisions(_ plans: inout [String: PlannedBubblePlacement]) {
@@ -380,12 +692,14 @@ final class StageController: PetSpriteViewDelegate {
         for pair in petWindows.values {
             pair.hideAll(animated: animated)
         }
+        interactionOverlay.update(links: [], screenFrame: .zero, darkMode: PixelBubbleRenderer.isSystemDarkMode())
     }
 
     private func pruneStaleWindows(keeping activeIds: Set<String>) {
         for botId in Array(petWindows.keys) where !activeIds.contains(botId) {
             petWindows[botId]?.close()
             petWindows.removeValue(forKey: botId)
+            smoothedPeekOffsetByBot.removeValue(forKey: botId)
         }
     }
 
@@ -420,13 +734,23 @@ final class StageController: PetSpriteViewDelegate {
     func petView(_ view: PetSpriteView, didChangeHover hovering: Bool) {
         let now = Date().timeIntervalSince1970
         stateMachine.setHovered(botId: view.botId, hovering: hovering, now: now)
+        if !hovering,
+           let pair = petWindows[view.botId],
+           pair.peekUnionScreenRect != nil,
+           pair.containsPeekHoverPoint(NSEvent.mouseLocation) {
+            // Keep peek hovered while pointer remains inside the union of tucked + revealed frames.
+        } else {
+            stateMachine.setPeekHovered(botId: view.botId, hovered: hovering, now: now)
+        }
         if isStageVisible {
+            ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
         }
     }
 
     func petView(_ view: PetSpriteView, didBeginDragAtScreenCenter center: CGPoint) {
         let now = Date().timeIntervalSince1970
+        smoothedPeekOffsetByBot[view.botId] = 0.0
         draggingBotId = view.botId
         updateInteractionGuard()
         stateMachine.beginDrag(
@@ -457,6 +781,29 @@ final class StageController: PetSpriteViewDelegate {
             screenBottomY: Double(center.y),
             now: now
         )
+        if stateMachine.config.edgePeekEnabled {
+            let spriteW = stateMachine.spriteWidth
+            let spriteH = stateMachine.spriteHeight
+            let petFrame = CGRect(
+                x: center.x - spriteW * 0.5,
+                y: center.y,
+                width: spriteW,
+                height: spriteH
+            )
+            let visibleFrames = lastScreenFrames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : lastScreenFrames
+            let fullFrames = windowTracker.lastFullScreenFrames.isEmpty ? visibleFrames : windowTracker.lastFullScreenFrames
+            let targetVisible = PetGeometry.bestScreenFrame(for: center, frames: visibleFrames)
+            let targetFull = PetGeometry.bestScreenFrame(for: center, frames: fullFrames)
+            let detectedEdge = WindowTrackerCore.detectEdgePeek(
+                petFrame: petFrame,
+                visibleFrame: targetVisible,
+                adjacentScreenFrames: fullFrames,
+                currentScreenFrame: targetFull
+            )
+            stateMachine.setPeekEdge(botId: view.botId, edge: detectedEdge, now: now)
+        } else {
+            stateMachine.setPeekEdge(botId: view.botId, edge: .none, now: now)
+        }
         draggingBotId = nil
         updateInteractionGuard()
         ensureRenderTimerRunning(now: now)
@@ -476,12 +823,22 @@ final class StageController: PetSpriteViewDelegate {
         _ = triggerPetClick(botId: view.botId, allowSpeakOverride: nil, now: now)
     }
 
+    func petViewDidDoubleClick(_ view: PetSpriteView) {
+        let hostHint = stateMachine.bots[view.botId]?.hostApp ?? view.botId
+        _ = OrcaWindowTracker.activateHostApp(
+            hostHint: hostHint,
+            hostMode: stateMachine.config.hostMode,
+            customHostApps: stateMachine.config.customHostApps
+        )
+    }
+
     func petViewMenuItems(_ view: PetSpriteView) -> [PetContextMenuItem] {
-        let isAnchored = stateMachine.bots[view.botId]?.isAnchored ?? false
+        let botState = stateMachine.bots[view.botId]
         return PetContextMenuModel.buildItems(
             botId: view.botId,
-            isAnchored: isAnchored,
-            language: stateMachine.config.language
+            isAnchored: botState?.isAnchored ?? false,
+            language: stateMachine.config.language,
+            isPeeked: (botState?.peekEdge ?? .none) != .none
         )
     }
 
@@ -524,7 +881,15 @@ final class StageController: PetSpriteViewDelegate {
     private func performMenuAction(_ action: PetContextMenuAction, now: Double) {
         switch action {
         case .freeRoam(let botId):
+            stateMachine.setPeekEdge(botId: botId, edge: .none, now: now)
             stateMachine.setFreeRoam(botId: botId, now: now)
+            if isStageVisible {
+                syncAllPetWindows(now: now)
+            }
+
+        case .unpeek(let botId):
+            stateMachine.setPeekEdge(botId: botId, edge: .none, now: now)
+            smoothedPeekOffsetByBot.removeValue(forKey: botId)
             if isStageVisible {
                 syncAllPetWindows(now: now)
             }
@@ -576,6 +941,12 @@ final class StageController: PetSpriteViewDelegate {
                 return .error("invalid_json")
             }
             return handleEventJSON(json, now: now)
+
+        case ("POST", "/interaction"), ("POST", "/handoff"):
+            guard let json = parseJSONObject(req.body) else {
+                return .error("invalid_json")
+            }
+            return handleInteractionJSON(json, now: now)
 
         case ("POST", "/bubble"), ("POST", "/tts-preview"):
             guard let json = parseJSONObject(req.body) else {
@@ -708,6 +1079,30 @@ final class StageController: PetSpriteViewDelegate {
             performMenuAction(.freeRoam(botId: botId), now: now)
             return .json(["ok": true, "bot": botId, "anchored": false])
 
+        case "focus":
+            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
+                return .error("invalid_bot")
+            }
+            let hostHint = stateMachine.bots[botId]?.hostApp ?? botId
+            let result = OrcaWindowTracker.activateHostApp(
+                hostHint: hostHint,
+                hostMode: stateMachine.config.hostMode,
+                customHostApps: stateMachine.config.customHostApps
+            )
+            return .json([
+                "ok": true,
+                "bot": botId,
+                "focused": result.activated,
+                "bundle_id": result.bundleId as Any? ?? NSNull()
+            ])
+
+        case "unpeek":
+            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
+                return .error("invalid_bot")
+            }
+            performMenuAction(.unpeek(botId: botId), now: now)
+            return .json(["ok": true, "bot": botId, "peek_edge": "none"])
+
         case "hide":
             guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
                 return .error("invalid_bot")
@@ -745,6 +1140,61 @@ final class StageController: PetSpriteViewDelegate {
         default:
             return .error("unknown_pet_action")
         }
+    }
+
+    private func handleInteractionJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
+        guard let fromBot = BotIdNormalizer.normalize((json["fromBot"] ?? json["from_bot"]) as? String),
+              let toBot = BotIdNormalizer.normalize((json["toBot"] ?? json["to_bot"]) as? String),
+              fromBot != toBot else {
+            return .error("invalid_interaction")
+        }
+        let rawKind = json["kind"] as? String
+        let kind: BotInteractionKind
+        if let rawKind, !rawKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = BotInteractionKind(fuzzy: rawKind) else {
+                return .error("invalid_interaction")
+            }
+            kind = parsed
+        } else {
+            kind = .handoff
+        }
+        let fromDisplayName = (json["fromDisplayName"] ?? json["from_display_name"]) as? String
+        let toDisplayName = (json["toDisplayName"] ?? json["to_display_name"]) as? String
+        let summary = json["summary"] as? String
+        let source = ((json["source"] ?? json["origin"]) as? String) ?? "orca"
+        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"]) ?? StageStateMachine.interactionDefaultDurationSec
+        let summon = JSONTypeHelper.bool(json["summon"]) ?? true
+
+        guard stateMachine.config.interactionEffectsEnabled else {
+            return .json(["ok": true, "interaction_id": NSNull(), "skipped": "disabled"])
+        }
+        guard let ix = stateMachine.handleInteraction(
+            fromBot: fromBot,
+            toBot: toBot,
+            fromDisplayName: fromDisplayName,
+            toDisplayName: toDisplayName,
+            kind: kind,
+            summary: summary,
+            source: source,
+            durationSec: durationSec,
+            summon: summon,
+            now: now
+        ) else {
+            return .error("invalid_interaction")
+        }
+        syncRuntimeState()
+        windowTracker.pollNow()
+        if isStageVisible {
+            ensureRenderTimerRunning(now: now)
+            syncAllPetWindows(now: now)
+        }
+        return .json([
+            "ok": true,
+            "interaction_id": ix.id,
+            "from_bot": ix.fromBot,
+            "to_bot": ix.toBot,
+            "kind": ix.kind.rawValue
+        ])
     }
 
     private func handleEventJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
@@ -797,6 +1247,7 @@ final class StageController: PetSpriteViewDelegate {
                 engagedBots: engagedBots,
                 now: now
             )
+            drainAndPlaySoundAlerts(now: now)
             syncRuntimeState()
             if isStageVisible {
                 syncAllPetWindows(now: now)
@@ -823,7 +1274,14 @@ final class StageController: PetSpriteViewDelegate {
             let displayName = (json["displayName"] ?? json["display_name"]) as? String
             let outcome = json["outcome"] as? String
             let message = json["message"] as? String
-            stateMachine.handleAgentStatus(
+            let activity = BotActivityKind(fuzzy: json["activity"] as? String)
+            let toolName = (json["tool"] ?? json["tool_name"] ?? json["toolName"]) as? String
+            let toolCount = JSONTypeHelper.int(json["tool_count"] ?? json["toolCount"])
+            let bigTask = JSONTypeHelper.bool(json["big_task"] ?? json["bigTask"])
+            let asyncAskTs = JSONTypeHelper.double(json["async_ask_ts"] ?? json["asyncAskTs"])
+            let hostApp = (json["host_app"] ?? json["hostApp"]) as? String
+            let turnId = (json["turn_id"] ?? json["turnId"]) as? String
+            stateMachine.handleEvent(
                 bot: botId,
                 displayName: displayName,
                 state: state,
@@ -831,10 +1289,19 @@ final class StageController: PetSpriteViewDelegate {
                 message: message,
                 origin: origin,
                 sourceLabel: sourceLabel,
+                activity: activity,
+                toolName: toolName,
+                toolCount: toolCount,
+                bigTask: bigTask,
+                asyncAskTs: asyncAskTs,
+                hostApp: hostApp,
+                turnId: turnId,
                 now: now
             )
+            drainAndPlaySoundAlerts(now: now)
             syncRuntimeState()
             if isStageVisible {
+                ensureRenderTimerRunning(now: now)
                 syncAllPetWindows(now: now)
             }
             if state == .done && ttsClient.isConfigured {
@@ -1193,6 +1660,9 @@ final class StageController: PetSpriteViewDelegate {
             "using_procedural_fallback": petResolver.discovery.loadedCount == 0,
             "active_count": stateMachine.bots.count,
             "active_bots": activeBotsJSON(),
+            "active_interactions": stateMachine.activeInteractions(now: now).map { $0.jsonObject() },
+            "fullscreen_hidden": isFullscreenHidden,
+            "option_passthrough": isOptionPassthroughActive,
             "hidden_bots": Array(stateMachine.hiddenBots).sorted(),
             "placements": placementsDict,
             "pet_window_count": petWindows.count,

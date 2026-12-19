@@ -14,6 +14,7 @@ final class OrcaWindowTracker {
     private var hasActiveBots: Bool = false
     private var hostMode: HostMode = .hosts
     private var customHostApps: [String] = []
+    private var hideInFullscreen: Bool = true
     private var isInteracting: Bool = false
     private var interactionGraceUntil: Double = 0.0
     private var wasHostFrontmost: Bool = false
@@ -33,6 +34,18 @@ final class OrcaWindowTracker {
     )
 
     public private(set) var lastScreenFrames: [CGRect] = []
+    public private(set) var lastFullScreenFrames: [CGRect] = []
+    public private(set) var fullscreenDisplayIDs: Set<CGDirectDisplayID> = []
+    public private(set) var isFullscreenHidden: Bool = false
+
+    func isFullscreen(on screen: NSScreen?) -> Bool {
+        guard !fullscreenDisplayIDs.isEmpty else { return false }
+        guard let screen else { return isFullscreenHidden }
+        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return false
+        }
+        return fullscreenDisplayIDs.contains(CGDirectDisplayID(num.uint32Value))
+    }
 
     func start() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -83,21 +96,68 @@ final class OrcaWindowTracker {
         enabled: Bool,
         hasActiveBots: Bool,
         hostMode: HostMode? = nil,
-        customHostApps: [String]? = nil
+        customHostApps: [String]? = nil,
+        hideInFullscreen: Bool? = nil
     ) {
         let nextMode = hostMode ?? self.hostMode
         let nextCustom = customHostApps ?? self.customHostApps
+        let nextHideFS = hideInFullscreen ?? self.hideInFullscreen
         let changed = (self.isEnabled != enabled)
             || (self.hasActiveBots != hasActiveBots)
             || (self.hostMode != nextMode)
             || (self.customHostApps != nextCustom)
+            || (self.hideInFullscreen != nextHideFS)
         self.isEnabled = enabled
         self.hasActiveBots = hasActiveBots
         self.hostMode = nextMode
         self.customHostApps = nextCustom
+        self.hideInFullscreen = nextHideFS
         if changed {
             pollNow()
         }
+    }
+
+    @discardableResult
+    static func activateHostApp(
+        hostHint: String?,
+        hostMode: HostMode = .hosts,
+        customHostApps: [String] = []
+    ) -> (activated: Bool, bundleId: String?) {
+        let running = NSWorkspace.shared.runningApplications
+        let lowerHint = hostHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func matchApp(_ app: NSRunningApplication, target: String) -> Bool {
+            let bundle = app.bundleIdentifier?.lowercased() ?? ""
+            let name = app.localizedName?.lowercased() ?? ""
+            if bundle == target || name == target {
+                return true
+            }
+            if let matched = WindowTrackerCore.matchHostApp(
+                bundleId: app.bundleIdentifier,
+                appName: app.localizedName,
+                hostMode: hostMode == .standalone ? .hosts : hostMode,
+                customHostApps: customHostApps
+            ) {
+                return matched.id.lowercased() == target || matched.displayName.lowercased() == target
+            }
+            return false
+        }
+
+        var targetApp: NSRunningApplication? = nil
+        if let lowerHint, !lowerHint.isEmpty {
+            targetApp = running.first { matchApp($0, target: lowerHint) }
+        }
+        if targetApp == nil {
+            targetApp = running.first { $0.bundleIdentifier?.lowercased() == Self.orcaBundleID }
+        }
+        guard let app = targetApp else {
+            return (false, nil)
+        }
+        if app.isHidden {
+            app.unhide()
+        }
+        let ok = app.activate(options: [.activateIgnoringOtherApps])
+        return (ok, app.bundleIdentifier)
     }
 
     func setInteracting(_ active: Bool, graceSec: Double = 0.15) {
@@ -119,6 +179,7 @@ final class OrcaWindowTracker {
         let screens = NSScreen.screens
         let visibleFrames = screens.map { $0.visibleFrame }
         lastScreenFrames = visibleFrames
+        lastFullScreenFrames = screens.map { $0.frame }
 
         let primaryScreenHeight: CGFloat = {
             if let primary = screens.first(where: { $0.frame.origin == .zero }) {
@@ -139,7 +200,7 @@ final class OrcaWindowTracker {
         let snapshots: [CGWindowSnapshot]
         if hostMode == .standalone {
             matchedHosts = []
-            snapshots = []
+            snapshots = (hideInFullscreen && isEnabled && hasActiveBots) ? fetchWindowSnapshots() : []
         } else {
             var collected: [RunningHostApp] = []
             for app in NSWorkspace.shared.runningApplications {
@@ -166,8 +227,67 @@ final class OrcaWindowTracker {
             matchedHosts = collected
             let hasFrontCandidate = matchedHosts.contains { $0.pid == frontPID && !$0.isHidden }
                 || (frontPID == ownPID && lastActiveHostPID != nil)
-            snapshots = (hasFrontCandidate || hostMode == .orca) ? fetchWindowSnapshots() : []
+            let needSnapshotsForFullscreen = hideInFullscreen && isEnabled && hasActiveBots
+            snapshots = (hasFrontCandidate || hostMode == .orca || needSnapshotsForFullscreen) ? fetchWindowSnapshots() : []
         }
+
+        // Detect fullscreen occlusion independently per display (never hide a secondary-screen pet when only the main display is fullscreen).
+        var nextFullscreenDisplayIDs: Set<CGDirectDisplayID> = []
+        if hideInFullscreen && isEnabled && hasActiveBots,
+           let frontPID,
+           frontPID != ownPID {
+            let frontBundle = frontApp?.bundleIdentifier
+            var allowedBundles = WindowTrackerCore.defaultAllowedHostBundleIds
+            for raw in customHostApps {
+                let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !lower.isEmpty { allowedBundles.insert(lower) }
+            }
+            let frontAppKitWindows = snapshots
+                .filter { $0.ownerPID == frontPID && $0.layer == 0 && $0.alpha > 0.05 }
+                .map { WindowTrackerCore.convertCGToAppKit(cgRect: $0.cgBounds, primaryScreenHeight: primaryScreenHeight) }
+            let dockWindows = snapshots
+                .filter { $0.ownerName == "Dock" && $0.layer == 0 && $0.alpha > 0.5 }
+                .map { WindowTrackerCore.convertCGToAppKit(cgRect: $0.cgBounds, primaryScreenHeight: primaryScreenHeight) }
+
+            for screen in screens {
+                let sFrame = screen.frame
+                let safeTop: CGFloat = {
+                    if #available(macOS 12.0, *) {
+                        return screen.safeAreaInsets.top
+                    }
+                    return 0.0
+                }()
+                let candidateWindow = frontAppKitWindows
+                    .filter { $0.intersects(sFrame) }
+                    .max { a, b in
+                        let ia = a.intersection(sFrame)
+                        let ib = b.intersection(sFrame)
+                        return (ia.width * ia.height) < (ib.width * ib.height)
+                    }
+                // Dock full overlay check must verify BOTH origin and size on this specific screen.
+                let dockHasFullOverlay = dockWindows.contains { rect in
+                    abs(rect.origin.x - sFrame.origin.x) <= 2.0
+                        && abs(rect.origin.y - sFrame.origin.y) <= 2.0
+                        && rect.width >= sFrame.width - 2.0
+                        && rect.height >= sFrame.height - 2.0
+                }
+                if WindowTrackerCore.isFullscreenOccluded(
+                    frontWindowBounds: candidateWindow,
+                    frontBundleId: frontBundle,
+                    screenFrame: sFrame,
+                    screenVisibleFrame: screen.visibleFrame,
+                    safeAreaTop: safeTop,
+                    dockHasFullOverlay: dockHasFullOverlay,
+                    allowedHostBundleIds: allowedBundles
+                ) {
+                    if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                        nextFullscreenDisplayIDs.insert(CGDirectDisplayID(num.uint32Value))
+                    }
+                }
+            }
+        }
+        fullscreenDisplayIDs = nextFullscreenDisplayIDs
+        isFullscreenHidden = !nextFullscreenDisplayIDs.isEmpty
 
         let effectiveInteracting = isInteracting || (now < interactionGraceUntil)
         let decision = WindowTrackerCore.evaluateHost(

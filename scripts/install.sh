@@ -83,9 +83,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -211,6 +211,11 @@ except Exception:
     print(m.group(1) if m else "")
 ' "${out}")"
     if [[ -n "${fp}" ]]; then
+      if grep -q '"hooks"' <<< "${out}"; then
+        echo "   Approving ${action} for ${PLUGIN_ID} (includes contributes.hooks)"
+      else
+        echo "   Approving ${action} for ${PLUGIN_ID}"
+      fi
       "${ORCA_BIN}" plugin "${action}" "$@" --approve "${fp}" --json >/dev/null
       return 0
     fi
