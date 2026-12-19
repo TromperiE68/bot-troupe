@@ -74,7 +74,7 @@ if [[ ! -f "${TOKEN_PATH}" ]]; then
   exit 1
 fi
 AUTH_TOKEN="$(tr -d '\r\n' < "${TOKEN_PATH}")"
-STATE_JSON="$(curl -fsS -H "Authorization: Bearer ${AUTH_TOKEN}" "http://127.0.0.1:${STAGE_PORT}/state")"
+STATE_JSON="$(curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "${AUTH_TOKEN}") "http://127.0.0.1:${STAGE_PORT}/state")"
 python3 -c '
 import json, os, sys
 raw = sys.argv[1]
@@ -82,10 +82,34 @@ home = os.path.expanduser("~")
 d = json.loads(raw)
 assert d.get("ok") is True, d
 assert "tts_cache" not in d, "GET /state must not dump historical tts_cache"
+assert "active_interactions" in d and isinstance(d["active_interactions"], list), (
+    "GET /state must include active_interactions list"
+)
 assert home not in raw, f"GET /state leaked raw home path: {home}"
 cache_cnt = d.get("tts_cache_count", 0)
-print(f"   Auth guard (HTTP {sys.argv[2]}) & /state redaction OK (tts_cache_count={cache_cnt})")
+inter_cnt = len(d["active_interactions"])
+print(
+    f"   Auth guard (HTTP {sys.argv[2]}) & /state redaction OK "
+    f"(tts_cache_count={cache_cnt}, active_interactions={inter_cnt})"
+)
 ' "${STATE_JSON}" "${UNAUTH_CODE}"
+
+PRIV_OUT="$(curl -sS -w '\n%{http_code}' -X POST \
+  -H "Content-Type: application/json" \
+  -H @<(printf 'Authorization: Bearer %s\n' "${AUTH_TOKEN}") \
+  -d '{"crosspet_bridge_enabled": true}' \
+  "http://127.0.0.1:${STAGE_PORT}/config")"
+PRIV_CODE="$(printf '%s\n' "${PRIV_OUT}" | tail -n 1)"
+PRIV_BODY="$(printf '%s\n' "${PRIV_OUT}" | sed '$d')"
+if [[ "${PRIV_CODE}" != "403" ]]; then
+  echo "ERROR: Privileged POST /config (crosspet_bridge_enabled) expected 403, got ${PRIV_CODE}: ${PRIV_BODY}" >&2
+  exit 1
+fi
+if ! grep -q "forbidden_config_fields" <<< "${PRIV_BODY}"; then
+  echo "ERROR: Privileged POST /config expected forbidden_config_fields in 403 body, got: ${PRIV_BODY}" >&2
+  exit 1
+fi
+echo "   Privileged key guard (crosspet_bridge_enabled -> HTTP 403) OK."
 
 echo "==> [4/5] Orca plugin status (${PLUGIN_ID})"
 PLUGIN_LINE="$("${ORCA_BIN}" plugin list | awk -v id="${PLUGIN_ID}" '$1 == id {print; found=1} END {exit !found}' || true)"

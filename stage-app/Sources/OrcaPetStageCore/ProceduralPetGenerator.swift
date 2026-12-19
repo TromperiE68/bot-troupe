@@ -148,7 +148,6 @@ public enum ProceduralPetGenerator {
         var happyEyes = false
         var dizzyEyes = false
         var stepPhase = 0
-        var waveArmUp = false
 
         switch animation {
         case .idle:
@@ -165,7 +164,6 @@ public enum ProceduralPetGenerator {
         case .waving:
             happyEyes = true
             bobY = (frameIndex % 2 == 1) ? 1 : 0
-            waveArmUp = (frameIndex % 2 == 1)
         case .jumping:
             let heights = [0, 2, 4, 2, 0]
             bobY = heights[frameIndex % heights.count]
@@ -321,38 +319,119 @@ public enum ProceduralPetGenerator {
 
         // State accents
         if animation == .waving {
-            let armY = waveArmUp ? (by + 8) : (by + 6)
+            let armLift = [0, 2, 3, 1][frameIndex % 4]
+            let armY = by + 6 + armLift
             fillRect(bx + 12, armY, 3, 2, pal.outline)
             px(bx + 13, armY, pal.bodyLight)
             px(bx + 14, armY + 1, pal.face)
+            // Small tucked balance hand on the opposite side
+            fillRect(bx - 1, by + 3, 2, 2, pal.outline)
+            px(bx, by + 3, pal.bodyLight)
+            // Twinkling greeting dot near the raised hand
+            let sparkX = (frameIndex % 2 == 0) ? bx + 15 : bx + 14
+            let sparkY = armY + 3
+            px(sparkX, sparkY, frameIndex % 2 == 0 ? pal.sparkGold : pal.sparkCyan)
+        } else if animation == .runningRight || animation == .runningLeft {
+            // Kinetic trailing dust puff behind the rear foot
+            if frameIndex % 2 == 0 {
+                let dustX = (animation == .runningRight) ? (bx - 2) : (bx + 13)
+                px(dustX, 1, pal.faceShade, alpha: 0.72)
+                px(dustX + (animation == .runningRight ? -1 : 1), 2, pal.faceShade, alpha: 0.45)
+            }
         } else if animation == .running {
-            let s1Y = by + 10 + (frameIndex % 3)
-            let s2Y = by + 11 + ((frameIndex + 1) % 3)
-            px(bx - 2, s1Y, pal.sparkCyan)
-            px(bx + 13, s2Y, pal.sparkGold)
-            let lHand = (frameIndex % 2 == 0) ? by + 3 : by + 4
-            let rHand = (frameIndex % 2 == 0) ? by + 4 : by + 3
+            let phase = frameIndex % 3
+            let s1Y = by + 9 + phase
+            let s2Y = by + 10 + ((phase + 1) % 3)
+            let leftSparkColor = (frameIndex % 2 == 0) ? pal.sparkCyan : pal.sparkGold
+            let rightSparkColor = (frameIndex % 2 == 0) ? pal.sparkGold : pal.sparkCyan
+            px(bx - 2, s1Y, leftSparkColor)
+            px(bx + 13, s2Y, rightSparkColor)
+            if frameIndex % 2 == 1 {
+                px(bx - 3, s1Y - 1, rightSparkColor, alpha: 0.70)
+                px(bx + 14, s2Y + 1, leftSparkColor, alpha: 0.70)
+            }
+            // Swinging working hands with tiny glowing accent dot
+            let lHand = (frameIndex % 2 == 0) ? by + 3 : by + 5
+            let rHand = (frameIndex % 2 == 0) ? by + 5 : by + 3
             fillRect(bx - 1, lHand, 2, 2, pal.outline)
             px(bx, lHand, pal.bodyLight)
             fillRect(bx + 11, rHand, 2, 2, pal.outline)
             px(bx + 11, rHand, pal.bodyLight)
+            if frameIndex % 3 == 0 {
+                px(bx - 2, 1, pal.faceShade, alpha: 0.65)
+            } else if frameIndex % 3 == 2 {
+                px(bx + 13, 1, pal.faceShade, alpha: 0.65)
+            }
         } else if animation == .waiting {
             let dotPhase = frameIndex % 3
-            px(bx + 13, by + 13, dotPhase == 0 ? pal.sparkGold : pal.outline)
-            px(bx + 15, by + 13, dotPhase == 1 ? pal.sparkGold : pal.outline)
-            px(bx + 17, by + 13, dotPhase == 2 ? pal.sparkGold : pal.outline)
+            for idx in 0..<3 {
+                let isLit = (dotPhase == idx)
+                let dx = bx + 13 + idx * 2
+                let dy = by + 13 + (isLit ? 1 : 0)
+                px(dx, dy, isLit ? pal.sparkGold : pal.outline)
+            }
         } else if animation == .failed {
-            fillRect(bx + 14, by + 11, 2, 3, pal.alertRed)
-            fillRect(bx + 14, by + 9, 2, 1, pal.alertRed)
+            let alertLift = (frameIndex % 2 == 0) ? 0 : 1
+            fillRect(bx + 13, by + 11 + alertLift, 2, 3, pal.alertRed)
+            fillRect(bx + 13, by + 9 + alertLift, 2, 1, pal.alertRed)
+            // Small shaking sweat droplet
+            px(bx - 2, by + 9 - (frameIndex % 2), pal.sparkCyan, alpha: 0.85)
         } else if animation == .review {
-            let starY = by + 13 + (frameIndex % 2)
-            px(bx + 14, starY, pal.okGreen)
-            px(bx + 13, starY + 1, pal.sparkGold)
-            px(bx + 15, starY + 1, pal.sparkGold)
-            px(bx + 14, starY + 2, pal.okGreen)
-        } else if animation == .jumping && bobY >= 2 {
-            px(bx - 2, by + 12, pal.sparkGold)
-            px(bx + 14, by + 13, pal.sparkCyan)
+            // Celebratory double cross-sparkles + raised cheering nubs
+            let starOffset = frameIndex % 2
+            let rightStarY = by + 12 + starOffset
+            px(bx + 14, rightStarY, pal.okGreen)
+            px(bx + 13, rightStarY + 1, pal.sparkGold)
+            px(bx + 15, rightStarY + 1, pal.sparkGold)
+            px(bx + 14, rightStarY + 2, pal.okGreen)
+            px(bx + 14, rightStarY + 1, pal.eyeShine)
+
+            let leftStarY = by + 13 - starOffset
+            px(bx - 2, leftStarY, frameIndex % 3 == 0 ? pal.sparkGold : pal.sparkCyan)
+            if frameIndex % 2 == 0 {
+                px(bx - 3, leftStarY + 1, pal.sparkGold, alpha: 0.78)
+                px(bx - 1, leftStarY + 1, pal.sparkGold, alpha: 0.78)
+                px(bx - 2, leftStarY + 2, pal.sparkCyan, alpha: 0.78)
+            }
+
+            let cheerY = by + 6 + starOffset
+            fillRect(bx - 1, cheerY, 2, 2, pal.outline)
+            px(bx, cheerY, pal.bodyLight)
+            fillRect(bx + 11, cheerY, 2, 2, pal.outline)
+            px(bx + 11, cheerY, pal.bodyLight)
+        } else if animation == .jumping {
+            let phase = frameIndex % 5
+            if phase == 0 || phase == 4 {
+                // Ground crouch / landing puff
+                px(bx - 1, 1, pal.faceShade, alpha: 0.78)
+                px(bx - 2, 1, pal.faceShade, alpha: 0.45)
+                px(bx + 12, 1, pal.faceShade, alpha: 0.78)
+                px(bx + 13, 1, pal.faceShade, alpha: 0.45)
+                fillRect(bx - 1, by + 3, 2, 2, pal.outline)
+                px(bx, by + 3, pal.bodyLight)
+                fillRect(bx + 11, by + 3, 2, 2, pal.outline)
+                px(bx + 11, by + 3, pal.bodyLight)
+            } else if phase == 2 {
+                // Apex joy: raised arms + twin side sparkles
+                fillRect(bx - 1, by + 7, 2, 2, pal.outline)
+                px(bx, by + 8, pal.bodyLight)
+                fillRect(bx + 11, by + 7, 2, 2, pal.outline)
+                px(bx + 11, by + 8, pal.bodyLight)
+                px(bx - 2, by + 11, pal.sparkGold)
+                px(bx - 3, by + 10, pal.sparkCyan, alpha: 0.75)
+                px(bx + 13, by + 12, pal.sparkCyan)
+                px(bx + 14, by + 11, pal.sparkGold, alpha: 0.75)
+            } else {
+                // Liftoff / descent velocity ticks + mid arms
+                fillRect(bx - 1, by + 5, 2, 2, pal.outline)
+                px(bx, by + 6, pal.bodyLight)
+                fillRect(bx + 11, by + 5, 2, 2, pal.outline)
+                px(bx + 11, by + 6, pal.bodyLight)
+                px(bx + 2, max(1, by - 2), pal.sparkCyan, alpha: 0.65)
+                px(bx + 9, max(1, by - 2), pal.sparkGold, alpha: 0.65)
+                px(bx - 2, by + 12, pal.sparkGold)
+                px(bx + 14, by + 13, pal.sparkCyan)
+            }
         }
 
         return ctx.makeImage()

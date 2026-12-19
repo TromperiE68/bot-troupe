@@ -4,6 +4,45 @@ export type DockEdge = 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer
 export type ResolvedDockMode = 'bottom-left' | 'bottom-right' | 'above-composer'
 export type StageErrorKind = 'unreachable' | 'auth_failed' | 'port_conflict' | null
 
+export type BotActivityKind =
+  | 'thinking'
+  | 'reading'
+  | 'coding'
+  | 'running_cmd'
+  | 'searching'
+  | 'compacting'
+  | 'asking'
+  | 'proud'
+
+export type BotInteractionKind =
+  | 'handoff'
+  | 'question'
+  | 'reply'
+  | 'dispatch'
+  | 'worker_done'
+  | 'collab'
+
+export type PeekEdge = 'none' | 'left' | 'right'
+
+export interface StageConfigPatch {
+  edgePeekEnabled?: boolean
+  hideInFullscreen?: boolean
+  optionPassthroughEnabled?: boolean
+  askingSoundEnabled?: boolean
+  doneSoundEnabled?: boolean
+  interactionEffectsEnabled?: boolean
+}
+
+export interface StageInteractionSummary {
+  id: string
+  fromBot: string
+  toBot: string
+  kind: BotInteractionKind
+  summary: string | null
+  startedAt: number
+  expiresAt: number
+}
+
 export interface DiscoveredBot {
   id: string
   displayName: string
@@ -34,6 +73,11 @@ export interface StageActiveBot {
   bubbleText: string | null
   bubbleKind: string | null
   bubbleFromTTS: boolean
+  activity?: BotActivityKind | null
+  toolCount?: number
+  facing?: 'left' | 'right'
+  peekEdge?: PeekEdge
+  hostApp?: string | null
 }
 
 export interface StagePanelSnapshot {
@@ -56,6 +100,15 @@ export interface StagePanelSnapshot {
   resolvedDockMode: ResolvedDockMode
   engagedWindowSec: number
   maxConcurrentPets: number
+  edgePeekEnabled: boolean
+  hideInFullscreen: boolean
+  optionPassthroughEnabled: boolean
+  askingSoundEnabled: boolean
+  doneSoundEnabled: boolean
+  interactionEffectsEnabled: boolean
+  fullscreenHidden?: boolean
+  optionPassthrough?: boolean
+  activeInteractions?: StageInteractionSummary[]
   discoveredPetsCount: number
   usingProceduralFallback: boolean
   ttsConfigured: boolean
@@ -89,6 +142,7 @@ declare module 'orca' {
     'stage.setHostMode': { input: { hostMode: HostMode }; output: StageActionResult }
     'stage.setDockEdge': { input: { dockEdge: DockEdge }; output: StageActionResult }
     'stage.setClickVoice': { input: { ttsSpeakEnabled: boolean }; output: StageActionResult }
+    'stage.setConfig': { input: StageConfigPatch; output: StageActionResult }
     'stage.unhideBot': { input: { botId: string }; output: StageActionResult }
     'stage.showAllHidden': { output: StageActionResult }
     'stage.unpinBot': { input: { botId: string }; output: StageActionResult }

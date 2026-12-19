@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "orca-pet-stage",
   "name": "Orca Pet Stage",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Interactive native macOS 16-bit pixel desktop pets for Orca bots with smart edge docking, automatic .codex-pet discovery, dragging, click reactions, and speech bubbles.",
   "engines": {
     "orca": ">=1.4.300"
@@ -31,6 +31,24 @@
       },
       {
         "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.after",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.prompt.before",
+        "onError": "pass"
+      },
+      {
+        "event": "terminal.send",
+        "onError": "pass"
       }
     ],
     "commands": [

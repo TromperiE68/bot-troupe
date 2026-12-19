@@ -28,6 +28,7 @@ public enum PetEventOrigin: String, Codable, Equatable, Sendable {
 public enum AgentEventState: String, Codable, Sendable {
     case working
     case waiting
+    case asking
     case blocked
     case failed
     case done
@@ -38,6 +39,7 @@ public enum AgentEventState: String, Codable, Sendable {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "working", "running", "active": self = .working
         case "waiting", "needs-you", "needs_you": self = .waiting
+        case "asking", "ask", "permission", "elicitation", "approval": self = .asking
         case "blocked": self = .blocked
         case "failed", "failure", "error": self = .failed
         case "done", "completed", "success", "review": self = .done
@@ -51,7 +53,9 @@ public enum BubbleKind: String, Codable, Sendable {
     case tts
     case done
     case waiting
+    case asking
     case failed
+    case interaction
     case chat
 }
 
@@ -97,7 +101,7 @@ public struct PetBubble: Equatable, Sendable {
     }
 
     public var effectiveExpiresAt: Double? {
-        if kind == .waiting && !isFromTTS && expiresAt == nil {
+        if (kind == .waiting || kind == .asking) && !isFromTTS && expiresAt == nil {
             return nil
         }
         if let exp = expiresAt {
@@ -195,9 +199,32 @@ public struct StageBotState: Equatable, Sendable {
     public var sourceLabel: String? = nil
     public var lastExternalHeartbeatAt: Double? = nil
     public var pendingLeaveAfterInteraction: Bool = false
+    public var activity: BotActivityKind? = nil
+    public var toolCallsInTurn: Int = 0
+    public var lastTurnId: String? = nil
+    /// Explicit facing override (`true` = right, `false` = left, `nil` = derive from animation).
+    public var facingOverride: Bool? = nil
+    public var peekEdge: PeekEdge = .none
+    public var peekRevealed: Bool = false
+    public var hostApp: String? = nil
+    public var activeInteractionId: String? = nil
+    public var peekHoverStartedAt: Double? = nil
+    public var peekHoverEndedAt: Double? = nil
+    public var peekAutoHideAfterAt: Double? = nil
 
     public var isAnchored: Bool {
         placement != nil
+    }
+
+    public var resolvedFacing: String {
+        if let override = facingOverride {
+            return override ? "right" : "left"
+        }
+        switch animation {
+        case .runningLeft: return "left"
+        case .runningRight: return "right"
+        default: return "right"
+        }
     }
 
     public func jsonObject(petPackId: String? = nil, screenPosition: CGPoint? = nil) -> [String: Any] {
@@ -211,6 +238,13 @@ public struct StageBotState: Equatable, Sendable {
             "phase": phase.label,
             "origin": origin.rawValue,
             "source": sourceLabel as Any? ?? NSNull(),
+            "activity": activity?.rawValue as Any? ?? NSNull(),
+            "tool_count": toolCallsInTurn,
+            "facing": resolvedFacing,
+            "peek_edge": peekEdge.rawValue,
+            "peek_revealed": peekRevealed,
+            "host_app": hostApp as Any? ?? NSNull(),
+            "active_interaction_id": activeInteractionId as Any? ?? NSNull(),
             "x": (x * 10.0).rounded() / 10.0,
             "target_x": (targetX * 10.0).rounded() / 10.0,
             "anchored": isAnchored,
@@ -258,6 +292,14 @@ private struct DragRollbackSnapshot {
     let anchoredY: Double
     let phase: BotStagePhase
     let pendingLeaveAfterInteraction: Bool
+    let peekEdge: PeekEdge
+    let peekRevealed: Bool
+}
+
+private struct ActiveInteractionRecord {
+    let interaction: StageInteraction
+    var replyDueAt: Double?
+    var replyDelivered: Bool
 }
 
 public final class StageStateMachine: @unchecked Sendable {
@@ -270,6 +312,19 @@ public final class StageStateMachine: @unchecked Sendable {
     public static let waitingDimAfterSec: Double = 20.0
     public static let waitingDimmedAlpha: Double = 0.55
     public static let failedHoldSec: Double = 5.0
+    public static let proudHoldSec: Double = 5.0
+    public static let bigTaskToolThreshold: Int = 8
+    public static let asyncAskWindowSec: Double = 5.0
+    public static let interactionDefaultDurationSec: Double = 7.0
+    public static let interactionReplyDelaySec: Double = 1.2
+    public static let maxInteractionPairSpacingPt: Double = 240.0
+    public static let collabDurationSec: Double = 4.5
+    public static let collabPairWindowSec: Double = 4.0
+    public static let collabGlobalCooldownSec: Double = 120.0
+    public static let collabPairCooldownSec: Double = 300.0
+    public static let peekRevealDelaySec: Double = 0.15
+    public static let peekHideDelaySec: Double = 0.30
+    public static let peekAutoHideAfterDoneSec: Double = 10.0
     public static let ttsPostPlayHoldSec: Double = 2.5
     public static let clickSpeechRenewHoldSec: Double = 1.5
     public static let maxReviewHoldSec: Double = 14.0
@@ -287,6 +342,7 @@ public final class StageStateMachine: @unchecked Sendable {
     public private(set) var bots: [String: StageBotState] = [:]
     /// Raw persisted placements (never overwritten by temporary clamping when a monitor is unplugged).
     public private(set) var placements: [String: PetPlacement] = [:]
+    public private(set) var persistedPeekEdges: [String: PeekEdge] = [:]
     public private(set) var hiddenBots: Set<String> = []
     public let registry: BotRegistry
     public let ttsMatcher: TTSMatcher
@@ -303,6 +359,15 @@ public final class StageStateMachine: @unchecked Sendable {
     private var messageRotationCounter: UInt64 = 0
     private var dragRollbacks: [String: DragRollbackSnapshot] = [:]
     private var recentClickSpeechByBot: [String: (phrase: String, clickedAt: Double)] = [:]
+    private var activeInteractionsById: [String: ActiveInteractionRecord] = [:]
+    private var interactionSeq: UInt64 = 0
+    private var pendingSoundAlerts: [SoundAlertEvent] = []
+    private var emittedSoundKeys: [String: Double] = [:]
+    private var askingEpisodeByBot: [String: String] = [:]
+    private var soundEpisodeSeq: UInt64 = 0
+    private var recentWorkEndByBot: [String: Double] = [:]
+    private var lastGlobalCollabAt: Double = -.greatestFiniteMagnitude
+    private var lastPairCollabAt: [String: Double] = [:]
 
     public init(
         config: StageConfig = .default,
@@ -326,6 +391,7 @@ public final class StageStateMachine: @unchecked Sendable {
         if let persisted = stateStore?.load() {
             self.placements = persisted.placements
             self.hiddenBots = Set(persisted.hiddenBots)
+            self.persistedPeekEdges = persisted.peekEdges
         }
 
         let now = Date().timeIntervalSince1970
@@ -375,8 +441,18 @@ public final class StageStateMachine: @unchecked Sendable {
     /// Returns `true` when any pet needs 60fps smooth motion (walking, dragging, landing squash, hop, bubble fade/pop-in).
     /// When `false`, the render timer can relax to low-power 8–10Hz cadence matching sprite frame changes.
     public func needsHighRefreshRate(now: Double) -> Bool {
+        if activeInteractionsById.values.contains(where: { now < $0.interaction.expiresAt }) {
+            return true
+        }
         for state in bots.values {
             if state.isDragging { return true }
+            // Keep high refresh ONLY during active peek slide/hover transitions (never lock 60fps on sustained `.asking`).
+            if state.peekEdge != .none {
+                if (state.peekHoverStartedAt != nil && !state.peekRevealed)
+                    || (state.peekHoverEndedAt != nil && state.peekRevealed) {
+                    return true
+                }
+            }
             if let dropAt = state.lastDropAt, (now - dropAt) <= Self.landingSquashSec + 0.04 { return true }
             if let reactEnd = state.clickReactionEndsAt, now < reactEnd { return true }
             switch state.phase {
@@ -453,6 +529,10 @@ public final class StageStateMachine: @unchecked Sendable {
                 state.placement = resolvedClampedPlacement(from: rawPlacement)
             }
             bots[botId] = state
+        }
+
+        if !next.interactionEffectsEnabled {
+            clearAllInteractions()
         }
 
         if oldDuty != next.dutyBot {
@@ -545,6 +625,7 @@ public final class StageStateMachine: @unchecked Sendable {
         for (botId, state) in bots {
             if state.isSimulated || state.isResident || state.phase == .leaving { continue }
             if state.origin == .external { continue }
+            if state.activeInteractionId != nil { continue }
             if config.dutyBot == botId { continue }
             // Never evict a bot actively working or waiting on the user just because the 10-minute engaged timer elapsed
             if config.appearanceScope == .engaged && Self.isActiveWorkPhase(state.phase) {
@@ -581,6 +662,45 @@ public final class StageStateMachine: @unchecked Sendable {
     }
 
     @discardableResult
+    public func handleEvent(
+        bot rawBotId: String,
+        displayName: String? = nil,
+        state: AgentEventState,
+        outcome: String? = nil,
+        message: String? = nil,
+        origin: PetEventOrigin = .orca,
+        sourceLabel: String? = nil,
+        isSimulated: Bool = false,
+        activity: BotActivityKind? = nil,
+        toolName: String? = nil,
+        toolCount: Int? = nil,
+        bigTask: Bool? = nil,
+        asyncAskTs: TimeInterval? = nil,
+        hostApp: String? = nil,
+        turnId: String? = nil,
+        now: Double
+    ) -> String? {
+        handleAgentStatus(
+            bot: rawBotId,
+            displayName: displayName,
+            state: state,
+            outcome: outcome,
+            message: message,
+            origin: origin,
+            sourceLabel: sourceLabel,
+            isSimulated: isSimulated,
+            activity: activity,
+            toolName: toolName,
+            toolCount: toolCount,
+            bigTask: bigTask,
+            asyncAskTs: asyncAskTs,
+            hostApp: hostApp,
+            turnId: turnId,
+            now: now
+        )
+    }
+
+    @discardableResult
     public func handleAgentStatus(
         bot rawBotId: String,
         displayName: String? = nil,
@@ -590,6 +710,13 @@ public final class StageStateMachine: @unchecked Sendable {
         origin: PetEventOrigin = .orca,
         sourceLabel: String? = nil,
         isSimulated: Bool = false,
+        activity: BotActivityKind? = nil,
+        toolName: String? = nil,
+        toolCount: Int? = nil,
+        bigTask: Bool? = nil,
+        asyncAskTs: TimeInterval? = nil,
+        hostApp: String? = nil,
+        turnId: String? = nil,
         now: Double
     ) -> String? {
         guard let botId = BotIdNormalizer.normalize(rawBotId) else { return nil }
@@ -598,9 +725,12 @@ public final class StageStateMachine: @unchecked Sendable {
             return botId
         }
 
+        let isExplicitAsking = (state == .asking) || (activity == .asking)
         let effectiveState: AgentEventState
         if state == .done && outcome?.lowercased() == "failure" {
             effectiveState = .failed
+        } else if state == .asking {
+            effectiveState = .waiting
         } else {
             effectiveState = state
         }
@@ -628,27 +758,167 @@ public final class StageStateMachine: @unchecked Sendable {
             }
         }
 
+        let prevPhase = bots[botId]?.phase
+        let prevTurnId = bots[botId]?.lastTurnId
+        let prevToolCount = bots[botId]?.toolCallsInTurn ?? 0
+        let prevActivity = bots[botId]?.activity
+        let wasWorking: Bool = {
+            guard let prevPhase else { return false }
+            return prevPhase == .working || prevPhase == .entering(next: .working)
+        }()
+        let isStartingWorkFromRest: Bool = {
+            guard let prevPhase else { return true }
+            switch prevPhase {
+            case .roaming, .duty, .leaving, .entering(next: .roaming), .entering(next: .duty):
+                return true
+            default:
+                return false
+            }
+        }()
+
+        let cleanTurnId: String? = {
+            let trimmed = turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }()
+        let isNewTurn = (cleanTurnId != nil && cleanTurnId != prevTurnId)
+            || (effectiveState == .working && isStartingWorkFromRest)
+        let baseToolCount = isNewTurn ? 0 : prevToolCount
+
+        let cleanToolName: String? = {
+            let trimmed = toolName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }()
+        let classifiedActivity = activity ?? BotActivityKind.classify(toolName: cleanToolName)
+
+        let cleanHostApp: String? = {
+            let trimmed = hostApp?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }()
+
+        let hasRecentAsyncAsk: Bool = {
+            guard let askTs = asyncAskTs, askTs.isFinite else { return false }
+            return askTs <= now + 2.0 && (now - askTs) <= Self.asyncAskWindowSec
+        }()
+
         let cleanSource = PetEventOrigin.sanitizeSourceLabel(
             sourceLabel,
             fallback: origin == .orca ? "orca" : "external"
         )
         registry.registerRuntimeBot(id: botId, displayName: displayName)
 
+        let isSuccessfulDone = (effectiveState == .done && outcome?.lowercased() != "failure")
+        let computedDoneTools = max(baseToolCount, max(0, toolCount ?? 0))
+        let promoteProud = isSuccessfulDone && (
+            bigTask == true
+            || computedDoneTools >= Self.bigTaskToolThreshold
+            || classifiedActivity == .proud
+        )
+
+        var resolvedActivity: BotActivityKind? = nil
+        var nextToolCount = baseToolCount
+
         switch effectiveState {
         case .working:
-            enterOrTransition(botId: botId, to: .working, message: nil, isSimulated: isSimulated, now: now)
-        case .waiting, .blocked:
-            enterOrTransition(botId: botId, to: .waiting, message: message, isSimulated: isSimulated, now: now)
-        case .failed:
-            enterOrTransition(botId: botId, to: .failed, message: message, isSimulated: isSimulated, now: now)
+            if let explicitCount = toolCount, explicitCount >= 0 {
+                nextToolCount = isNewTurn ? explicitCount : max(baseToolCount, explicitCount)
+            } else if cleanToolName != nil {
+                nextToolCount = baseToolCount + 1
+            }
+            if isExplicitAsking {
+                resolvedActivity = .asking
+            } else if let classifiedActivity {
+                resolvedActivity = classifiedActivity
+            } else if !isNewTurn {
+                resolvedActivity = (prevActivity == .asking || prevActivity == .proud) ? nil : prevActivity
+            }
+            askingEpisodeByBot.removeValue(forKey: botId)
+
+        case .waiting, .asking, .blocked:
+            if isExplicitAsking {
+                resolvedActivity = .asking
+            } else if let classifiedActivity {
+                resolvedActivity = classifiedActivity
+            }
+
         case .done:
-            enterOrTransition(botId: botId, to: .reviewing, message: message, isSimulated: isSimulated, now: now)
+            resolvedActivity = promoteProud ? .proud : classifiedActivity
+            nextToolCount = 0
+            askingEpisodeByBot.removeValue(forKey: botId)
+
+        case .failed, .idle:
+            resolvedActivity = nil
+            nextToolCount = 0
+            askingEpisodeByBot.removeValue(forKey: botId)
+        }
+
+        // Pre-apply activity/tool metadata on existing bot so `applySteadyPhase` sees the exact state immediately.
+        if effectiveState != .idle, var existing = bots[botId] {
+            existing.activity = resolvedActivity
+            existing.toolCallsInTurn = nextToolCount
+            if let cleanTurnId {
+                existing.lastTurnId = cleanTurnId
+            } else if effectiveState == .done || effectiveState == .failed {
+                existing.lastTurnId = nil
+            }
+            if let cleanHostApp {
+                existing.hostApp = cleanHostApp
+            }
+            bots[botId] = existing
+        }
+
+        switch effectiveState {
+        case .working:
+            enterOrTransition(
+                botId: botId,
+                to: .working,
+                message: nil,
+                isSimulated: isSimulated,
+                initialActivity: resolvedActivity,
+                initialHostApp: cleanHostApp,
+                now: now
+            )
+        case .waiting, .asking, .blocked:
+            enterOrTransition(
+                botId: botId,
+                to: .waiting,
+                message: message,
+                isSimulated: isSimulated,
+                initialActivity: resolvedActivity,
+                initialHostApp: cleanHostApp,
+                now: now
+            )
+        case .failed:
+            enterOrTransition(
+                botId: botId,
+                to: .failed,
+                message: message,
+                isSimulated: isSimulated,
+                initialActivity: nil,
+                initialHostApp: cleanHostApp,
+                now: now
+            )
+        case .done:
+            enterOrTransition(
+                botId: botId,
+                to: .reviewing,
+                message: message,
+                isSimulated: isSimulated,
+                initialActivity: resolvedActivity,
+                initialHostApp: cleanHostApp,
+                now: now
+            )
         case .idle:
             if var existing = bots[botId] {
                 if origin == .external {
                     existing.lastExternalHeartbeatAt = nil
-                    bots[botId] = existing
                 }
+                existing.activity = nil
+                existing.toolCallsInTurn = 0
+                existing.lastTurnId = nil
+                if existing.peekEdge != .none && wasWorking {
+                    existing.peekAutoHideAfterAt = now + Self.peekAutoHideAfterDoneSec
+                }
+                bots[botId] = existing
                 switch existing.phase {
                 case .reviewing, .failed, .leaving:
                     break
@@ -680,10 +950,504 @@ public final class StageStateMachine: @unchecked Sendable {
                 st.sourceLabel = cleanSource
                 st.lastExternalHeartbeatAt = nil
             }
+
+            st.activity = resolvedActivity
+            st.toolCallsInTurn = nextToolCount
+            if let cleanTurnId {
+                st.lastTurnId = cleanTurnId
+            } else if effectiveState == .done || effectiveState == .failed {
+                st.lastTurnId = nil
+            }
+            if let cleanHostApp {
+                st.hostApp = cleanHostApp
+            }
+
+            if st.peekEdge != .none {
+                if effectiveState == .working || effectiveState == .waiting || effectiveState == .blocked {
+                    st.peekRevealed = true
+                    st.peekAutoHideAfterAt = nil
+                } else if effectiveState == .done || effectiveState == .failed {
+                    if st.peekAutoHideAfterAt == nil {
+                        st.peekAutoHideAfterAt = now + Self.peekAutoHideAfterDoneSec
+                    }
+                }
+            }
             bots[botId] = st
         }
+
+        // Sound alerts (strictly deduplicated & gated by config).
+        if !isSimulated {
+            if (isExplicitAsking && (effectiveState == .waiting || effectiveState == .blocked)) || (hasRecentAsyncAsk && effectiveState != .failed && effectiveState != .idle) {
+                let ep: String
+                if let cleanTurnId {
+                    ep = "turn:\(cleanTurnId)"
+                } else if let existingEp = askingEpisodeByBot[botId] {
+                    ep = existingEp
+                } else if let askTs = asyncAskTs, hasRecentAsyncAsk {
+                    ep = "askts:\(Int(askTs.rounded()))"
+                    askingEpisodeByBot[botId] = ep
+                } else {
+                    soundEpisodeSeq &+= 1
+                    ep = "ep:\(soundEpisodeSeq)"
+                    askingEpisodeByBot[botId] = ep
+                }
+                if config.askingSoundEnabled {
+                    let dedupe = hasRecentAsyncAsk && asyncAskTs != nil
+                        ? "\(botId)|async_ask|\(Int(asyncAskTs!.rounded()))"
+                        : "\(botId)|asking|\(ep)"
+                    enqueueSoundAlert(kind: .asking, dedupeKey: dedupe, botId: botId, now: now)
+                }
+            } else if isSuccessfulDone && config.doneSoundEnabled {
+                soundEpisodeSeq &+= 1
+                let ep = cleanTurnId.map { "turn:\($0)" } ?? "ep:\(soundEpisodeSeq)"
+                enqueueSoundAlert(kind: .done, dedupeKey: "\(botId)|done|\(ep)", botId: botId, now: now)
+            }
+        }
+
+        // Multi-bot concurrent collaboration soft inference (no fabricated bubbles).
+        if !isSimulated && config.interactionEffectsEnabled {
+            if wasWorking && (effectiveState == .waiting || effectiveState == .blocked || isSuccessfulDone) {
+                recentWorkEndByBot[botId] = now
+            }
+            if effectiveState == .working && isStartingWorkFromRest {
+                maybeTriggerInferredCollab(forStartingBot: botId, now: now)
+            }
+        }
+
         reconcileResidentAndDutyBots(now: now)
         return botId
+    }
+
+    // MARK: - Sound Alert Queue
+
+    public func drainSoundAlerts() -> [SoundAlertEvent] {
+        guard !pendingSoundAlerts.isEmpty else { return [] }
+        let out = pendingSoundAlerts
+        pendingSoundAlerts.removeAll(keepingCapacity: false)
+        return out
+    }
+
+    private func enqueueSoundAlert(kind: SoundAlertKind, dedupeKey: String, botId: String, now: Double) {
+        if emittedSoundKeys[dedupeKey] != nil {
+            return
+        }
+        emittedSoundKeys[dedupeKey] = now
+        pendingSoundAlerts.append(SoundAlertEvent(
+            kind: kind,
+            dedupeKey: dedupeKey,
+            timestamp: Date(timeIntervalSince1970: now),
+            botId: botId
+        ))
+    }
+
+    // MARK: - Cross-Bot Interactions & Concurrent Collab Inference
+
+    public func activeInteractions(now: Double = Date().timeIntervalSince1970) -> [StageInteraction] {
+        activeInteractionsById.values
+            .filter { now < $0.interaction.expiresAt }
+            .map { $0.interaction }
+            .sorted { lhs, rhs in
+                if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+                return lhs.id < rhs.id
+            }
+    }
+
+    @discardableResult
+    public func handleInteraction(
+        fromBot rawFrom: String,
+        toBot rawTo: String,
+        fromDisplayName: String? = nil,
+        toDisplayName: String? = nil,
+        kind: BotInteractionKind,
+        summary: String? = nil,
+        source: String = "orca",
+        durationSec: Double = StageStateMachine.interactionDefaultDurationSec,
+        summon: Bool = true,
+        now: Double = Date().timeIntervalSince1970
+    ) -> StageInteraction? {
+        guard config.interactionEffectsEnabled else { return nil }
+        guard let fromId = BotIdNormalizer.normalize(rawFrom),
+              let toId = BotIdNormalizer.normalize(rawTo),
+              fromId != toId else {
+            return nil
+        }
+
+        let fromHidden = hiddenBots.contains(fromId)
+        let toHidden = hiddenBots.contains(toId)
+        if fromHidden && toHidden {
+            return nil
+        }
+
+        let origin = PetEventOrigin.parse(raw: source, defaultOrigin: .external)
+        let cleanSource = PetEventOrigin.sanitizeSourceLabel(source, fallback: origin == .orca ? "orca" : "external")
+        let cleanSummary = StageInteraction.sanitizeSummary(summary, maxLength: StageInteraction.maxSummaryLength)
+        let dur = min(max(durationSec.isFinite ? durationSec : Self.interactionDefaultDurationSec, 3.0), 15.0)
+
+        registry.registerRuntimeBot(id: fromId, displayName: fromDisplayName)
+        registry.registerRuntimeBot(id: toId, displayName: toDisplayName)
+
+        interactionSeq &+= 1
+        let ixId = "ix-\(interactionSeq)-\(Int(now * 1000.0))"
+        let interaction = StageInteraction(
+            id: ixId,
+            fromBot: fromId,
+            toBot: toId,
+            kind: kind,
+            summary: cleanSummary,
+            startedAt: now,
+            expiresAt: now + dur,
+            source: cleanSource
+        )
+
+        // Ensure participating non-hidden bots are present on stage when requested.
+        if summon {
+            if !fromHidden && bots[fromId] == nil {
+                ensureBotSummonedForInteraction(botId: fromId, origin: origin, sourceLabel: cleanSource, now: now)
+            }
+            if !toHidden && bots[toId] == nil {
+                ensureBotSummonedForInteraction(botId: toId, origin: origin, sourceLabel: cleanSource, now: now)
+            }
+        }
+
+        guard bots[fromId] != nil || bots[toId] != nil else {
+            return nil
+        }
+
+        // Bring unanchored pair within comfortable viewing distance without overlapping, then face each other.
+        if var fromState = bots[fromId], var toState = bots[toId] {
+            if !fromState.isAnchored && !toState.isAnchored && !fromState.isDragging && !toState.isDragging {
+                let bounds = SlotAllocator.horizontalBounds(stageWidth: stageWidth, spriteWidth: spriteWidth)
+                let minSep = max(108.0, spriteWidth * 1.15)
+                let maxSep = max(minSep, Self.maxInteractionPairSpacingPt)
+                let dist = abs(fromState.targetX - toState.targetX)
+                if dist > maxSep || dist < minSep {
+                    let targetSep = min(max(dist, minSep), maxSep)
+                    let mid = min(max((fromState.targetX + toState.targetX) * 0.5, bounds.lo + targetSep * 0.5), bounds.hi - targetSep * 0.5)
+                    let fromOnLeft = (fromState.x <= toState.x)
+                    let newFromX = min(max(fromOnLeft ? (mid - targetSep * 0.5) : (mid + targetSep * 0.5), bounds.lo), bounds.hi).rounded()
+                    let newToX = min(max(fromOnLeft ? (mid + targetSep * 0.5) : (mid - targetSep * 0.5), bounds.lo), bounds.hi).rounded()
+                    fromState.targetX = newFromX
+                    fromState.freeHomeX = newFromX
+                    toState.targetX = newToX
+                    toState.freeHomeX = newToX
+                    if case .entering = fromState.phase {} else { fromState.x = newFromX }
+                    if case .entering = toState.phase {} else { toState.x = newToX }
+                }
+            }
+
+            let fromGlobalX = fromState.isAnchored ? fromState.anchoredX : fromState.targetX
+            let toGlobalX = toState.isAnchored ? toState.anchoredX : toState.targetX
+            if fromGlobalX <= toGlobalX {
+                fromState.facingOverride = true
+                toState.facingOverride = false
+            } else {
+                fromState.facingOverride = false
+                toState.facingOverride = true
+            }
+            fromState.activeInteractionId = ixId
+            toState.activeInteractionId = ixId
+            if fromState.peekEdge != .none {
+                fromState.peekRevealed = true
+                fromState.peekAutoHideAfterAt = nil
+            }
+            if toState.peekEdge != .none {
+                toState.peekRevealed = true
+                toState.peekAutoHideAfterAt = nil
+            }
+            bots[fromId] = fromState
+            bots[toId] = toState
+        } else if var fromState = bots[fromId] {
+            fromState.activeInteractionId = ixId
+            if fromState.peekEdge != .none { fromState.peekRevealed = true }
+            bots[fromId] = fromState
+        } else if var toState = bots[toId] {
+            toState.activeInteractionId = ixId
+            if toState.peekEdge != .none { toState.peekRevealed = true }
+            bots[toId] = toState
+        }
+
+        // Real interactions show concise from-bubble immediately and schedule restrained to-reply after 1.2s.
+        var replyDueAt: Double? = nil
+        if kind != .collab {
+            if var fromState = bots[fromId], canShowInteractionBubble(on: fromState, now: now) {
+                let text = cleanSummary.isEmpty ? kind.defaultFromLabel(language: config.language) : cleanSummary
+                if !text.isEmpty {
+                    let bubbleExp = min(interaction.expiresAt, now + dur)
+                    fromState.bubble = PetBubble(
+                        text: text,
+                        kind: .interaction,
+                        isFromTTS: false,
+                        wasStreamingTTS: false,
+                        source: cleanSource,
+                        createdAt: now,
+                        expiresAt: bubbleExp,
+                        hardExpiresAt: bubbleExp,
+                        alpha: 1.0
+                    )
+                    bots[fromId] = fromState
+                }
+            }
+            if bots[toId] != nil {
+                replyDueAt = now + Self.interactionReplyDelaySec
+            }
+        }
+
+        activeInteractionsById[ixId] = ActiveInteractionRecord(
+            interaction: interaction,
+            replyDueAt: replyDueAt,
+            replyDelivered: kind == .collab
+        )
+        return interaction
+    }
+
+    private func ensureBotSummonedForInteraction(
+        botId: String,
+        origin: PetEventOrigin,
+        sourceLabel: String,
+        now: Double
+    ) {
+        let profile = registry.profile(for: botId, config: config)
+        let targetX = SlotAllocator.allocateSlot(
+            for: botId,
+            occupied: occupiedFreeTargets(),
+            stageWidth: stageWidth,
+            spriteWidth: spriteWidth,
+            dockEdge: config.dockEdge
+        )
+        let runtimePlacement = placements[botId].map { resolvedClampedPlacement(from: $0) }
+        let peek = persistedPeekEdges[botId] ?? .none
+        let state = StageBotState(
+            botId: botId,
+            displayName: profile.displayName,
+            accentColorHex: profile.accentColorHex,
+            phase: .reviewing,
+            x: targetX,
+            targetX: targetX,
+            freeHomeX: targetX,
+            placement: runtimePlacement,
+            anchoredX: runtimePlacement?.anchorX ?? 0.0,
+            anchoredTargetX: runtimePlacement?.anchorX ?? 0.0,
+            anchoredY: runtimePlacement?.anchorY ?? 0.0,
+            isDragging: false,
+            dragStartedAt: nil,
+            lastDropAt: nil,
+            clickReactionStartedAt: nil,
+            clickReactionEndsAt: nil,
+            animation: .waving,
+            frameIndex: 0,
+            frameElapsed: 0.0,
+            bubble: nil,
+            savedReminderBubble: nil,
+            taskStartedAt: now,
+            admittedAt: now,
+            phaseEnteredAt: now,
+            nextStrollAt: now + nextStrollPauseSec(for: botId),
+            nextDutyWaveAt: nil,
+            dutyWaveEndsAt: nil,
+            activeTTSUtterance: nil,
+            pendingMessage: nil,
+            isSimulated: false,
+            isResident: shouldBeResident(botId: botId),
+            origin: origin,
+            sourceLabel: sourceLabel,
+            lastExternalHeartbeatAt: origin == .external ? now : nil,
+            peekEdge: peek,
+            peekRevealed: peek != .none
+        )
+        bots[botId] = state
+    }
+
+    private func canShowInteractionBubble(on state: StageBotState, now: Double) -> Bool {
+        guard let bubble = state.bubble else { return true }
+        if bubble.kind == .asking { return false }
+        if bubble.kind == .waiting && !bubble.isFromTTS { return false }
+        // Protect ANY active/unexpired TTS bubble (streaming AND non-streaming).
+        if bubble.isFromTTS {
+            if let exp = bubble.effectiveExpiresAt {
+                if exp > now { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func maybeTriggerInferredCollab(forStartingBot botB: String, now: Double) {
+        guard (now - lastGlobalCollabAt) >= Self.collabGlobalCooldownSec else { return }
+        guard bots[botB]?.activeInteractionId == nil else { return }
+
+        let candidates = recentWorkEndByBot
+            .filter { (otherId, endAt) in
+                otherId != botB
+                    && (now - endAt) >= 0.0
+                    && (now - endAt) <= Self.collabPairWindowSec
+                    && bots[otherId] != nil
+                    && bots[otherId]?.activeInteractionId == nil
+            }
+            .sorted { $0.value > $1.value }
+
+        guard let (botA, _) = candidates.first else { return }
+        let pairKey = botA < botB ? "\(botA)|\(botB)" : "\(botB)|\(botA)"
+        if let lastPair = lastPairCollabAt[pairKey], (now - lastPair) < Self.collabPairCooldownSec {
+            return
+        }
+
+        if handleInteraction(
+            fromBot: botA,
+            toBot: botB,
+            kind: .collab,
+            summary: nil,
+            source: "inferred",
+            durationSec: Self.collabDurationSec,
+            summon: false,
+            now: now
+        ) != nil {
+            lastGlobalCollabAt = now
+            lastPairCollabAt[pairKey] = now
+        }
+    }
+
+    private func clearAllInteractions() {
+        for (ixId, record) in activeInteractionsById {
+            clearInteractionFields(ixId: ixId, ix: record.interaction)
+        }
+        activeInteractionsById.removeAll()
+    }
+
+    private func clearInteractionFields(ixId: String, ix: StageInteraction) {
+        for botId in [ix.fromBot, ix.toBot] {
+            guard var state = bots[botId], state.activeInteractionId == ixId else { continue }
+            state.activeInteractionId = nil
+            state.facingOverride = nil
+            bots[botId] = state
+        }
+    }
+
+    private func tickInteractions(now: Double) {
+        guard !activeInteractionsById.isEmpty else { return }
+        var expiredIds: [String] = []
+        for ixId in Array(activeInteractionsById.keys) {
+            guard var record = activeInteractionsById[ixId] else { continue }
+            let ix = record.interaction
+            if now >= ix.expiresAt {
+                expiredIds.append(ixId)
+                continue
+            }
+            if !record.replyDelivered, let dueAt = record.replyDueAt, now >= dueAt {
+                record.replyDelivered = true
+                activeInteractionsById[ixId] = record
+                if ix.kind != .collab,
+                   var toState = bots[ix.toBot],
+                   canShowInteractionBubble(on: toState, now: now) {
+                    let replyText = ix.kind.defaultToReplyLabel(language: config.language)
+                    if !replyText.isEmpty {
+                        let exp = min(ix.expiresAt, now + max(3.0, ix.expiresAt - now))
+                        toState.bubble = PetBubble(
+                            text: replyText,
+                            kind: .interaction,
+                            isFromTTS: false,
+                            wasStreamingTTS: false,
+                            source: ix.source,
+                            createdAt: now,
+                            expiresAt: exp,
+                            hardExpiresAt: exp,
+                            alpha: 1.0
+                        )
+                        bots[ix.toBot] = toState
+                    }
+                }
+            }
+        }
+        for ixId in expiredIds {
+            if let removed = activeInteractionsById.removeValue(forKey: ixId) {
+                clearInteractionFields(ixId: ixId, ix: removed.interaction)
+            }
+        }
+    }
+
+    // MARK: - Edge-Peek State Machine
+
+    public func setPeekEdge(botId rawBotId: String, edge: PeekEdge, now: Double) {
+        guard let botId = BotIdNormalizer.normalize(rawBotId) else { return }
+        if edge == .none {
+            persistedPeekEdges.removeValue(forKey: botId)
+        } else {
+            persistedPeekEdges[botId] = edge
+        }
+        if var state = bots[botId] {
+            state.peekEdge = edge
+            state.peekHoverStartedAt = nil
+            state.peekHoverEndedAt = nil
+            if edge == .none {
+                state.peekRevealed = false
+                state.peekAutoHideAfterAt = nil
+            } else if Self.isActiveWorkPhase(state.phase) || state.activeInteractionId != nil {
+                state.peekRevealed = true
+                state.peekAutoHideAfterAt = nil
+            } else {
+                state.peekRevealed = false
+                state.peekAutoHideAfterAt = nil
+            }
+            bots[botId] = state
+        }
+        persistState()
+    }
+
+    public func setPeekHovered(botId rawBotId: String, hovered: Bool, now: Double) {
+        guard let botId = BotIdNormalizer.normalize(rawBotId),
+              var state = bots[botId],
+              state.peekEdge != .none else { return }
+        if hovered {
+            if state.peekHoverStartedAt == nil {
+                state.peekHoverStartedAt = now
+            }
+            state.peekHoverEndedAt = nil
+            state.peekAutoHideAfterAt = nil
+        } else {
+            state.peekHoverStartedAt = nil
+            if state.peekHoverEndedAt == nil {
+                state.peekHoverEndedAt = now
+            }
+        }
+        bots[botId] = state
+    }
+
+    private func tickPeekState(_ state: inout StageBotState, now: Double) {
+        guard state.peekEdge != .none else { return }
+
+        let mustStayRevealed = Self.isActiveWorkPhase(state.phase)
+            || state.activity == .asking
+            || state.activeInteractionId != nil
+            || state.isDragging
+
+        if mustStayRevealed {
+            state.peekRevealed = true
+            state.peekAutoHideAfterAt = nil
+            state.peekHoverEndedAt = nil
+            return
+        }
+
+        if let hoverStart = state.peekHoverStartedAt {
+            if (now - hoverStart) >= Self.peekRevealDelaySec {
+                state.peekRevealed = true
+                state.peekHoverStartedAt = nil
+            }
+            return
+        }
+
+        if let hoverEnd = state.peekHoverEndedAt {
+            if (now - hoverEnd) >= Self.peekHideDelaySec {
+                state.peekRevealed = false
+                state.peekHoverEndedAt = nil
+                state.peekAutoHideAfterAt = nil
+            }
+            return
+        }
+
+        if let autoHideAt = state.peekAutoHideAfterAt, now >= autoHideAt {
+            state.peekRevealed = false
+            state.peekAutoHideAfterAt = nil
+        }
     }
 
     public func handleSync(
@@ -756,6 +1520,8 @@ public final class StageStateMachine: @unchecked Sendable {
                 }
             case .idle:
                 break
+            case .asking:
+                handleAgentStatus(bot: botId, displayName: displayName, state: .asking, message: message, origin: .orca, sourceLabel: "orca", now: now)
             }
         }
 
@@ -879,7 +1645,7 @@ public final class StageStateMachine: @unchecked Sendable {
               var state = bots[botId] else { return }
         guard state.isHovered != hovering else { return }
         state.isHovered = hovering
-        if hovering, var bubble = state.bubble, bubble.kind == .waiting {
+        if hovering, var bubble = state.bubble, (bubble.kind == .waiting || bubble.kind == .asking) {
             bubble.alpha = 1.0
             state.bubble = bubble
         }
@@ -895,7 +1661,9 @@ public final class StageStateMachine: @unchecked Sendable {
             anchoredTargetX: state.anchoredTargetX,
             anchoredY: state.anchoredY,
             phase: state.phase,
-            pendingLeaveAfterInteraction: state.pendingLeaveAfterInteraction
+            pendingLeaveAfterInteraction: state.pendingLeaveAfterInteraction,
+            peekEdge: state.peekEdge,
+            peekRevealed: state.peekRevealed
         )
         if state.phase == .leaving {
             state.phase = .reviewing
@@ -906,6 +1674,12 @@ public final class StageStateMachine: @unchecked Sendable {
         state.anchoredX = screenCenterX
         state.anchoredTargetX = screenCenterX
         state.anchoredY = screenBottomY
+        // Immediately stop edge-peek animation while dragging so anchor tracks cursor cleanly.
+        state.peekEdge = .none
+        state.peekRevealed = false
+        state.peekHoverStartedAt = nil
+        state.peekHoverEndedAt = nil
+        state.peekAutoHideAfterAt = nil
         state.clickReactionStartedAt = nil
         state.clickReactionEndsAt = nil
         setAnimation(&state, .jumping)
@@ -938,6 +1712,10 @@ public final class StageStateMachine: @unchecked Sendable {
             state.anchoredY = snap.anchoredY
             state.phase = snap.phase
             state.pendingLeaveAfterInteraction = snap.pendingLeaveAfterInteraction
+            state.peekEdge = snap.peekEdge
+            state.peekRevealed = snap.peekRevealed
+            state.peekHoverStartedAt = nil
+            state.peekHoverEndedAt = nil
         }
         if state.phase == .roaming || state.phase == .duty {
             setAnimation(&state, .idle)
@@ -1079,6 +1857,7 @@ public final class StageStateMachine: @unchecked Sendable {
         if let state = bots[botId], let utt = state.activeTTSUtterance {
             ttsMatcher.markConsumed(utt, now: now)
         }
+        clearInteractionsInvolving(botId: botId)
         bots.removeValue(forKey: botId)
         persistState()
     }
@@ -1096,9 +1875,10 @@ public final class StageStateMachine: @unchecked Sendable {
         reconcileResidentAndDutyBots(now: now)
     }
 
-    /// Resets all custom pinned anchors back to the safe smart-dock edge without altering hidden bots.
+    /// Resets all custom pinned anchors and edge-peek states back to the safe smart-dock edge without altering hidden bots.
     public func resetPositions(now: Double) {
         placements.removeAll()
+        persistedPeekEdges.removeAll()
         persistState()
 
         let botIds = bots.keys.sorted()
@@ -1113,6 +1893,11 @@ public final class StageStateMachine: @unchecked Sendable {
             guard var state = bots[botId], let slot = laidOut[botId] else { continue }
             state.placement = nil
             state.isDragging = false
+            state.peekEdge = .none
+            state.peekRevealed = false
+            state.peekHoverStartedAt = nil
+            state.peekHoverEndedAt = nil
+            state.peekAutoHideAfterAt = nil
             state.freeHomeX = slot
             state.x = slot
             state.targetX = slot
@@ -1143,13 +1928,16 @@ public final class StageStateMachine: @unchecked Sendable {
     }
 
     public func clearAll(now: Double) {
+        clearAllInteractions()
         bots.removeAll()
         ttsMatcher.clearAll()
         reconcileResidentAndDutyBots(now: now)
     }
 
     public func clearSimulatedBots(now: Double) {
-        for (botId, state) in bots where state.isSimulated {
+        let simIds = bots.values.filter { $0.isSimulated }.map { $0.botId }
+        for botId in simIds {
+            clearInteractionsInvolving(botId: botId)
             bots.removeValue(forKey: botId)
         }
         reconcileResidentAndDutyBots(now: now)
@@ -1235,6 +2023,10 @@ public final class StageStateMachine: @unchecked Sendable {
         let safeDt = min(max(dt, 0.0), 0.2)
         ttsMatcher.prune(now: now)
         recentClickSpeechByBot = recentClickSpeechByBot.filter { now - $0.value.clickedAt < 15.0 }
+        emittedSoundKeys = emittedSoundKeys.filter { now - $0.value < 600.0 }
+        recentWorkEndByBot = recentWorkEndByBot.filter { now - $0.value < 30.0 }
+        lastPairCollabAt = lastPairCollabAt.filter { now - $0.value < 600.0 }
+        tickInteractions(now: now)
 
         if hasScopeContext && !config.showDiscoveredBots && config.appearanceScope != .all {
             pruneExpiredEngagements(now: now)
@@ -1248,6 +2040,9 @@ public final class StageStateMachine: @unchecked Sendable {
 
             // 1. Enforce bubble TTL, hover pause, waiting dimming, & TTS self-healing
             let bubbleExpired = enforceBubbleLifecycle(&state, dt: safeDt, now: now)
+
+            // 1.5. Edge-peek hover reveal / tuck & post-done auto-hide
+            tickPeekState(&state, now: now)
 
             // 2. While dragged, hold lifted pose and keep animation ticking smoothly
             if state.isDragging {
@@ -1357,7 +2152,10 @@ public final class StageStateMachine: @unchecked Sendable {
                 if !inClickReaction {
                     setAnimation(&state, .review)
                 }
-                let reviewDone = bubbleExpired || (state.bubble == nil && (now - state.phaseEnteredAt >= config.bubbleDurationSec))
+                let minHold = (state.activity == .proud)
+                    ? max(config.bubbleDurationSec, Self.proudHoldSec)
+                    : config.bubbleDurationSec
+                let reviewDone = bubbleExpired || (state.bubble == nil && (now - state.phaseEnteredAt >= minHold))
                 if reviewDone {
                     finishTransientPhase(&state, now: now)
                 }
@@ -1398,6 +2196,7 @@ public final class StageStateMachine: @unchecked Sendable {
         }
 
         for botId in toRemove {
+            clearInteractionsInvolving(botId: botId)
             bots.removeValue(forKey: botId)
         }
 
@@ -1410,10 +2209,18 @@ public final class StageStateMachine: @unchecked Sendable {
 
     // MARK: - Bubble Watchdog, Hover Pause & Reminder Protection
 
+    private func clearInteractionsInvolving(botId: String) {
+        let matched = activeInteractionsById.filter { $0.value.interaction.fromBot == botId || $0.value.interaction.toBot == botId }
+        for (ixId, record) in matched {
+            activeInteractionsById.removeValue(forKey: ixId)
+            clearInteractionFields(ixId: ixId, ix: record.interaction)
+        }
+    }
+
     private func preserveWaitingReminderIfNeeded(_ state: inout StageBotState) {
         if state.phase == .waiting,
            let cur = state.bubble,
-           cur.kind == .waiting,
+           (cur.kind == .waiting || cur.kind == .asking),
            !cur.isFromTTS,
            state.savedReminderBubble == nil {
             state.savedReminderBubble = cur
@@ -1461,13 +2268,16 @@ public final class StageStateMachine: @unchecked Sendable {
                     bubble.expiresAt = stopDeadline
                 }
             }
-        } else if bubble.kind != .waiting && bubble.expiresAt == nil {
+        } else if bubble.kind != .waiting && bubble.kind != .asking && bubble.expiresAt == nil {
             bubble.expiresAt = bubble.hardExpiresAt
         }
 
-        // Waiting reminder bubbles gently dim after 20s to stay unobtrusive, restoring full clarity on hover
+        // Asking reminders stay full opacity permanently until replaced/answered.
+        // Waiting reminder bubbles gently dim after 20s to stay unobtrusive, restoring full clarity on hover.
         guard let effectiveExpiry = bubble.effectiveExpiresAt else {
-            if bubble.kind == .waiting {
+            if bubble.kind == .asking {
+                bubble.alpha = 1.0
+            } else if bubble.kind == .waiting {
                 if state.isHovered {
                     bubble.alpha = 1.0
                 } else if (now - bubble.createdAt) >= Self.waitingDimAfterSec {
@@ -1908,7 +2718,8 @@ public final class StageStateMachine: @unchecked Sendable {
             activeTTSUtterance: nil,
             pendingMessage: nil,
             isSimulated: false,
-            isResident: true
+            isResident: true,
+            peekEdge: persistedPeekEdges[profile.id] ?? .none
         )
         bots[profile.id] = botState
     }
@@ -1927,6 +2738,9 @@ public final class StageStateMachine: @unchecked Sendable {
             return 4
         }
         if state?.isDragging == true {
+            return 3
+        }
+        if state?.activeInteractionId != nil {
             return 3
         }
         if let state, isUserInteractingWithBot(state, now: now) {
@@ -1997,7 +2811,15 @@ public final class StageStateMachine: @unchecked Sendable {
         }
     }
 
-    private func enterOrTransition(botId: String, to target: SteadyPhase, message: String?, isSimulated: Bool, now: Double) {
+    private func enterOrTransition(
+        botId: String,
+        to target: SteadyPhase,
+        message: String?,
+        isSimulated: Bool,
+        initialActivity: BotActivityKind? = nil,
+        initialHostApp: String? = nil,
+        now: Double
+    ) {
         let cleanMsg = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMsg = (cleanMsg?.isEmpty == false) ? cleanMsg : nil
         let profile = registry.profile(for: botId, config: config)
@@ -2100,7 +2922,11 @@ public final class StageStateMachine: @unchecked Sendable {
             activeTTSUtterance: nil,
             pendingMessage: effectiveMsg,
             isSimulated: isSimulated,
-            isResident: shouldBeResident(botId: botId)
+            isResident: shouldBeResident(botId: botId),
+            activity: initialActivity,
+            peekEdge: persistedPeekEdges[botId] ?? .none,
+            peekRevealed: (persistedPeekEdges[botId] ?? .none) != .none && (target == .working || target == .waiting),
+            hostApp: initialHostApp
         )
         if runtimePlacement != nil {
             applySteadyPhase(&botState, next: target, now: now)
@@ -2152,11 +2978,13 @@ public final class StageStateMachine: @unchecked Sendable {
         case .waiting:
             state.phase = .waiting
             setAnimation(&state, .waiting)
-            let fallback = nextRotatedStatusMessage(kind: .waiting, botId: state.botId)
+            let isAsking = (state.activity == .asking)
+            let kind: BubbleKind = isAsking ? .asking : .waiting
+            let fallback = nextRotatedStatusMessage(kind: kind, botId: state.botId)
             let text = state.pendingMessage ?? fallback
             let waitingBubble = PetBubble(
                 text: text,
-                kind: .waiting,
+                kind: kind,
                 isFromTTS: false,
                 wasStreamingTTS: false,
                 createdAt: now,
@@ -2191,7 +3019,8 @@ public final class StageStateMachine: @unchecked Sendable {
             setAnimation(&state, .review)
 
             let matchedTTS = ttsMatcher.bestUtterance(for: state.botId, taskStartedAt: state.taskStartedAt, now: now)
-            let hold = min(TTSMatcher.maxDynamicHardTTLSec, matchedTTS?.durationSec ?? config.bubbleDurationSec)
+            let baseHold = min(TTSMatcher.maxDynamicHardTTLSec, matchedTTS?.durationSec ?? config.bubbleDurationSec)
+            let hold = (state.activity == .proud) ? max(baseHold, Self.proudHoldSec) : baseHold
 
             if let utt = matchedTTS {
                 let firstSeen = ttsMatcher.firstSeenAt(for: utt.dedupKey) ?? now
@@ -2248,21 +3077,31 @@ public final class StageStateMachine: @unchecked Sendable {
 
         case .duty:
             state.phase = .duty
+            state.activity = nil
+            state.toolCallsInTurn = 0
             state.bubble = nil
             state.savedReminderBubble = nil
             state.activeTTSUtterance = nil
             state.taskStartedAt = nil
             state.dutyWaveEndsAt = nil
             state.nextDutyWaveAt = now + 22.0
+            if state.peekEdge != .none && state.peekAutoHideAfterAt == nil {
+                state.peekAutoHideAfterAt = now + Self.peekAutoHideAfterDoneSec
+            }
             setAnimation(&state, .idle)
 
         case .roaming:
             state.phase = .roaming
+            state.activity = nil
+            state.toolCallsInTurn = 0
             state.savedReminderBubble = nil
             state.taskStartedAt = nil
             state.dutyWaveEndsAt = nil
             state.nextDutyWaveAt = now + 22.0
             state.nextStrollAt = now + nextStrollPauseSec(for: state.botId)
+            if state.peekEdge != .none && state.peekAutoHideAfterAt == nil {
+                state.peekAutoHideAfterAt = now + Self.peekAutoHideAfterDoneSec
+            }
             setAnimation(&state, .idle)
         }
     }
@@ -2401,9 +3240,12 @@ public final class StageStateMachine: @unchecked Sendable {
     }
 
     private func startLeaving(_ state: inout StageBotState, now: Double) {
+        clearInteractionsInvolving(botId: state.botId)
         state.phase = .leaving
         state.phaseEnteredAt = now
         state.pendingLeaveAfterInteraction = false
+        state.peekHoverStartedAt = nil
+        state.peekHoverEndedAt = nil
         state.bubble = nil
         state.savedReminderBubble = nil
         state.taskStartedAt = nil
@@ -2488,7 +3330,8 @@ public final class StageStateMachine: @unchecked Sendable {
     private func persistState() {
         stateStore?.save(PersistedStageState(
             placements: placements,
-            hiddenBots: Array(hiddenBots).sorted()
+            hiddenBots: Array(hiddenBots).sorted(),
+            peekEdges: persistedPeekEdges
         ))
     }
 }

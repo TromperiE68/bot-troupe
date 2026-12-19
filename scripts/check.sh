@@ -13,26 +13,35 @@ if [[ -z "${ORCA_BIN}" ]]; then
   exit 1
 fi
 
-echo "==> [1/5] Swift unit tests (OrcaPetStageCoreTests)"
+echo "==> [1/6] Swift unit tests (OrcaPetStageCoreTests)"
 (
   cd "${ROOT_DIR}/stage-app"
   swift test
 )
 
-echo "==> [2/5] Swift release build"
+echo "==> [2/6] Swift release build"
 (
   cd "${ROOT_DIR}/stage-app"
   swift build -c release
 )
 
-echo "==> [3/5] Orca plugin manifest validation"
+echo "==> [3/6] Orca plugin manifest validation"
 "${ORCA_BIN}" plugin validate "${ROOT_DIR}/plugin"
 
-echo "==> [4/5] Orca plugin unit tests (worker + panel)"
+echo "==> [4/6] Orca plugin unit tests (worker + panel)"
 "${ORCA_BIN}" plugin test "${ROOT_DIR}/plugin"
 
-echo "==> [5/5] Orca plugin panel render check"
+echo "==> [5/6] Orca plugin panel render check"
 "${ORCA_BIN}" plugin check "${ROOT_DIR}/plugin"
+
+echo "==> [6/6] Multi-tool hook scripts & CLI tests"
+python3 -m py_compile "${SCRIPT_DIR}/integrate-tools.py"
+bash "${SCRIPT_DIR}/test-tools.sh"
+
+if command -v shellcheck >/dev/null 2>&1; then
+  echo "==> [Bonus] shellcheck"
+  shellcheck "${SCRIPT_DIR}/check.sh" "${SCRIPT_DIR}/notify-stage.sh" "${SCRIPT_DIR}/smoke.sh" "${SCRIPT_DIR}/test-tools.sh"
+fi
 
 if command -v tsc >/dev/null 2>&1; then
   echo "==> [Bonus] TypeScript type check"

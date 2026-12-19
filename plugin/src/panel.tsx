@@ -15,7 +15,14 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { AppearanceScope, DockEdge, HostMode, StageActionResult, StagePanelSnapshot } from './protocol'
+import type {
+  AppearanceScope,
+  DockEdge,
+  HostMode,
+  StageActionResult,
+  StageConfigPatch,
+  StagePanelSnapshot
+} from './protocol'
 
 const snapshot = atom<StagePanelSnapshot | null>('orcaPetStageSnapshot', null)
 const busy = atom<boolean>(false)
@@ -163,6 +170,10 @@ async function handleTrackAllChange(checked: boolean): Promise<void> {
     '更新失败',
     'Update failed'
   )
+}
+
+async function handleConfigPatch(patch: StageConfigPatch): Promise<void> {
+  await runAction(() => plugin.request('stage.setConfig', patch), '更新失败', 'Update failed')
 }
 
 async function handleBotPetChange(botId: string, val: string): Promise<void> {
@@ -352,12 +363,54 @@ export default function PetStagePanel() {
         />
 
         {advancedOpen ? (
-          <Switch
-            label={zh ? '代码工作区' : 'Code Workspaces'}
-            checked={state.trackAllWorkspaces}
-            disabled={controlsDisabled}
-            onChange={handleTrackAllChange}
-          />
+          <Stack gap="sm">
+            <Switch
+              label={zh ? '提示音' : 'Sound'}
+              checked={state.askingSoundEnabled}
+              disabled={controlsDisabled}
+              onChange={(checked) => {
+                void handleConfigPatch({ askingSoundEnabled: checked })
+              }}
+            />
+            <Switch
+              label={zh ? '贴边探头' : 'Edge Peek'}
+              checked={state.edgePeekEnabled}
+              disabled={controlsDisabled}
+              onChange={(checked) => {
+                void handleConfigPatch({ edgePeekEnabled: checked })
+              }}
+            />
+            <Switch
+              label={zh ? '协作互动' : 'Collab'}
+              checked={state.interactionEffectsEnabled}
+              disabled={controlsDisabled}
+              onChange={(checked) => {
+                void handleConfigPatch({ interactionEffectsEnabled: checked })
+              }}
+            />
+            <Switch
+              label={zh ? '全屏隐藏' : 'Fullscreen Hide'}
+              checked={state.hideInFullscreen}
+              disabled={controlsDisabled}
+              onChange={(checked) => {
+                void handleConfigPatch({ hideInFullscreen: checked })
+              }}
+            />
+            <Switch
+              label={zh ? 'Option 穿透' : 'Option Click-Through'}
+              checked={state.optionPassthroughEnabled}
+              disabled={controlsDisabled}
+              onChange={(checked) => {
+                void handleConfigPatch({ optionPassthroughEnabled: checked })
+              }}
+            />
+            <Switch
+              label={zh ? '代码工作区' : 'Code Workspaces'}
+              checked={state.trackAllWorkspaces}
+              disabled={controlsDisabled}
+              onChange={handleTrackAllChange}
+            />
+          </Stack>
         ) : null}
 
         <Row justify="between" align="center" gap="sm">

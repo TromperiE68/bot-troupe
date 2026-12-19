@@ -110,10 +110,21 @@ public struct PetPlacement: Codable, Equatable, Sendable {
 public struct PersistedStageState: Codable, Equatable, Sendable {
     public var placements: [String: PetPlacement]
     public var hiddenBots: [String]
+    public var peekEdges: [String: PeekEdge]
 
-    public static let empty = PersistedStageState(placements: [:], hiddenBots: [])
+    public static let empty = PersistedStageState(placements: [:], hiddenBots: [], peekEdges: [:])
 
-    public init(placements: [String: PetPlacement] = [:], hiddenBots: [String] = []) {
+    enum CodingKeys: String, CodingKey {
+        case placements
+        case hiddenBots
+        case peekEdges
+    }
+
+    public init(
+        placements: [String: PetPlacement] = [:],
+        hiddenBots: [String] = [],
+        peekEdges: [String: PeekEdge] = [:]
+    ) {
         var cleanPlacements: [String: PetPlacement] = [:]
         for (rawBot, placement) in placements {
             guard let botId = BotIdNormalizer.normalize(rawBot) else { continue }
@@ -122,6 +133,20 @@ public struct PersistedStageState: Codable, Equatable, Sendable {
         self.placements = cleanPlacements
         let cleanHidden = Set(hiddenBots.compactMap { BotIdNormalizer.normalize($0) })
         self.hiddenBots = cleanHidden.sorted()
+        var cleanEdges: [String: PeekEdge] = [:]
+        for (rawBot, edge) in peekEdges where edge != .none {
+            guard let botId = BotIdNormalizer.normalize(rawBot) else { continue }
+            cleanEdges[botId] = edge
+        }
+        self.peekEdges = cleanEdges
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let placements = try container.decodeIfPresent([String: PetPlacement].self, forKey: .placements) ?? [:]
+        let hiddenBots = try container.decodeIfPresent([String].self, forKey: .hiddenBots) ?? []
+        let peekEdges = try container.decodeIfPresent([String: PeekEdge].self, forKey: .peekEdges) ?? [:]
+        self.init(placements: placements, hiddenBots: hiddenBots, peekEdges: peekEdges)
     }
 }
 
@@ -148,7 +173,11 @@ public final class PetStateStore: @unchecked Sendable {
         FilePermissions.ensurePrivateDirectory(fileURL.deletingLastPathComponent())
         FilePermissions.hardenExistingFile(fileURL)
         if let decoded = try? JSONDecoder().decode(PersistedStageState.self, from: data) {
-            return PersistedStageState(placements: decoded.placements, hiddenBots: decoded.hiddenBots)
+            return PersistedStageState(
+                placements: decoded.placements,
+                hiddenBots: decoded.hiddenBots,
+                peekEdges: decoded.peekEdges
+            )
         }
         return .empty
     }

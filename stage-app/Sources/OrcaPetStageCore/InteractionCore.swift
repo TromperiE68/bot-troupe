@@ -197,6 +197,7 @@ public final class ClickPhraseBank: @unchecked Sendable {
 
 public enum PetContextMenuAction: Equatable, Sendable {
     case freeRoam(botId: String)
+    case unpeek(botId: String)
     case hideBot(botId: String)
     case resetPositions
     case closeStage
@@ -212,9 +213,16 @@ public enum PetContextMenuModel {
     public static func buildItems(
         botId: String,
         isAnchored: Bool,
-        language: StageLanguage
+        language: StageLanguage,
+        isPeeked: Bool = false
     ) -> [PetContextMenuItem] {
         var items: [PetContextMenuItem] = []
+        if isPeeked {
+            items.append(.action(
+                title: language == .zh ? "取消贴边" : "Unpeek",
+                action: .unpeek(botId: botId)
+            ))
+        }
         if isAnchored {
             items.append(.action(
                 title: language == .zh ? "自由走动" : "Free Roam",
@@ -235,6 +243,24 @@ public enum PetContextMenuModel {
             action: .closeStage
         ))
         return items
+    }
+}
+
+// MARK: - Option-Key Temporary Click-Through Gate
+
+/// Latching state machine for temporary `⌥ Option` click-through.
+/// Holds `true` once entered while Option alone stays pressed so hovering near panel edges does not flicker.
+public enum OptionPassthroughGate {
+    public static func nextState(
+        yielding: Bool,
+        over: Bool,
+        optionOnly: Bool,
+        dragging: Bool
+    ) -> Bool {
+        if dragging || !optionOnly {
+            return false
+        }
+        return yielding || over
     }
 }
 
