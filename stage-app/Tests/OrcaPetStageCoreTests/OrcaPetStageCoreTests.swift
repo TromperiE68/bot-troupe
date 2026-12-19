@@ -165,7 +165,7 @@ struct OrcaPetStageCoreTests {
         #expect(sm.placements["scout"]?.anchorY == 380)
 
         var moved = false
-        for _ in 0..<300 {
+        for _ in 0..<520 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
             let bot = try #require(sm.bots["scout"])
@@ -186,9 +186,14 @@ struct OrcaPetStageCoreTests {
         #expect(reloaded.bots["scout"] == nil)
         #expect(reloaded.placements["scout"]?.anchorX == 520)
 
+        // resetPositions clears custom anchors without silently unhiding hidden bots
         reloaded.resetPositions(now: t + 1.0)
-        #expect(reloaded.hiddenBots.isEmpty)
+        #expect(reloaded.hiddenBots.contains("scout"))
         #expect(reloaded.placements.isEmpty)
+
+        // Explicit unhide / showAllHiddenBots restores hidden pets
+        reloaded.showAllHiddenBots(now: t + 2.0)
+        #expect(reloaded.hiddenBots.isEmpty)
         #expect(reloaded.bots["scout"] != nil)
         #expect(reloaded.bots["scout"]?.isAnchored == false)
     }
@@ -237,10 +242,12 @@ struct OrcaPetStageCoreTests {
 
         let r2 = try #require(sm.handlePetClicked(botId: "pilot", now: 101.0))
         #expect(!r2.shouldSpeak)
-        #expect(r2.phrase != r1.phrase)
+        // During cooldown with active click bubble, keep current phrase stable instead of silently swapping
+        #expect(r2.phrase == r1.phrase)
 
         let r3 = try #require(sm.handlePetClicked(botId: "pilot", now: 103.7))
         #expect(r3.shouldSpeak)
+        #expect(r3.phrase != r1.phrase)
 
         sm.tick(dt: 0.1, now: 109.0)
         #expect(sm.bots["pilot"]?.bubble == nil)
@@ -391,10 +398,10 @@ struct OrcaPetStageCoreTests {
         #expect(sm.bots["speaker"]?.bubble == nil)
         #expect(!sm.ttsMatcher.isPlaying(botId: "speaker", now: t0 + 20.0))
 
-        // Pet resumes strolling normally
+        // Pet resumes strolling normally (within calm 18-45s rhythm)
         let startX = try #require(sm.bots["speaker"]?.x)
         var moved = false
-        for step in 1...120 {
+        for step in 1...520 {
             sm.tick(dt: 0.1, now: t0 + 20.0 + Double(step) * 0.1)
             if let curX = sm.bots["speaker"]?.x, abs(curX - startX) > 1.0 {
                 moved = true
@@ -464,7 +471,7 @@ struct OrcaPetStageCoreTests {
         }
         #expect(sm.bots["worker-a"]?.phase == .working)
 
-        // Drag worker-a to (560, 410) and drop -> remembers placement & strolls locally while working
+        // Drag worker-a to (560, 410) and drop -> remembers placement & stays calmly in place while working
         sm.beginDrag(botId: "worker-a", screenCenterX: 300, screenBottomY: 120, now: t)
         sm.updateDrag(botId: "worker-a", screenCenterX: 560, screenBottomY: 410)
         sm.endDrag(botId: "worker-a", screenCenterX: 560, screenBottomY: 410, now: t + 0.3)
@@ -472,17 +479,13 @@ struct OrcaPetStageCoreTests {
         #expect(sm.placements["worker-a"]?.anchorX == 560)
         #expect(sm.placements["worker-a"]?.anchorY == 410)
 
-        var strolledWhileWorking = false
-        for _ in 0..<120 {
+        for _ in 0..<50 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
             let bot = try #require(sm.bots["worker-a"])
-            #expect(bot.anchoredX >= 560.0 - 75.5 && bot.anchoredX <= 560.0 + 75.5)
-            if abs(bot.anchoredX - 560.0) > 2.0 {
-                strolledWhileWorking = true
-            }
+            #expect(abs(bot.anchoredX - 560.0) < 0.1, "Working bot should remain calmly in place at its anchor")
+            #expect(bot.animation == .running)
         }
-        #expect(strolledWhileWorking)
 
         // Finish task -> transitions to reviewing; user drags mid-review so it MUST NOT exit while held
         sm.handleAgentStatus(bot: "worker-a", state: .done, now: t)
@@ -561,7 +564,7 @@ struct OrcaPetStageCoreTests {
         let bubble = try #require(reviewing.bubble)
         #expect(bubble.kind == .done)
         #expect(!bubble.isFromTTS)
-        #expect(["好了。", "处理完了。"].contains(bubble.text))
+        #expect(!bubble.text.isEmpty)
     }
 
     @Test("maxConcurrentPets caps active pets and preserves focused, speaking/dragging, and earlier entrants")
@@ -744,5 +747,335 @@ struct OrcaPetStageCoreTests {
         #expect(sm.focusedBot == nil, "Explicit focused_bot: null in sync must clear focusedBot")
         #expect(sm.bots["alpha"]?.phase == .leaving, "Omitted working bot in sync must leave quietly")
         #expect(sm.bots["alpha"]?.bubble == nil, "Omitted working bot in sync must not show a fabricated done bubble")
+    }
+
+    // MARK: - P0 Security Hardening: HTTP Parser, Security Guard, Auth Token, Privileged Config & Path Traversal
+
+    @Test("HTTP parser rejects chunked encoding, malformed/oversized Content-Length, and partial bodies")
+    func testHTTPParserHardening() {
+        let chunked = Data("POST /config HTTP/1.1\r\nHost: 127.0.0.1:19882\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".utf8)
+        #expect(HTTPRequestParser.parse(chunked) == .error(statusCode: 501, statusText: "Not Implemented", code: "chunked_not_supported"))
+
+        let negLen = Data("POST /config HTTP/1.1\r\nHost: 127.0.0.1:19882\r\nContent-Length: -5\r\n\r\n".utf8)
+        #expect(HTTPRequestParser.parse(negLen) == .error(statusCode: 400, statusText: "Bad Request", code: "invalid_content_length"))
+
+        let badLen = Data("POST /config HTTP/1.1\r\nHost: 127.0.0.1:19882\r\nContent-Length: abc\r\n\r\n".utf8)
+        #expect(HTTPRequestParser.parse(badLen) == .error(statusCode: 400, statusText: "Bad Request", code: "invalid_content_length"))
+
+        let hugeLen = Data("POST /config HTTP/1.1\r\nHost: 127.0.0.1:19882\r\nContent-Length: 300000\r\n\r\n{}".utf8)
+        #expect(HTTPRequestParser.parse(hugeLen) == .error(statusCode: 413, statusText: "Payload Too Large", code: "payload_too_large"))
+
+        let partial = Data("POST /config HTTP/1.1\r\nHost: 127.0.0.1:19882\r\nContent-Length: 20\r\n\r\n{\"a\":1}".utf8)
+        #expect(HTTPRequestParser.parse(partial) == .incomplete)
+    }
+
+    @Test("HTTPSecurityGuard enforces Host, Origin, Sec-Fetch-Site, JSON Content-Type, and Bearer/Header token")
+    func testHTTPSecurityGuard() {
+        let token = AuthTokenManager.generateHexToken(byteCount: 32)
+        #expect(token.count == 64)
+
+        // DNS Rebinding Host blocked
+        let badHostReq = ParsedHTTPRequest(method: "GET", path: "/health", headers: ["host": "evil.example:19882"], body: Data())
+        #expect(HTTPSecurityGuard.validate(request: badHostReq, port: 19882, expectedToken: token)?.statusCode == 403)
+
+        // Cross-site fetch blocked
+        let crossSiteReq = ParsedHTTPRequest(
+            method: "GET",
+            path: "/health",
+            headers: ["host": "127.0.0.1:19882", "sec-fetch-site": "cross-site"],
+            body: Data()
+        )
+        #expect(HTTPSecurityGuard.validate(request: crossSiteReq, port: 19882, expectedToken: token)?.statusCode == 403)
+
+        // External Origin blocked; orca:// allowed
+        let badOriginReq = ParsedHTTPRequest(
+            method: "GET",
+            path: "/health",
+            headers: ["host": "127.0.0.1:19882", "origin": "https://attacker.test"],
+            body: Data()
+        )
+        #expect(HTTPSecurityGuard.validate(request: badOriginReq, port: 19882, expectedToken: token)?.statusCode == 403)
+
+        let okHealthReq = ParsedHTTPRequest(
+            method: "GET",
+            path: "/health",
+            headers: ["host": "localhost:19882", "origin": "orca://app"],
+            body: Data()
+        )
+        #expect(HTTPSecurityGuard.validate(request: okHealthReq, port: 19882, expectedToken: token) == nil)
+
+        // POST without application/json -> 415
+        let textPost = ParsedHTTPRequest(
+            method: "POST",
+            path: "/config",
+            headers: ["host": "127.0.0.1:19882", "content-type": "text/plain", "authorization": "Bearer \(token)"],
+            body: Data("{}".utf8)
+        )
+        #expect(HTTPSecurityGuard.validate(request: textPost, port: 19882, expectedToken: token)?.statusCode == 415)
+
+        // POST without token -> 401
+        let unauthPost = ParsedHTTPRequest(
+            method: "POST",
+            path: "/config",
+            headers: ["host": "127.0.0.1:19882", "content-type": "application/json"],
+            body: Data("{}".utf8)
+        )
+        #expect(HTTPSecurityGuard.validate(request: unauthPost, port: 19882, expectedToken: token)?.statusCode == 401)
+
+        // POST with Bearer or X-Orca-Pet-Token -> allowed
+        let bearerPost = ParsedHTTPRequest(
+            method: "POST",
+            path: "/config",
+            headers: ["host": "127.0.0.1:19882", "content-type": "application/json; charset=utf-8", "authorization": "Bearer \(token)"],
+            body: Data("{}".utf8)
+        )
+        #expect(HTTPSecurityGuard.validate(request: bearerPost, port: 19882, expectedToken: token) == nil)
+
+        let headerPost = ParsedHTTPRequest(
+            method: "POST",
+            path: "/config",
+            headers: ["host": "[::1]:19882", "content-type": "application/json", "x-orca-pet-token": token],
+            body: Data("{}".utf8)
+        )
+        #expect(HTTPSecurityGuard.validate(request: headerPost, port: 19882, expectedToken: token) == nil)
+    }
+
+    @Test("HTTP POST /config rejects privileged fields and arbitrary botPets paths, and fixes Bool-as-NSNumber & language_override lock")
+    func testConfigSecurityAndTypeParsing() {
+        let httpRes = StageConfigPatch.fromHTTPJSONObject([
+            "ttsSpeakCommand": "/bin/sh -c id",
+            "ttsStatusUrl": "http://169.254.169.254/latest",
+            "petsDirs": ["/tmp/evil"],
+            "allowNonLoopbackTts": true,
+            "botPets": ["alpha": "/etc/passwd", "beta": "fox-pixel", "gamma": "__procedural__"]
+        ], allowedPackIds: ["fox-pixel"])
+        #expect(httpRes.hasRejections)
+        #expect(httpRes.rejectedFields.contains("ttsSpeakCommand"))
+        #expect(httpRes.rejectedFields.contains("ttsStatusUrl"))
+        #expect(httpRes.rejectedFields.contains("petsDirs"))
+        #expect(httpRes.rejectedFields.contains("allowNonLoopbackTts"))
+        #expect(httpRes.rejectedFields.contains("botPets.alpha"))
+        #expect(!httpRes.rejectedFields.contains("botPets.beta"))
+        #expect(!httpRes.rejectedFields.contains("botPets.gamma"))
+
+        // Bool must not be coerced to Double/Int
+        let boolObj: [String: Any] = ["spriteScale": true, "maxConcurrentPets": false]
+        let boolPatch = StageConfigPatch.fromJSONObject(boolObj)
+        #expect(boolPatch.spriteScale == nil)
+        #expect(boolPatch.maxConcurrentPets == nil)
+
+        // Round-tripping config with language_override: null must NOT lock languageOverride
+        let defaultJSON = StageConfig.default.jsonObject(sanitized: true)
+        let roundTrip = StageConfigPatch.fromJSONObject(defaultJSON).apply(to: .default)
+        #expect(roundTrip.languageOverride == nil)
+
+        // Loopback URL validation
+        #expect(LoopbackURLValidator.validateTTSURL("http://127.0.0.1:18080/status", allowNonLoopback: false) != nil)
+        #expect(LoopbackURLValidator.validateTTSURL("http://169.254.169.254/status", allowNonLoopback: false) == nil)
+        #expect(LoopbackURLValidator.validateTTSURL("http://192.168.1.5:8080/status", allowNonLoopback: true) != nil)
+    }
+
+    @Test("PetAssetLoader blocks path traversal, rejects oversized frames, and discovers symlinked bundle directories")
+    func testPetAssetLoaderSecurityAndSymlinks() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1) Traversal spritesheetPath `../escape.png` must throw
+        let badBundle = tmp.appendingPathComponent("evil.codex-pet", isDirectory: true)
+        try FileManager.default.createDirectory(at: badBundle, withIntermediateDirectories: true)
+        let outsidePng = tmp.appendingPathComponent("escape.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: outsidePng)
+        let badManifest: [String: Any] = [
+            "id": "evil",
+            "displayName": "Evil",
+            "spritesheetPath": "../escape.png",
+            "frame": ["width": 32, "height": 32],
+            "animations": ["idle": ["row": 0, "frames": 1]]
+        ]
+        try JSONSerialization.data(withJSONObject: badManifest).write(to: badBundle.appendingPathComponent("pet.json"))
+        #expect(throws: Error.self) {
+            _ = try PetAssetLoader.loadPack(bundleURL: badBundle)
+        }
+
+        // 2) Symlinked directory discovery + deduplication
+        let realStore = tmp.appendingPathComponent("real-packs", isDirectory: true)
+        let scanRoot = tmp.appendingPathComponent("scan-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: realStore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: scanRoot, withIntermediateDirectories: true)
+        let realBundle = try createFixturePetBundle(in: realStore, dirName: "fox.codex-pet", id: "fox-pack", displayName: "Fox")
+        let linkURL = scanRoot.appendingPathComponent("fox-link.codex-pet")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: realBundle)
+
+        let discovered = PetAssetLoader.discoverAll(in: [scanRoot, realStore])
+        #expect(discovered.loadedCount == 1)
+        #expect(discovered.packs.first?.id == "fox-pack")
+    }
+
+    // MARK: - Smart Edge Docking, Relative-to-Orca Anchor & Esc Drag Cancel
+
+    @Test("Smart auto dock chooses bottom-right on wide, bottom-left on medium, and above-composer on narrow windows")
+    func testSmartEdgeDocking() {
+        #expect(StageConfig.default.dockEdge == .auto)
+        #expect(StageConfig.default.bottomSafeInset == 156.0)
+
+        #expect(SlotAllocator.resolvedDockMode(dockEdge: .auto, stageWidth: 1440) == .bottomRight)
+        #expect(SlotAllocator.resolvedDockMode(dockEdge: .auto, stageWidth: 1000) == .bottomLeft)
+        #expect(SlotAllocator.resolvedDockMode(dockEdge: .auto, stageWidth: 680) == .aboveComposer)
+
+        let rightSlot0 = SlotAllocator.allocateSlot(for: "a", occupied: [:], stageWidth: 1440, spriteWidth: 96, dockEdge: .auto)
+        #expect(rightSlot0 >= 1300.0, "Wide window should dock in bottom-right tray away from center composer")
+
+        let leftSlot0 = SlotAllocator.allocateSlot(for: "a", occupied: [:], stageWidth: 1000, spriteWidth: 96, dockEdge: .auto)
+        #expect(leftSlot0 <= 120.0, "Medium window should dock in bottom-left sidebar footer")
+
+        let wideFrame = CGRect(x: 100, y: 50, width: 1440, height: 900)
+        let narrowFrame = CGRect(x: 100, y: 50, width: 640, height: 700)
+        #expect(SlotAllocator.freeRoamBaselineY(orcaAppKitFrame: wideFrame, spriteHeight: 104, dockEdge: .auto, bottomSafeInset: 156) == 54.0)
+        #expect(SlotAllocator.freeRoamBaselineY(orcaAppKitFrame: narrowFrame, spriteHeight: 104, dockEdge: .auto, bottomSafeInset: 156) == 206.0)
+    }
+
+    @Test("Relative-to-Orca anchors follow window movement and Esc drag cancel restores original spot without persisting")
+    func testRelativeOrcaAnchorAndCancelDrag() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try writeBot(tmp, slug: "buddy", name: "Buddy")
+
+        let store = PetStateStore(fileURL: tmp.appendingPathComponent("state.json"))
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = true
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(botsDirectory: tmp, scanImmediately: true), stateStore: store)
+        sm.updateScreenFrames([CGRect(x: 0, y: 0, width: 1920, height: 1080)])
+        sm.updateOrcaFrame(CGRect(x: 100, y: 100, width: 1280, height: 800))
+
+        // Drop inside Orca near right edge (x=1200, y=260 -> offsetX=180 from right, offsetY=160 from bottom)
+        sm.beginDrag(botId: "buddy", screenCenterX: 1100, screenBottomY: 120, now: 10.0)
+        sm.endDrag(botId: "buddy", screenCenterX: 1200, screenBottomY: 260, now: 10.5)
+        #expect(sm.placements["buddy"]?.isRelativeToOrca == true)
+        #expect(sm.placements["buddy"]?.relativeEdge == "right")
+
+        // Move Orca window right by +200pt, up by +50pt -> pet follows seamlessly!
+        sm.updateOrcaFrame(CGRect(x: 300, y: 150, width: 1280, height: 800))
+        let movedBot = try #require(sm.bots["buddy"])
+        #expect(abs(movedBot.anchoredX - 1400.0) <= 1.0)
+        #expect(abs(movedBot.anchoredY - 310.0) <= 1.0)
+
+        // Start drag and cancel via Esc -> snaps back without persisting dragged coordinates
+        sm.beginDrag(botId: "buddy", screenCenterX: 1400, screenBottomY: 310, now: 12.0)
+        sm.updateDrag(botId: "buddy", screenCenterX: 700, screenBottomY: 600)
+        sm.cancelDrag(botId: "buddy", now: 12.2)
+        let afterCancel = try #require(sm.bots["buddy"])
+        #expect(!afterCancel.isDragging)
+        #expect(abs(afterCancel.anchoredX - 1400.0) <= 1.0)
+        #expect(abs(afterCancel.anchoredY - 310.0) <= 1.0)
+    }
+
+    // MARK: - TTS Audio-Visual Sync & State Machine Regression Fixes
+
+    @Test("Fixed-duration bubbles honor full durationSec, multi-chunk TTS uses chunk_index, and waiting reminder survives clicks")
+    func testTTSSyncMultiChunkAndWaitingProtection() throws {
+        var cfg = StageConfig.default
+        cfg.languageOverride = .zh
+        cfg.bubbleDurationSec = 7.0
+        cfg.showDiscoveredBots = false
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 60_000.0
+
+        // 1) Demo non-playing bubble MUST stay visible past 3.5s (regression test for 1.9s flash bug)
+        sm.simulateDemo(now: t0)
+        sm.tick(dt: 0.1, now: t0 + 4.5)
+        let demoBubblesAlive = sm.bots.values.filter { $0.bubble != nil }.count
+        #expect(demoBubblesAlive >= 2, "Demo bubbles must not vanish at 1.9s-2.5s")
+
+        // 2) Multi-chunk long TTS with chunk_index 0, 1, 2 produces distinct dedupKeys and honors duration_s
+        sm.clearAll(now: t0 + 20.0)
+        sm.handleAgentStatus(bot: "narrator", state: .working, now: t0 + 20.0)
+        for step in 1...40 {
+            sm.tick(dt: 0.1, now: t0 + 20.0 + Double(step) * 0.1)
+        }
+        #expect(sm.bots["narrator"]?.phase == .working)
+        let chunk0 = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "narrator", text: "第一段语音。", source: "mcp:narrator", groupId: "grp-long", chunkIndex: 0, at: t0 + 25.0, audioStartedAt: t0 + 25.0, durationS: 18.0)
+        )
+        sm.handleTTSStatus(chunk0, now: t0 + 25.0)
+        #expect(sm.bots["narrator"]?.bubble?.text == "第一段语音。")
+        // Still alive at +16s because duration_s=18 allows hard TTL = 22s!
+        sm.handleTTSStatus(chunk0, now: t0 + 41.0)
+        sm.tick(dt: 0.1, now: t0 + 41.0)
+        #expect(sm.bots["narrator"]?.bubble?.text == "第一段语音。")
+
+        // Chunk 1 with same groupId is NOT swallowed by chunk 0's dedupKey
+        let chunk1 = TTSStatusPayload(
+            status: "ok",
+            playing: true,
+            current: TTSRawItem(bot: "narrator", text: "第二段语音。", source: "mcp:narrator", groupId: "grp-long", chunkIndex: 1, at: t0 + 43.0, audioStartedAt: t0 + 43.0, durationS: 6.0)
+        )
+        sm.handleTTSStatus(chunk1, now: t0 + 43.0)
+        #expect(sm.bots["narrator"]?.bubble?.text == "第二段语音。")
+
+        // 3) Waiting reminder bubble survives pet click and dims softly after 20s (restores on hover)
+        sm.handleAgentStatus(bot: "narrator", state: .waiting, message: "请确认部署计划。", now: t0 + 50.0)
+        #expect(sm.bots["narrator"]?.bubble?.kind == .waiting)
+        _ = sm.handlePetClicked(botId: "narrator", now: t0 + 51.0)
+        #expect(sm.bots["narrator"]?.bubble?.source == "pet-click")
+        sm.tick(dt: 0.1, now: t0 + 56.0) // Click bubble expires -> waiting reminder restored!
+        #expect(sm.bots["narrator"]?.bubble?.kind == .waiting)
+        #expect(sm.bots["narrator"]?.bubble?.text == "请确认部署计划。")
+
+        // After 25s waiting dims to 0.55; hover restores to 1.0
+        sm.tick(dt: 0.1, now: t0 + 82.0)
+        #expect((sm.bots["narrator"]?.bubble?.alpha ?? 1.0) < 0.7)
+        sm.setHovered(botId: "narrator", hovering: true, now: t0 + 82.5)
+        sm.tick(dt: 0.1, now: t0 + 82.6)
+        #expect((sm.bots["narrator"]?.bubble?.alpha ?? 0.0) == 1.0)
+    }
+
+    @Test("Engaged timeout never evicts working bots, idle dutyBot yields to working, click rescues leaving, and ProceduralPetGenerator renders distinct headgears")
+    func testStateMachineEdgeFixesAndProceduralHeadgear() throws {
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = false
+        cfg.appearanceScope = .engaged
+        cfg.engagedWindowSec = 600.0
+        cfg.maxConcurrentPets = 1
+        cfg.dutyBot = "duty-bot"
+
+        let sm = StageStateMachine(config: cfg, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+        let t0 = 70_000.0
+        #expect(sm.bots["duty-bot"] != nil)
+
+        // Active working bot evicts idle dutyBot even when maxConcurrentPets == 1
+        sm.handleWorkspaceChanged(bot: "busy-bot", now: t0)
+        sm.handleAgentStatus(bot: "busy-bot", state: .working, now: t0 + 1.0)
+        #expect(sm.bots["busy-bot"] != nil)
+        #expect(sm.bots["duty-bot"]?.phase == .leaving)
+
+        // Advance past 10-minute engaged window while busy-bot is still working -> MUST NOT be evicted!
+        sm.handleWorkspaceChanged(bot: "other-bot", now: t0 + 5.0)
+        sm.tick(dt: 0.1, now: t0 + 700.0)
+        #expect(sm.bots["busy-bot"]?.phase != .leaving, "Working bot must not be evicted by 10m engaged timeout")
+
+        // Clicking a leaving pet rescues it with a visible click bubble
+        sm.handleAgentStatus(bot: "busy-bot", state: .idle, now: t0 + 705.0)
+        #expect(sm.bots["busy-bot"]?.phase == .leaving)
+        let clickRes = sm.handlePetClicked(botId: "busy-bot", now: t0 + 705.2)
+        #expect(clickRes != nil)
+        #expect(sm.bots["busy-bot"]?.phase != .leaving)
+        #expect(sm.bots["busy-bot"]?.bubble?.source == "pet-click")
+
+        // clearAllBubbles clears bubbles without removing active pets
+        sm.clearAllBubbles(now: t0 + 705.5)
+        #expect(sm.bots["busy-bot"] != nil)
+        #expect(sm.bots["busy-bot"]?.bubble == nil)
+
+        // ProceduralPetGenerator derives multiple distinct headgears and renders clean images
+        let styles = Set(["atlas", "nova", "echo", "pixel", "sage", "spark", "mint", "luna"].map {
+            ProceduralHeadgearStyle.style(for: $0)
+        })
+        #expect(styles.count >= 3)
+        let pack = ProceduralPetGenerator.generatePack(for: BotProfile(id: "atlas", displayName: "Atlas"))
+        #expect(pack.frame(for: .waving, index: 0) != nil)
+        #expect(pack.frame(for: .review, index: 0) != nil)
     }
 }

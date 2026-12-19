@@ -17,6 +17,34 @@ PLUGIN_ID="local.orca-pet-stage"
 PLUGINS_LOCK="${HOME}/Library/Application Support/orca/plugins/plugins.lock.json"
 UID_NUM="$(id -u)"
 
+# Preflight environment checks
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "ERROR: OrcaPetStage requires macOS 13 or newer." >&2
+  exit 1
+fi
+
+MACOS_MAJOR="$(sw_vers -productVersion | awk -F. '{print $1}')"
+if [[ -z "${MACOS_MAJOR}" || "${MACOS_MAJOR}" -lt 13 ]]; then
+  echo "ERROR: macOS 13+ is required (detected $(sw_vers -productVersion))." >&2
+  exit 1
+fi
+
+for cmd in swift python3 curl; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "ERROR: Missing required tool '${cmd}'. Please install Xcode Command Line Tools (xcode-select --install)." >&2
+    exit 1
+  fi
+done
+
+ORCA_BIN="$(command -v orca || true)"
+if [[ -z "${ORCA_BIN}" && -x "/Applications/Orca.app/Contents/Resources/bin/orca" ]]; then
+  ORCA_BIN="/Applications/Orca.app/Contents/Resources/bin/orca"
+fi
+if [[ -z "${ORCA_BIN}" ]]; then
+  echo "ERROR: Orca CLI not found. Install Orca.app or add /Applications/Orca.app/Contents/Resources/bin to PATH." >&2
+  exit 1
+fi
+
 echo "==> [1/5] Building OrcaPetStage (release)"
 (
   cd "${ROOT_DIR}/stage-app"
@@ -30,7 +58,10 @@ if [[ ! -x "${RELEASE_BIN}" ]]; then
 fi
 
 echo "==> [2/5] Packaging ${APP_BUNDLE}"
-mkdir -p "${APP_MACOS_DIR}" "$(dirname "${PLIST_PATH}")" "$(dirname "${LOG_PATH}")"
+mkdir -p "${APP_INSTALL_DIR}" "${APP_MACOS_DIR}" "$(dirname "${PLIST_PATH}")" "$(dirname "${LOG_PATH}")"
+chmod 700 "${APP_INSTALL_DIR}"
+touch "${LOG_PATH}"
+chmod 600 "${LOG_PATH}"
 cp -f "${RELEASE_BIN}" "${APP_BIN}"
 chmod 755 "${APP_BIN}"
 
@@ -52,9 +83,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -87,6 +118,8 @@ cat > "${PLIST_PATH}" <<EOF
     <string>${LOG_PATH}</string>
     <key>EnvironmentVariables</key>
     <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>ORCA_PET_STAGE_PORT</key>
         <string>${STAGE_PORT}</string>
     </dict>
@@ -125,13 +158,14 @@ fi
 python3 -c '
 import json, sys
 data = json.loads(sys.argv[1])
-assert data.get("status") == "ok", f"bad status: {data}"
+assert data.get("ok") is True and data.get("status") == "ok", f"bad health: {data}"
 pid = data.get("pid")
+ver = data.get("version", "?")
 pets = data.get("discovered_pets_count", 0)
 bots = data.get("discovered_bots_count", 0)
 fallback = data.get("using_procedural_fallback", False)
 mode = "built-in pixel fallback" if fallback else f"{pets} .codex-pet pack(s)"
-print(f"   Health OK: pid={pid}, bots={bots}, pets={mode}")
+print(f"   Health OK: v{ver}, pid={pid}, bots={bots}, pets={mode}")
 ' "${HEALTH_JSON}"
 
 echo "==> [4/5] Staging plugin to ${STAGED_PLUGIN_DIR} (zero worktree references)"
@@ -142,14 +176,14 @@ cp -f "${ROOT_DIR}/plugin/tsconfig.json" "${STAGED_PLUGIN_DIR}/tsconfig.json"
 cp -R "${ROOT_DIR}/plugin/src" "${STAGED_PLUGIN_DIR}/src"
 
 echo "==> [5/5] Validating, installing, and enabling Orca plugin ${PLUGIN_ID}"
-orca plugin validate "${STAGED_PLUGIN_DIR}"
+"${ORCA_BIN}" plugin validate "${STAGED_PLUGIN_DIR}"
 
 install_or_approve() {
   local action="$1"
   shift
   local out rc
   set +e
-  out="$(orca plugin "${action}" "$@" --json 2>&1)"
+  out="$("${ORCA_BIN}" plugin "${action}" "$@" --json 2>&1)"
   rc=$?
   set -e
   if [[ ${rc} -eq 0 ]]; then
@@ -177,13 +211,19 @@ except Exception:
     print(m.group(1) if m else "")
 ' "${out}")"
     if [[ -n "${fp}" ]]; then
-      orca plugin "${action}" "$@" --approve "${fp}" --json >/dev/null
+      "${ORCA_BIN}" plugin "${action}" "$@" --approve "${fp}" --json >/dev/null
       return 0
     fi
   fi
   echo "ERROR: orca plugin ${action} failed (rc=${rc}): ${out}" >&2
   return "${rc}"
 }
+
+# Detect duplicate plugin IDs targeting orca-pet-stage
+DUP_PLUGINS="$("${ORCA_BIN}" plugin list 2>/dev/null | awk '{print $1}' | grep -E 'orca-pet-stage' | grep -vx "${PLUGIN_ID}" || true)"
+if [[ -n "${DUP_PLUGINS}" ]]; then
+  echo "WARNING: Detected another orca-pet-stage plugin ID installed: ${DUP_PLUGINS}. Consider uninstalling duplicates to avoid double events." >&2
+fi
 
 CURRENT_SRC=""
 if [[ -f "${PLUGINS_LOCK}" ]]; then
@@ -197,15 +237,16 @@ except Exception:
 ' "${PLUGINS_LOCK}" "${PLUGIN_ID}")"
 fi
 
-if orca plugin list 2>/dev/null | grep -q "${PLUGIN_ID}"; then
+INSTALLED_PLUGINS="$("${ORCA_BIN}" plugin list 2>/dev/null | awk '{print $1}' || true)"
+if grep -qx "${PLUGIN_ID}" <<< "${INSTALLED_PLUGINS}"; then
   if [[ "${CURRENT_SRC}" == "${STAGED_PLUGIN_DIR}" ]]; then
     install_or_approve update "${PLUGIN_ID}" || {
-      orca plugin uninstall "${PLUGIN_ID}" >/dev/null 2>&1 || true
+      "${ORCA_BIN}" plugin uninstall "${PLUGIN_ID}" >/dev/null 2>&1 || true
       install_or_approve install "${STAGED_PLUGIN_DIR}"
     }
   else
-    orca plugin disable "${PLUGIN_ID}" >/dev/null 2>&1 || true
-    orca plugin uninstall "${PLUGIN_ID}" >/dev/null 2>&1 || true
+    "${ORCA_BIN}" plugin disable "${PLUGIN_ID}" >/dev/null 2>&1 || true
+    "${ORCA_BIN}" plugin uninstall "${PLUGIN_ID}" >/dev/null 2>&1 || true
     install_or_approve install "${STAGED_PLUGIN_DIR}"
   fi
 else
@@ -213,6 +254,14 @@ else
 fi
 
 install_or_approve enable "${PLUGIN_ID}"
-orca plugin restart "${PLUGIN_ID}" >/dev/null 2>&1 || true
+"${ORCA_BIN}" plugin restart "${PLUGIN_ID}" >/dev/null 2>&1 || true
 
-echo "✅ Installation complete."
+cat <<'GUIDE'
+
+✅ Installation complete!
+
+Quick 3-step verification:
+  1. Open Orca -> click "Pet Stage" in the right sidebar -> verify badge shows "Online / 已连接".
+  2. Click "Demo / 演示" to summon 3 pixel pets in the safe edge tray (zero composer overlap).
+  3. Click a pet to interact, drag it to pin anywhere (Esc cancels), or right-click / Ctrl+Click for the menu.
+GUIDE

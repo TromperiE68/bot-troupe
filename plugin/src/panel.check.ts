@@ -3,6 +3,7 @@ import type { StagePanelSnapshot } from './protocol'
 
 const activeSnapshot: StagePanelSnapshot = {
   stageOnline: true,
+  errorKind: null,
   visible: true,
   visibilityReason: 'ok',
   enabled: true,
@@ -13,6 +14,8 @@ const activeSnapshot: StagePanelSnapshot = {
   trackAllWorkspaces: false,
   showDiscoveredBots: false,
   appearanceScope: 'engaged',
+  dockEdge: 'auto',
+  resolvedDockMode: 'bottom-right',
   engagedWindowSec: 600,
   maxConcurrentPets: 3,
   discoveredPetsCount: 2,
@@ -20,6 +23,8 @@ const activeSnapshot: StagePanelSnapshot = {
   ttsConfigured: false,
   ttsOnline: false,
   ttsSpeakConfigured: false,
+  ttsSpeakEnabled: true,
+  privacyDemoMode: false,
   focusedBot: 'atlas',
   activeCount: 2,
   hiddenBots: ['echo'],
@@ -71,6 +76,7 @@ const activeSnapshot: StagePanelSnapshot = {
       phase: 'roaming',
       animation: 'idle',
       anchored: true,
+      simulated: false,
       bubbleText: null,
       bubbleKind: null,
       bubbleFromTTS: false
@@ -83,6 +89,7 @@ const activeSnapshot: StagePanelSnapshot = {
       phase: 'reviewing',
       animation: 'review',
       anchored: false,
+      simulated: true,
       bubbleText: 'Build finished and tests are green.',
       bubbleKind: 'tts',
       bubbleFromTTS: true
@@ -104,6 +111,7 @@ const idleFallbackSnapshot: StagePanelSnapshot = {
 
 const offlineSnapshot: StagePanelSnapshot = {
   stageOnline: false,
+  errorKind: 'unreachable',
   visible: false,
   visibilityReason: 'stage_offline',
   enabled: true,
@@ -114,6 +122,8 @@ const offlineSnapshot: StagePanelSnapshot = {
   trackAllWorkspaces: false,
   showDiscoveredBots: false,
   appearanceScope: 'engaged',
+  dockEdge: 'auto',
+  resolvedDockMode: 'bottom-right',
   engagedWindowSec: 600,
   maxConcurrentPets: 3,
   discoveredPetsCount: 0,
@@ -121,6 +131,8 @@ const offlineSnapshot: StagePanelSnapshot = {
   ttsConfigured: false,
   ttsOnline: false,
   ttsSpeakConfigured: false,
+  ttsSpeakEnabled: true,
+  privacyDemoMode: false,
   focusedBot: null,
   activeCount: 0,
   hiddenBots: [],

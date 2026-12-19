@@ -4,11 +4,14 @@ import Foundation
 import OrcaPetStageCore
 
 final class StageController: PetSpriteViewDelegate {
+    static let versionString = "0.3.0"
+
     let startedAt: Double = Date().timeIntervalSince1970
     let port: UInt16
 
     private let configStore: ConfigStore
     private let stateStore: PetStateStore
+    private let authTokenManager: AuthTokenManager
     private let botRegistry: BotRegistry
     private let petResolver: PetResolver
     private let stateMachine: StageStateMachine
@@ -19,9 +22,10 @@ final class StageController: PetSpriteViewDelegate {
 
     private var petWindows: [String: PetWindowPair] = [:]
     private var renderTimer: DispatchSourceTimer?
+    private var currentRenderIntervalMs: Int = 110
     private var lastTickTime: Double = Date().timeIntervalSince1970
     private var isStageVisible: Bool = false
-    private var lastOrcaAppKitFrame: CGRect = CGRect(x: 100, y: 100, width: 960, height: 720)
+    private var lastOrcaAppKitFrame: CGRect = CGRect(x: 100, y: 100, width: 1280, height: 760)
     private var lastScreenFrames: [CGRect] = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
     private var draggingBotId: String?
     private var isMenuOpen: Bool = false
@@ -30,8 +34,16 @@ final class StageController: PetSpriteViewDelegate {
         let envPort = ProcessInfo.processInfo.environment["ORCA_PET_STAGE_PORT"].flatMap { UInt16($0) }
         self.port = envPort ?? 19882
 
+        // Harden log file permissions if already created by LaunchAgent
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/orca-pet-stage.log")
+        FilePermissions.hardenExistingFile(logURL)
+
         self.configStore = ConfigStore()
         self.stateStore = PetStateStore()
+        self.authTokenManager = AuthTokenManager()
+        let authToken = authTokenManager.loadOrCreateToken()
+
         let initialConfig = configStore.load()
 
         self.botRegistry = BotRegistry()
@@ -49,18 +61,22 @@ final class StageController: PetSpriteViewDelegate {
         let resolverRef = petResolver
         self.stateMachine = StageStateMachine(
             config: initialConfig,
-            stageWidth: 960.0,
+            stageWidth: 1280.0,
             registry: botRegistry,
             stateStore: stateStore
         )
 
         self.windowTracker = OrcaWindowTracker()
-        self.ttsClient = TTSClient(statusURLString: initialConfig.effectiveTTSStatusURL())
+        self.ttsClient = TTSClient(
+            statusURLString: initialConfig.effectiveTTSStatusURL(),
+            allowNonLoopback: initialConfig.allowNonLoopbackTts
+        )
         self.ttsSpeaker = TTSSpeaker(
             speakURLString: initialConfig.effectiveTTSSpeakURL(),
-            speakCommand: initialConfig.effectiveTTSSpeakCommand()
+            speakCommand: initialConfig.effectiveTTSSpeakCommand(),
+            allowNonLoopback: initialConfig.allowNonLoopbackTts
         )
-        self.httpServer = LocalHTTPServer(port: port)
+        self.httpServer = LocalHTTPServer(port: port, authToken: authToken)
 
         let smRef = stateMachine
         self.stateMachine.setFrameDurationsProvider { [weak smRef] botId, anim in
@@ -122,7 +138,22 @@ final class StageController: PetSpriteViewDelegate {
         petWindows.removeAll()
     }
 
-    // MARK: - Window & Render Loop (0% CPU when idle or hidden)
+    // MARK: - Window & Adaptive Render Loop (60fps active, low-power idle, 0% CPU when hidden/empty)
+
+    private var shouldReduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private var isLowPowerMode: Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
+
+    private func desiredRenderIntervalMs(now: Double) -> Int {
+        if stateMachine.needsHighRefreshRate(now: now) {
+            return (shouldReduceMotion || isLowPowerMode) ? 33 : 16
+        }
+        return isLowPowerMode ? 140 : 110
+    }
 
     private func applyWindowDecision(_ decision: WindowTrackDecision, screenFrames: [CGRect]) {
         let now = Date().timeIntervalSince1970
@@ -132,7 +163,7 @@ final class StageController: PetSpriteViewDelegate {
         }
         if let orcaFrame = decision.orcaAppKitFrame {
             lastOrcaAppKitFrame = orcaFrame
-            stateMachine.updateStageWidth(Double(orcaFrame.width))
+            stateMachine.updateOrcaFrame(orcaFrame)
         }
 
         let becameVisible = decision.visible && !isStageVisible
@@ -140,10 +171,9 @@ final class StageController: PetSpriteViewDelegate {
 
         if decision.visible {
             if becameVisible {
-                // Immediately flush any bubbles that expired while backgrounded
                 stateMachine.tick(dt: 0.016, now: now)
             }
-            ensureRenderTimerRunning()
+            ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
         } else {
             hideAllPetWindows()
@@ -152,11 +182,12 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     private func syncRuntimeState() {
+        let now = Date().timeIntervalSince1970
         let active = !stateMachine.isIdle
         windowTracker.updateInputs(enabled: stateMachine.config.enabled, hasActiveBots: active)
-        ttsClient.setActivePolling(active || stateMachine.ttsMatcher.isPlayingAny)
+        ttsClient.setActivePlayback(stateMachine.ttsMatcher.isPlayingAny)
         if active && isStageVisible {
-            ensureRenderTimerRunning()
+            ensureRenderTimerRunning(now: now)
         } else if !active || !isStageVisible {
             stopRenderTimer()
             if !active {
@@ -165,11 +196,21 @@ final class StageController: PetSpriteViewDelegate {
         }
     }
 
-    private func ensureRenderTimerRunning() {
-        guard renderTimer == nil else { return }
-        lastTickTime = Date().timeIntervalSince1970
+    private func ensureRenderTimerRunning(now: Double) {
+        let desiredMs = desiredRenderIntervalMs(now: now)
+        if renderTimer != nil && currentRenderIntervalMs == desiredMs {
+            return
+        }
+        stopRenderTimer()
+        currentRenderIntervalMs = desiredMs
+        lastTickTime = now
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(4))
+        let leewayMs = desiredMs <= 16 ? 2 : 18
+        t.schedule(
+            deadline: .now() + .milliseconds(desiredMs),
+            repeating: .milliseconds(desiredMs),
+            leeway: .milliseconds(leewayMs)
+        )
         t.setEventHandler { [weak self] in
             self?.renderTick()
         }
@@ -184,12 +225,18 @@ final class StageController: PetSpriteViewDelegate {
 
     private func renderTick() {
         let now = Date().timeIntervalSince1970
-        let dt = max(0.001, min(0.15, now - lastTickTime))
+        let dt = max(0.001, min(0.18, now - lastTickTime))
         lastTickTime = now
 
         let stillActive = stateMachine.tick(dt: dt, now: now)
         if isStageVisible {
             syncAllPetWindows(now: now)
+            if stillActive {
+                let desiredMs = desiredRenderIntervalMs(now: now)
+                if desiredMs != currentRenderIntervalMs {
+                    ensureRenderTimerRunning(now: now)
+                }
+            }
         } else {
             hideAllPetWindows()
             stopRenderTimer()
@@ -206,11 +253,17 @@ final class StageController: PetSpriteViewDelegate {
         pruneStaleWindows(keeping: activeIds)
 
         let spriteSize = CGSize(width: stateMachine.spriteWidth, height: stateMachine.spriteHeight)
-        let defaultBaselineY = PetGeometry.defaultFreeRoamBaselineY(
+        let defaultBaselineY = SlotAllocator.freeRoamBaselineY(
             orcaAppKitFrame: lastOrcaAppKitFrame,
             spriteHeight: stateMachine.spriteHeight,
+            dockEdge: cfg.dockEdge,
             bottomSafeInset: cfg.bottomSafeInset
         )
+        let bubbleBias = SlotAllocator.bubbleBias(for: stateMachine.resolvedDockMode)
+        let isDark = PixelBubbleRenderer.isSystemDarkMode()
+        let reduceMotion = shouldReduceMotion
+
+        var plannedBubbles: [String: PlannedBubblePlacement] = [:]
 
         for bot in bots {
             let pair: PetWindowPair
@@ -226,23 +279,95 @@ final class StageController: PetSpriteViewDelegate {
             let pack = petResolver.resolvePack(for: profile, config: cfg)
             let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
 
-            pair.update(
+            let hopOffset = pair.updateSprite(
                 bot: bot,
                 pack: pack,
                 spriteSize: spriteSize,
                 screenCenterX: Double(pos.x),
                 screenBottomY: Double(pos.y),
                 visible: isStageVisible,
-                language: cfg.language,
-                screenFrames: lastScreenFrames,
+                reduceMotion: reduceMotion,
                 now: now
             )
+
+            if isStageVisible,
+               let plan = pair.planBubblePlacement(
+                   bot: bot,
+                   spriteSize: spriteSize,
+                   screenCenterX: Double(pos.x),
+                   screenBottomY: Double(pos.y),
+                   hopOffset: hopOffset,
+                   language: cfg.language,
+                   horizontalBias: bot.isAnchored ? .centered : bubbleBias,
+                   screenFrames: lastScreenFrames,
+                   isDark: isDark,
+                   reduceMotion: reduceMotion,
+                   now: now
+               ) {
+                plannedBubbles[bot.botId] = plan
+            }
+        }
+
+        // Resolve multi-bubble overlaps horizontally first, then vertically lift/drop if still overlapping
+        resolveBubbleCollisions(&plannedBubbles)
+
+        for bot in bots {
+            guard let pair = petWindows[bot.botId] else { continue }
+            pair.applyBubblePlacement(plannedBubbles[bot.botId], bot: bot, language: cfg.language, isDark: isDark)
+        }
+    }
+
+    private func resolveBubbleCollisions(_ plans: inout [String: PlannedBubblePlacement]) {
+        guard plans.count > 1 else { return }
+        let orderedIds = plans.keys.sorted { lhs, rhs in
+            let a = plans[lhs]!.frame.minX
+            let b = plans[rhs]!.frame.minX
+            return a != b ? a < b : lhs < rhs
+        }
+
+        let padding: CGFloat = 6.0
+        var placed: [CGRect] = []
+
+        for id in orderedIds {
+            guard var plan = plans[id] else { continue }
+            let screen = plan.targetScreen
+            let minX = screen.minX + 6.0
+            let maxX = max(minX, screen.maxX - plan.frame.width - 6.0)
+
+            var tries = 0
+            while tries < 6 {
+                guard let collider = placed.first(where: { $0.insetBy(dx: -padding * 0.5, dy: -padding * 0.5).intersects(plan.frame) }) else {
+                    break
+                }
+                // Try gentle horizontal separation first
+                let shiftRightX = collider.maxX + padding
+                let shiftLeftX = collider.minX - plan.frame.width - padding
+                if shiftRightX <= maxX && abs(shiftRightX + plan.frame.width * 0.5 - plan.screenCenterX) <= plan.frame.width * 0.52 {
+                    plan.frame.origin.x = shiftRightX.rounded()
+                } else if shiftLeftX >= minX && abs(shiftLeftX + plan.frame.width * 0.5 - plan.screenCenterX) <= plan.frame.width * 0.52 {
+                    plan.frame.origin.x = shiftLeftX.rounded()
+                } else {
+                    // Lift upward (or lower if bubble is flipped below pet)
+                    if plan.tailDirection == .down {
+                        let liftedY = collider.maxY + padding
+                        plan.frame.origin.y = min(liftedY, screen.maxY - plan.frame.height - 4.0).rounded()
+                    } else {
+                        let loweredY = collider.minY - plan.frame.height - padding
+                        plan.frame.origin.y = max(loweredY, screen.minY + 4.0).rounded()
+                    }
+                }
+                tries += 1
+            }
+
+            placed.append(plan.frame)
+            plans[id] = plan
         }
     }
 
     private func hideAllPetWindows() {
+        let animated = !shouldReduceMotion
         for pair in petWindows.values {
-            pair.hideAll()
+            pair.hideAll(animated: animated)
         }
     }
 
@@ -264,7 +389,7 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     private func updateInteractionGuard() {
-        windowTracker.setInteracting(draggingBotId != nil || isMenuOpen)
+        windowTracker.setInteracting(draggingBotId != nil || isMenuOpen, graceSec: 0.15)
     }
 
     private func reloadAssetsAndBots(config: StageConfig, now: Double) {
@@ -282,8 +407,11 @@ final class StageController: PetSpriteViewDelegate {
     // MARK: - PetSpriteViewDelegate
 
     func petView(_ view: PetSpriteView, didChangeHover hovering: Bool) {
-        // Passive hover keeps Orca frontmost natively via .nonactivatingPanel; no need to block Cmd+Tab hiding.
-        _ = hovering
+        let now = Date().timeIntervalSince1970
+        stateMachine.setHovered(botId: view.botId, hovering: hovering, now: now)
+        if isStageVisible {
+            syncAllPetWindows(now: now)
+        }
     }
 
     func petView(_ view: PetSpriteView, didBeginDragAtScreenCenter center: CGPoint) {
@@ -296,6 +424,7 @@ final class StageController: PetSpriteViewDelegate {
             screenBottomY: Double(center.y),
             now: now
         )
+        ensureRenderTimerRunning(now: now)
         syncAllPetWindows(now: now)
     }
 
@@ -317,6 +446,15 @@ final class StageController: PetSpriteViewDelegate {
             screenBottomY: Double(center.y),
             now: now
         )
+        draggingBotId = nil
+        updateInteractionGuard()
+        ensureRenderTimerRunning(now: now)
+        syncAllPetWindows(now: now)
+    }
+
+    func petViewDidCancelDrag(_ view: PetSpriteView) {
+        let now = Date().timeIntervalSince1970
+        stateMachine.cancelDrag(botId: view.botId, now: now)
         draggingBotId = nil
         updateInteractionGuard()
         syncAllPetWindows(now: now)
@@ -353,6 +491,7 @@ final class StageController: PetSpriteViewDelegate {
         }
         syncRuntimeState()
         if isStageVisible {
+            ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
         }
         let shouldSpeak = (allowSpeakOverride ?? true) && result.shouldSpeak
@@ -364,6 +503,9 @@ final class StageController: PetSpriteViewDelegate {
                 language: result.language,
                 emotion: result.emotion
             )
+            if dispatched && ttsClient.isConfigured {
+                ttsClient.boostPolling(forSeconds: 8.0)
+            }
         }
         return (result, dispatched)
     }
@@ -408,7 +550,7 @@ final class StageController: PetSpriteViewDelegate {
 
     // MARK: - HTTP API
 
-    private func handleHTTPRequest(_ req: HTTPRequest) -> HTTPResponse {
+    private func handleHTTPRequest(_ req: ParsedHTTPRequest) -> HTTPResponse {
         let now = Date().timeIntervalSince1970
 
         switch (req.method, req.path) {
@@ -434,17 +576,23 @@ final class StageController: PetSpriteViewDelegate {
             guard let json = parseJSONObject(req.body) else {
                 return .error("invalid_json")
             }
-            let previousConfig = stateMachine.config
-            let patch = StageConfigPatch.fromJSONObject(json)
-            let updated = patch.apply(to: previousConfig)
-            configStore.save(updated)
-            if previousConfig.petsDirs != updated.petsDirs {
-                reloadAssetsAndBots(config: updated, now: now)
+            let validation = StageConfigPatch.fromHTTPJSONObject(json, allowedPackIds: petResolver.discoveredPackIds)
+            if validation.hasRejections {
+                return .error(
+                    "forbidden_config_fields",
+                    statusCode: 403,
+                    statusText: "Forbidden",
+                    extra: ["rejected_fields": validation.rejectedFields]
+                )
             }
-            ttsClient.updateStatusURL(updated.effectiveTTSStatusURL())
+            let previousConfig = stateMachine.config
+            let updated = validation.patch.apply(to: previousConfig)
+            configStore.save(updated)
+            ttsClient.updateStatusURL(updated.effectiveTTSStatusURL(), allowNonLoopback: updated.allowNonLoopbackTts)
             ttsSpeaker.update(
                 speakURLString: updated.effectiveTTSSpeakURL(),
-                speakCommand: updated.effectiveTTSSpeakCommand()
+                speakCommand: updated.effectiveTTSSpeakCommand(),
+                allowNonLoopback: updated.allowNonLoopbackTts
             )
             stateMachine.updateConfig(updated, now: now)
             syncRuntimeState()
@@ -456,13 +604,22 @@ final class StageController: PetSpriteViewDelegate {
             windowTracker.pollNow()
             return .json([
                 "ok": true,
-                "config": stateMachine.config.jsonObject(),
+                "config": stateMachine.config.jsonObject(sanitized: true),
                 "visible": isStageVisible,
                 "active_count": stateMachine.bots.count
             ])
 
         case ("POST", "/reload"):
-            reloadAssetsAndBots(config: stateMachine.config, now: now)
+            // Reload local config file too so users editing ~/.config/orca-pet-stage/config.json can hot-apply it
+            let diskConfig = configStore.load()
+            ttsClient.updateStatusURL(diskConfig.effectiveTTSStatusURL(), allowNonLoopback: diskConfig.allowNonLoopbackTts)
+            ttsSpeaker.update(
+                speakURLString: diskConfig.effectiveTTSSpeakURL(),
+                speakCommand: diskConfig.effectiveTTSSpeakCommand(),
+                allowNonLoopback: diskConfig.allowNonLoopbackTts
+            )
+            stateMachine.updateConfig(diskConfig, now: now)
+            reloadAssetsAndBots(config: diskConfig, now: now)
             return .json([
                 "ok": true,
                 "discovered_bots_count": botRegistry.allKnownProfiles(config: stateMachine.config).count,
@@ -484,7 +641,10 @@ final class StageController: PetSpriteViewDelegate {
             return handlePetActionJSON(json, now: now)
 
         case ("POST", "/simulate"):
-            let json = parseJSONObject(req.body) ?? [:]
+            // Strict JSON validation: malformed non-empty JSON MUST return 400 (never silently default to demo)
+            guard let json = parseJSONObject(req.body) else {
+                return .error("invalid_json")
+            }
             return handleSimulateJSON(json, now: now)
 
         default:
@@ -499,7 +659,7 @@ final class StageController: PetSpriteViewDelegate {
             guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
                 return .error("invalid_bot")
             }
-            let allowSpeak = json["speak"] as? Bool
+            let allowSpeak = JSONTypeHelper.bool(json["speak"])
             let outcome = triggerPetClick(botId: botId, allowSpeakOverride: allowSpeak, now: now)
             guard let res = outcome.result else {
                 return .error("bot_not_active", statusCode: 404, statusText: "Not Found")
@@ -515,8 +675,8 @@ final class StageController: PetSpriteViewDelegate {
 
         case "anchor":
             guard let botId = BotIdNormalizer.normalize(json["bot"] as? String),
-                  let x = (json["x"] as? NSNumber)?.doubleValue,
-                  let y = (json["y"] as? NSNumber)?.doubleValue else {
+                  let x = JSONTypeHelper.double(json["x"]),
+                  let y = JSONTypeHelper.double(json["y"]) else {
                 return .error("invalid_anchor_params")
             }
             stateMachine.beginDrag(botId: botId, screenCenterX: x, screenBottomY: y, now: now)
@@ -530,7 +690,7 @@ final class StageController: PetSpriteViewDelegate {
                 "placement": stateMachine.placements[botId]?.jsonObject() as Any? ?? NSNull()
             ])
 
-        case "free-roam", "freeroam":
+        case "free-roam", "freeroam", "unpin":
             guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
                 return .error("invalid_bot")
             }
@@ -554,6 +714,14 @@ final class StageController: PetSpriteViewDelegate {
                 syncAllPetWindows(now: now)
             }
             return .json(["ok": true, "bot": botId, "hidden": false, "hidden_bots": Array(stateMachine.hiddenBots).sorted()])
+
+        case "show-all", "unhide-all":
+            stateMachine.showAllHiddenBots(now: now)
+            syncRuntimeState()
+            if isStageVisible {
+                syncAllPetWindows(now: now)
+            }
+            return .json(["ok": true, "hidden_bots": Array(stateMachine.hiddenBots).sorted(), "active_count": stateMachine.bots.count])
 
         case "reset-positions", "reset":
             performMenuAction(.resetPositions, now: now)
@@ -593,8 +761,8 @@ final class StageController: PetSpriteViewDelegate {
             if let rawEngaged = (json["engaged_bots"] ?? json["engagedBots"]) as? [String: Any] {
                 var parsed: [String: Double] = [:]
                 for (k, v) in rawEngaged {
-                    if let num = v as? NSNumber {
-                        parsed[k] = num.doubleValue
+                    if let num = JSONTypeHelper.double(v) {
+                        parsed[k] = num
                     }
                 }
                 engagedBots = parsed
@@ -651,6 +819,7 @@ final class StageController: PetSpriteViewDelegate {
                 syncAllPetWindows(now: now)
             }
             if state == .done && ttsClient.isConfigured {
+                ttsClient.boostPolling(forSeconds: 8.0)
                 ttsClient.pollOnce()
             }
             return .json([
@@ -672,10 +841,11 @@ final class StageController: PetSpriteViewDelegate {
         let displayName = (json["displayName"] ?? json["display_name"]) as? String
         let source = json["source"] as? String ?? "bubble"
         let groupId = (json["groupId"] ?? json["group_id"]) as? String
-        let playing = json["playing"] as? Bool ?? false
-        let durationSec = ((json["durationSec"] ?? json["duration_sec"] ?? json["duration_s"]) as? NSNumber)?.doubleValue
-        let summonIfAbsent = json["summon"] as? Bool ?? true
-        let forceSummon = (json["force_summon"] ?? json["forceSummon"]) as? Bool ?? false
+        let chunkIndex = JSONTypeHelper.int(json["chunkIndex"] ?? json["chunk_index"])
+        let playing = JSONTypeHelper.bool(json["playing"]) ?? false
+        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"] ?? json["duration_s"])
+        let summonIfAbsent = JSONTypeHelper.bool(json["summon"]) ?? true
+        let forceSummon = JSONTypeHelper.bool(json["force_summon"] ?? json["forceSummon"]) ?? false
 
         guard let utt = stateMachine.handleExternalBubble(
             bot: botId,
@@ -683,6 +853,7 @@ final class StageController: PetSpriteViewDelegate {
             text: text,
             source: source,
             groupId: groupId,
+            chunkIndex: chunkIndex,
             playing: playing,
             durationSec: durationSec,
             summonIfAbsent: summonIfAbsent,
@@ -694,6 +865,7 @@ final class StageController: PetSpriteViewDelegate {
         syncRuntimeState()
         windowTracker.pollNow()
         if isStageVisible {
+            ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
         }
         return .json([
@@ -712,16 +884,36 @@ final class StageController: PetSpriteViewDelegate {
 
         switch action {
         case "demo":
+            // Auto-enable stage when user explicitly triggers Demo while disabled
+            if !stateMachine.config.enabled {
+                var enabledCfg = stateMachine.config
+                enabledCfg.enabled = true
+                configStore.save(enabledCfg)
+                stateMachine.updateConfig(enabledCfg, now: now)
+            }
             stateMachine.simulateDemo(now: now)
             syncRuntimeState()
             windowTracker.pollNow()
             if isStageVisible {
+                ensureRenderTimerRunning(now: now)
                 syncAllPetWindows(now: now)
             }
             return .json([
                 "ok": true,
                 "action": "demo",
                 "active_bots": activeBotsJSON()
+            ])
+
+        case "clear-bubbles", "clear_bubbles":
+            stateMachine.clearAllBubbles(now: now)
+            syncRuntimeState()
+            if isStageVisible {
+                syncAllPetWindows(now: now)
+            }
+            return .json([
+                "ok": true,
+                "action": "clear-bubbles",
+                "active_count": stateMachine.bots.count
             ])
 
         case "clear":
@@ -744,7 +936,7 @@ final class StageController: PetSpriteViewDelegate {
                           let state = AgentEventState(fuzzy: item["state"] as? String) else { continue }
                     let displayName = (item["displayName"] ?? item["display_name"]) as? String
                     if let ttsText = (item["tts_text"] ?? item["ttsText"] ?? item["bubble"]) as? String, !ttsText.isEmpty {
-                        let playing = item["playing"] as? Bool ?? false
+                        let playing = JSONTypeHelper.bool(item["playing"]) ?? false
                         stateMachine.handleExternalBubble(
                             bot: botId,
                             displayName: displayName,
@@ -770,6 +962,7 @@ final class StageController: PetSpriteViewDelegate {
             syncRuntimeState()
             windowTracker.pollNow()
             if isStageVisible {
+                ensureRenderTimerRunning(now: now)
                 syncAllPetWindows(now: now)
             }
             return .json([
@@ -786,7 +979,7 @@ final class StageController: PetSpriteViewDelegate {
             let botId = BotIdNormalizer.normalize(json["bot"] as? String) ?? fallbackBot
             let displayName = (json["displayName"] ?? json["display_name"]) as? String
             if let ttsText = (json["tts_text"] ?? json["ttsText"] ?? json["bubble"]) as? String, !ttsText.isEmpty {
-                let playing = json["playing"] as? Bool ?? false
+                let playing = JSONTypeHelper.bool(json["playing"]) ?? false
                 stateMachine.handleExternalBubble(
                     bot: botId,
                     displayName: displayName,
@@ -810,6 +1003,7 @@ final class StageController: PetSpriteViewDelegate {
             syncRuntimeState()
             windowTracker.pollNow()
             if isStageVisible {
+                ensureRenderTimerRunning(now: now)
                 syncAllPetWindows(now: now)
             }
             return .json([
@@ -823,16 +1017,17 @@ final class StageController: PetSpriteViewDelegate {
 
     private func activeBotsJSON() -> [[String: Any]] {
         let cfg = stateMachine.config
-        let defaultBaselineY = PetGeometry.defaultFreeRoamBaselineY(
+        let defaultBaselineY = SlotAllocator.freeRoamBaselineY(
             orcaAppKitFrame: lastOrcaAppKitFrame,
             spriteHeight: stateMachine.spriteHeight,
+            dockEdge: cfg.dockEdge,
             bottomSafeInset: cfg.bottomSafeInset
         )
         return stateMachine.orderedBots.map { bot in
             let profile = botRegistry.profile(for: bot.botId, config: cfg)
             let pack = petResolver.resolvePack(for: profile, config: cfg)
             let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
-            return bot.jsonObject(petPackId: pack.id, screenPosition: pos)
+            return bot.jsonObject(petPackId: pack.id, screenPosition: pos, privacyRedacted: cfg.privacyDemoMode)
         }
     }
 
@@ -840,13 +1035,21 @@ final class StageController: PetSpriteViewDelegate {
         let cfg = stateMachine.config
         return botRegistry.allKnownProfiles(config: cfg).map { profile in
             let pack = petResolver.resolvePack(for: profile, config: cfg)
+            let rawExplicit = cfg.botPets[profile.id]
+            let safeExplicit: Any = {
+                guard let rawExplicit else { return NSNull() }
+                if rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~") {
+                    return PathRedactor.redact(rawExplicit)
+                }
+                return rawExplicit
+            }()
             return [
                 "id": profile.id,
                 "displayName": profile.displayName,
                 "display_name": profile.displayName,
                 "accentColor": profile.accentColorHex,
                 "source": profile.source,
-                "explicitPetId": cfg.botPets[profile.id] as Any? ?? NSNull(),
+                "explicitPetId": safeExplicit,
                 "assignedPetId": pack.id,
                 "assignedPetName": pack.manifest.displayName,
                 "isProcedural": pack.isProcedural,
@@ -856,6 +1059,7 @@ final class StageController: PetSpriteViewDelegate {
         }
     }
 
+    /// Minimal, non-sensitive health summary (no plaintext `config` echo).
     private func buildHealthJSON(now: Double) -> [String: Any] {
         let decision = windowTracker.lastDecision
         let knownBots = botRegistry.allKnownProfiles(config: stateMachine.config)
@@ -865,22 +1069,21 @@ final class StageController: PetSpriteViewDelegate {
         return [
             "ok": true,
             "status": "ok",
+            "version": Self.versionString,
             "pid": ProcessInfo.processInfo.processIdentifier,
             "port": Int(port),
             "visible": isStageVisible,
             "visibility_reason": decision.reason,
             "orca_frontmost": decision.orcaFrontmost,
             "enabled": stateMachine.config.enabled,
-            "duty_bot": stateMachine.config.dutyBot as Any? ?? NSNull(),
             "appearance_scope": stateMachine.config.appearanceScope.rawValue,
-            "engaged_window_sec": stateMachine.config.engagedWindowSec,
-            "max_concurrent_pets": stateMachine.config.maxConcurrentPets,
+            "dock_edge": stateMachine.config.dockEdge.rawValue,
+            "resolved_dock_mode": stateMachine.resolvedDockMode.rawValue,
             "discovered_bots_count": knownBots.count,
             "discovered_pets_count": petsCount,
             "using_procedural_fallback": petsCount == 0,
             "active_count": stateMachine.bots.count,
-            "active_bots": stateMachine.orderedBots.map { $0.botId },
-            "hidden_bots": Array(stateMachine.hiddenBots).sorted(),
+            "hidden_count": stateMachine.hiddenBots.count,
             "anchored_count": stateMachine.placements.count,
             "pet_window_count": petWindows.count,
             "visible_pet_windows": visiblePetPanels,
@@ -889,11 +1092,13 @@ final class StageController: PetSpriteViewDelegate {
             "tts_online": ttsClient.isConfigured && stateMachine.ttsMatcher.daemonOnline,
             "tts_speak_configured": ttsSpeaker.isConfigured,
             "render_sleeping": renderTimer == nil,
-            "uptime_s": ((now - startedAt) * 10.0).rounded() / 10.0,
-            "config": stateMachine.config.jsonObject()
+            "render_interval_ms": renderTimer == nil ? 0 : currentRenderIntervalMs,
+            "uptime_s": ((now - startedAt) * 10.0).rounded() / 10.0
         ]
     }
 
+    /// Sanitized state snapshot: redacts local filesystem paths, masks `ttsSpeakCommand`,
+    /// and never dumps historical private chat transcripts from `tts_cache`.
     private func buildStateJSON(now: Double) -> [String: Any] {
         let decision = windowTracker.lastDecision
         let rectDict: (CGRect?) -> Any = { rect in
@@ -906,18 +1111,31 @@ final class StageController: PetSpriteViewDelegate {
             ]
         }
 
-        var ttsCacheDict: [String: Any] = [:]
-        for (botId, utt) in stateMachine.ttsMatcher.latestByBot {
-            ttsCacheDict[botId] = utt.jsonObject()
-        }
-
         var placementsDict: [String: Any] = [:]
         for (botId, placement) in stateMachine.placements {
             placementsDict[botId] = placement.jsonObject()
         }
 
+        var engagedTimestamps: [String: Double] = [:]
+        for (botId, ts) in stateMachine.engagedAtByBot {
+            engagedTimestamps[botId] = ts
+        }
+
+        let currentPlayingSummary: Any = {
+            guard let cur = stateMachine.ttsMatcher.currentPlaying, cur.isPlaying else {
+                return NSNull()
+            }
+            return [
+                "bot": cur.botId,
+                "source": cur.source,
+                "is_playing": cur.isPlaying,
+                "is_synthesizing": cur.isSynthesizing
+            ]
+        }()
+
         return [
             "ok": true,
+            "version": Self.versionString,
             "visible": isStageVisible,
             "visibility_reason": decision.reason,
             "orca_frontmost": decision.orcaFrontmost,
@@ -925,14 +1143,17 @@ final class StageController: PetSpriteViewDelegate {
             "stage_frame": rectDict(decision.stageAppKitFrame),
             "focused_bot": stateMachine.focusedBot as Any? ?? NSNull(),
             "engaged_bots": stateMachine.activeEngagedBotIds(now: now),
+            "engaged_timestamps": engagedTimestamps,
             "appearance_scope": stateMachine.config.appearanceScope.rawValue,
+            "dock_edge": stateMachine.config.dockEdge.rawValue,
+            "resolved_dock_mode": stateMachine.resolvedDockMode.rawValue,
             "engaged_window_sec": stateMachine.config.engagedWindowSec,
             "max_concurrent_pets": stateMachine.config.maxConcurrentPets,
-            "config": stateMachine.config.jsonObject(),
+            "config": stateMachine.config.jsonObject(sanitized: true),
             "discovered_bots": discoveredBotsJSON(),
-            "discovered_pets": petResolver.discovery.packs.map { $0.jsonSummary() },
+            "discovered_pets": petResolver.discovery.packs.map { $0.jsonSummary(sanitized: true) },
             "discovered_pets_count": petResolver.discovery.loadedCount,
-            "scanned_pets_dirs": petResolver.discovery.scannedDirectories,
+            "scanned_pets_dirs": petResolver.discovery.scannedDirectories.map { PathRedactor.redact($0) },
             "using_procedural_fallback": petResolver.discovery.loadedCount == 0,
             "active_count": stateMachine.bots.count,
             "active_bots": activeBotsJSON(),
@@ -945,9 +1166,10 @@ final class StageController: PetSpriteViewDelegate {
             "tts_online": ttsClient.isConfigured && stateMachine.ttsMatcher.daemonOnline,
             "tts_speak_configured": ttsSpeaker.isConfigured,
             "tts_playing": stateMachine.ttsMatcher.isPlayingAny,
-            "tts_current": stateMachine.ttsMatcher.currentPlaying?.jsonObject() as Any? ?? NSNull(),
-            "tts_cache": ttsCacheDict,
+            "tts_current": currentPlayingSummary,
+            "tts_cache_count": stateMachine.ttsMatcher.latestByBot.count,
             "render_sleeping": renderTimer == nil,
+            "render_interval_ms": renderTimer == nil ? 0 : currentRenderIntervalMs,
             "timestamp": now
         ]
     }

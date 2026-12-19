@@ -1,36 +1,53 @@
 import Foundation
 import OrcaPetStageCore
 
+/// Blocks HTTP redirects so loopback-validated TTS URLs cannot be redirected to internal/external targets (anti-SSRF).
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Optional poller for an external TTS status JSON endpoint.
 /// When `statusURL` is `nil` (the default), zero background timers or network requests run.
 final class TTSClient {
     public private(set) var statusURL: URL?
+    public private(set) var allowNonLoopback: Bool
     var onStatus: ((TTSStatusPayload?) -> Void)?
 
     private let session: URLSession
+    private let delegate = NoRedirectSessionDelegate()
     private var timer: DispatchSourceTimer?
     private var currentIntervalMs: Int = 1500
     private var isStarted: Bool = false
-    private var isActivePolling: Bool = false
+    private var isFastPolling: Bool = false
+    private var fastPollGraceUntil: Double = 0.0
     private var inFlight: Bool = false
 
     var isConfigured: Bool {
         statusURL != nil
     }
 
-    init(statusURLString: String? = nil) {
-        self.statusURL = Self.parseURL(statusURLString)
+    init(statusURLString: String? = nil, allowNonLoopback: Bool = false) {
+        self.allowNonLoopback = allowNonLoopback
+        self.statusURL = Self.parseURL(statusURLString, allowNonLoopback: allowNonLoopback)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 0.9
         cfg.timeoutIntervalForResource = 1.2
         cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
     func start() {
         isStarted = true
         guard statusURL != nil else { return }
-        reschedule(intervalMs: isActivePolling ? 420 : 1500)
+        reschedule(intervalMs: effectiveIntervalMs())
         pollOnce()
     }
 
@@ -41,8 +58,9 @@ final class TTSClient {
         session.invalidateAndCancel()
     }
 
-    func updateStatusURL(_ raw: String?) {
-        let next = Self.parseURL(raw)
+    func updateStatusURL(_ raw: String?, allowNonLoopback: Bool) {
+        self.allowNonLoopback = allowNonLoopback
+        let next = Self.parseURL(raw, allowNonLoopback: allowNonLoopback)
         guard next != statusURL else { return }
         statusURL = next
         if next == nil {
@@ -50,15 +68,35 @@ final class TTSClient {
             timer = nil
             onStatus?(nil)
         } else if isStarted {
-            reschedule(intervalMs: isActivePolling ? 420 : 1500)
+            reschedule(intervalMs: effectiveIntervalMs())
             pollOnce()
         }
     }
 
-    func setActivePolling(_ active: Bool) {
-        isActivePolling = active
+    /// Briefly boost polling cadence when a bot just finished or clicked to speak, then drop back to 1500ms idle polling.
+    func boostPolling(forSeconds duration: Double = 8.0) {
+        let now = Date().timeIntervalSince1970
+        fastPollGraceUntil = max(fastPollGraceUntil, now + duration)
+        updateCadence()
+    }
+
+    /// Fast-polls only while TTS is actively playing/synthesizing (or within brief boost window); idles at 1500ms otherwise.
+    func setActivePlayback(_ playing: Bool) {
+        isFastPolling = playing
+        updateCadence()
+    }
+
+    private func effectiveIntervalMs() -> Int {
+        let now = Date().timeIntervalSince1970
+        if isFastPolling || now < fastPollGraceUntil {
+            return 450
+        }
+        return 1500
+    }
+
+    private func updateCadence() {
         guard isStarted, statusURL != nil else { return }
-        let desired = active ? 420 : 1500
+        let desired = effectiveIntervalMs()
         if desired != currentIntervalMs {
             reschedule(intervalMs: desired)
         }
@@ -84,6 +122,9 @@ final class TTSClient {
             }
             DispatchQueue.main.async {
                 self.inFlight = false
+                let active = (parsed?.playing ?? false) || (parsed?.synthesizing ?? false)
+                self.isFastPolling = active
+                self.updateCadence()
                 self.onStatus?(parsed)
             }
         }
@@ -97,7 +138,7 @@ final class TTSClient {
         t.schedule(
             deadline: .now() + .milliseconds(intervalMs),
             repeating: .milliseconds(intervalMs),
-            leeway: .milliseconds(50)
+            leeway: .milliseconds(intervalMs >= 1500 ? 120 : 50)
         )
         t.setEventHandler { [weak self] in
             self?.pollOnce()
@@ -106,15 +147,8 @@ final class TTSClient {
         timer = t
     }
 
-    static func parseURL(_ raw: String?) -> URL? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return url
+    static func parseURL(_ raw: String?, allowNonLoopback: Bool = false) -> URL? {
+        LoopbackURLValidator.validateTTSURL(raw, allowNonLoopback: allowNonLoopback)
     }
 }
 
@@ -123,6 +157,7 @@ final class TTSClient {
 /// When neither is configured, gracefully degrades to silent visual feedback with zero network or process overhead.
 final class TTSSpeaker {
     private let session: URLSession
+    private let delegate = NoRedirectSessionDelegate()
     private let commandQueue = DispatchQueue(label: "com.local.orca-pet-stage.tts-speaker", qos: .utility)
     private var speakURL: URL?
     private var speakCommand: String?
@@ -131,18 +166,18 @@ final class TTSSpeaker {
         speakURL != nil || speakCommand != nil
     }
 
-    init(speakURLString: String? = nil, speakCommand: String? = nil) {
-        self.speakURL = TTSClient.parseURL(speakURLString)
+    init(speakURLString: String? = nil, speakCommand: String? = nil, allowNonLoopback: Bool = false) {
+        self.speakURL = TTSClient.parseURL(speakURLString, allowNonLoopback: allowNonLoopback)
         self.speakCommand = Self.cleanCommand(speakCommand)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 2.0
         cfg.timeoutIntervalForResource = 3.0
         cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
-    func update(speakURLString: String?, speakCommand: String?) {
-        self.speakURL = TTSClient.parseURL(speakURLString)
+    func update(speakURLString: String?, speakCommand: String?, allowNonLoopback: Bool = false) {
+        self.speakURL = TTSClient.parseURL(speakURLString, allowNonLoopback: allowNonLoopback)
         self.speakCommand = Self.cleanCommand(speakCommand)
     }
 

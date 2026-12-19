@@ -34,15 +34,105 @@ jobs:
         run: swift build -c release
 
   manifest-and-scripts:
-    name: Plugin Manifest & Shell Sanity
+    name: Plugin Manifest, ShellCheck & TypeScript Sanity
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate JSON manifests
+      - name: Validate JSON manifests & public plugin ID
         run: |
-          python3 -m json.tool plugin/orca-plugin.json > /dev/null
-          python3 -m json.tool plugin/tsconfig.json > /dev/null
+          python3 -c '
+          import json
+          manifest = json.load(open("plugin/orca-plugin.json"))
+          assert manifest.get("id") == "orca-pet-stage", manifest
+          assert manifest.get("manifestVersion") == 2, manifest
+          json.load(open("plugin/tsconfig.json"))
+          '
 
-      - name: Check shell script syntax
-        run: bash -n scripts/*.sh
+      - name: Check shell scripts (bash -n & shellcheck)
+        run: |
+          bash -n scripts/*.sh
+          shellcheck -S warning scripts/*.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: TypeScript syntax & interface check (plugin/src)
+        run: |
+          TMP_TS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TS"' EXIT
+          cat > "$TMP_TS/orca-ci-shims.d.ts" <<'EOF'
+          declare const process: { env: Record<string, string | undefined>; platform: string }
+          declare function setInterval(cb: (...args: any[]) => void, ms?: number): { unref?: () => void }
+          declare function clearInterval(id: any): void
+          declare function setTimeout(cb: (...args: any[]) => void, ms?: number): { unref?: () => void }
+          declare function clearTimeout(id: any): void
+
+          declare module 'node:fs' {
+            export function existsSync(p: string): boolean
+            export function readFileSync(p: string, enc?: any): any
+            export function writeFileSync(p: string, data: any, opts?: any): void
+            export function mkdirSync(p: string, opts?: any): any
+            export function mkdtempSync(prefix: string): string
+            export function rmSync(p: string, opts?: any): void
+          }
+          declare module 'node:os' {
+            export function homedir(): string
+            export function tmpdir(): string
+          }
+          declare module 'node:path' {
+            export function join(...parts: string[]): string
+            export function dirname(p: string): string
+          }
+          declare module 'orca' {
+            export function atom<T>(keyOrInitial: any, initial?: T): any
+            export function read<T = any>(a: any): T
+            export function set<T = any>(a: any, val: T): void
+            export const plugin: any
+            export const Badge: any
+            export const Button: any
+            export const Card: any
+            export const EmptyState: any
+            export const Heading: any
+            export const List: any
+            export const ListItem: any
+            export const Row: any
+            export const Select: any
+            export const Separator: any
+            export const Spinner: any
+            export const Stack: any
+            export const Switch: any
+            export const Text: any
+            export type PanelContext = any
+          }
+          declare module 'orca/worker' {
+            export type OrcaWorkerApi = any
+          }
+          declare module 'orca/testing' {
+            export const defineCheck: any
+            export const afterEach: any
+            export const assert: any
+            export const mockHost: any
+            export const mount: any
+            export const mountWorker: any
+            export const test: any
+            export type TestPanel = any
+          }
+          EOF
+          npx --yes -p typescript tsc --noEmit \
+            --target es2022 \
+            --module esnext \
+            --moduleResolution bundler \
+            --jsx preserve \
+            --skipLibCheck \
+            --noImplicitAny false \
+            --strictNullChecks false \
+            "$TMP_TS/orca-ci-shims.d.ts" \
+            plugin/src/protocol.ts \
+            plugin/src/worker.ts \
+            plugin/src/panel.tsx \
+            plugin/src/panel.check.ts \
+            plugin/src/worker.test.ts \
+            plugin/src/panel.test.tsx

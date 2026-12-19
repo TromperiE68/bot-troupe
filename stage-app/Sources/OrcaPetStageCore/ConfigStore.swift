@@ -20,6 +20,41 @@ public enum AppearanceScope: String, Codable, Equatable, Sendable, CaseIterable 
     }
 }
 
+public enum DockEdge: String, Codable, Equatable, Sendable, CaseIterable {
+    case auto = "auto"
+    case bottomLeft = "bottom-left"
+    case bottomRight = "bottom-right"
+    case aboveComposer = "above-composer"
+
+    public init?(fuzzy raw: String?) {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auto", "smart":
+            self = .auto
+        case "bottom-left", "bottom_left", "left":
+            self = .bottomLeft
+        case "bottom-right", "bottom_right", "right":
+            self = .bottomRight
+        case "above-composer", "above_composer", "composer", "center":
+            self = .aboveComposer
+        default:
+            return nil
+        }
+    }
+}
+
+public enum ConfigPatchSource: Equatable, Sendable {
+    case localFile
+    case httpAPI
+}
+
+public struct HTTPConfigPatchResult: Sendable {
+    public let patch: StageConfigPatch
+    public let rejectedFields: [String]
+
+    public var hasRejections: Bool { !rejectedFields.isEmpty }
+}
+
 public struct StageConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var dutyBot: String?
@@ -34,6 +69,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var ttsStatusUrl: String?
     public var ttsSpeakUrl: String?
     public var ttsSpeakCommand: String?
+    public var allowNonLoopbackTts: Bool
     public var ttsSpeakEnabled: Bool
     public var ttsSpeakEmotion: String
     public var clickCooldownSec: Double
@@ -48,10 +84,14 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var engagedWindowSec: Double
     /// Maximum number of concurrent non-resident pets on stage (default 3).
     public var maxConcurrentPets: Int
-    /// Default bottom safety margin (pt) above Orca's bottom edge so free-roaming pets avoid the chat input box.
+    /// Smart edge docking mode (`auto`, `bottom-left`, `bottom-right`, `above-composer`).
+    public var dockEdge: DockEdge
+    /// Default bottom safety margin (pt) above Orca's bottom edge when using `above-composer` / narrow windows.
     public var bottomSafeInset: Double
     /// Horizontal roam radius (pt) around a user-dropped home anchor.
     public var roamRadiusPt: Double
+    /// Privacy demo mode for screen recording (hides private chat previews in sidebar).
+    public var privacyDemoMode: Bool
 
     public static let defaultPetsDirs: [String] = [
         "~/.config/orca-pet-stage/pets"
@@ -74,6 +114,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         ttsStatusUrl: nil,
         ttsSpeakUrl: nil,
         ttsSpeakCommand: nil,
+        allowNonLoopbackTts: false,
         ttsSpeakEnabled: true,
         ttsSpeakEmotion: "neutral",
         clickCooldownSec: 3.5,
@@ -84,8 +125,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         appearanceScope: .engaged,
         engagedWindowSec: 600.0,
         maxConcurrentPets: 3,
-        bottomSafeInset: 86.0,
-        roamRadiusPt: 75.0
+        dockEdge: .auto,
+        bottomSafeInset: 156.0,
+        roamRadiusPt: 75.0,
+        privacyDemoMode: false
     )
 
     public init(
@@ -102,6 +145,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         ttsStatusUrl: String? = nil,
         ttsSpeakUrl: String? = nil,
         ttsSpeakCommand: String? = nil,
+        allowNonLoopbackTts: Bool = false,
         ttsSpeakEnabled: Bool = true,
         ttsSpeakEmotion: String = "neutral",
         clickCooldownSec: Double = 3.5,
@@ -112,8 +156,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         appearanceScope: AppearanceScope = .engaged,
         engagedWindowSec: Double = 600.0,
         maxConcurrentPets: Int = 3,
-        bottomSafeInset: Double = 86.0,
-        roamRadiusPt: Double = 75.0
+        dockEdge: DockEdge = .auto,
+        bottomSafeInset: Double = 156.0,
+        roamRadiusPt: Double = 75.0,
+        privacyDemoMode: Bool = false
     ) {
         self.enabled = enabled
         self.dutyBot = BotIdNormalizer.normalize(dutyBot)
@@ -149,6 +195,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.ttsSpeakUrl = (trimmedSpeak?.isEmpty == false) ? trimmedSpeak : nil
         let trimmedCmd = ttsSpeakCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.ttsSpeakCommand = (trimmedCmd?.isEmpty == false) ? trimmedCmd : nil
+        self.allowNonLoopbackTts = allowNonLoopbackTts
         self.ttsSpeakEnabled = ttsSpeakEnabled
         let trimmedEmotion = ttsSpeakEmotion.trimmingCharacters(in: .whitespacesAndNewlines)
         self.ttsSpeakEmotion = trimmedEmotion.isEmpty ? "neutral" : trimmedEmotion
@@ -168,8 +215,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.appearanceScope = appearanceScope
         self.engagedWindowSec = Self.clampEngagedWindowSec(engagedWindowSec)
         self.maxConcurrentPets = Self.clampMaxConcurrentPets(maxConcurrentPets)
+        self.dockEdge = dockEdge
         self.bottomSafeInset = Self.clampBottomSafeInset(bottomSafeInset)
         self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
+        self.privacyDemoMode = privacyDemoMode
     }
 
     public static func cleanPhraseList(_ list: [String]?) -> [String]? {
@@ -193,7 +242,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
     }
 
     public static func clampBottomSafeInset(_ value: Double) -> Double {
-        min(max(value, 0.0), 260.0)
+        min(max(value, 0.0), 320.0)
     }
 
     public static func clampRoamRadius(_ value: Double) -> Double {
@@ -232,8 +281,29 @@ public struct StageConfig: Codable, Equatable, Sendable {
         return ttsSpeakCommand
     }
 
-    public func jsonObject() -> [String: Any] {
-        [
+    public func jsonObject(sanitized: Bool = false) -> [String: Any] {
+        let outPetsDirs = sanitized ? petsDirs.map { PathRedactor.redact($0) } : petsDirs
+        let outBotPets: [String: String] = sanitized
+            ? botPets.mapValues { val in
+                if val.hasPrefix("/") || val.hasPrefix("~") {
+                    return PathRedactor.redact(val)
+                }
+                return val
+            }
+            : botPets
+        let outSpeakCmd: Any = sanitized ? NSNull() : (ttsSpeakCommand as Any? ?? NSNull())
+        let outStatusUrl: Any = {
+            if sanitized { return ttsStatusUrl != nil ? "[configured]" : NSNull() }
+            if let url = ttsStatusUrl { return url }
+            return NSNull()
+        }()
+        let outSpeakUrl: Any = {
+            if sanitized { return ttsSpeakUrl != nil ? "[configured]" : NSNull() }
+            if let url = ttsSpeakUrl { return url }
+            return NSNull()
+        }()
+
+        return [
             "enabled": enabled,
             "duty_bot": dutyBot as Any? ?? NSNull(),
             "dutyBot": dutyBot as Any? ?? NSNull(),
@@ -243,20 +313,24 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "bubbleDurationSec": bubbleDurationSec,
             "language": language.rawValue,
             "language_override": languageOverride?.rawValue as Any? ?? NSNull(),
-            "pets_dirs": petsDirs,
-            "petsDirs": petsDirs,
-            "bot_pets": botPets,
-            "botPets": botPets,
+            "languageOverride": languageOverride?.rawValue as Any? ?? NSNull(),
+            "pets_dirs": outPetsDirs,
+            "petsDirs": outPetsDirs,
+            "bot_pets": outBotPets,
+            "botPets": outBotPets,
             "bot_colors": botColors,
             "botColors": botColors,
             "status_messages": statusMessages.jsonObject(),
             "statusMessages": statusMessages.jsonObject(),
-            "tts_status_url": ttsStatusUrl as Any? ?? NSNull(),
-            "ttsStatusUrl": ttsStatusUrl as Any? ?? NSNull(),
-            "tts_speak_url": ttsSpeakUrl as Any? ?? NSNull(),
-            "ttsSpeakUrl": ttsSpeakUrl as Any? ?? NSNull(),
-            "tts_speak_command": ttsSpeakCommand as Any? ?? NSNull(),
-            "ttsSpeakCommand": ttsSpeakCommand as Any? ?? NSNull(),
+            "tts_status_url": outStatusUrl,
+            "ttsStatusUrl": outStatusUrl,
+            "tts_speak_url": outSpeakUrl,
+            "ttsSpeakUrl": outSpeakUrl,
+            "tts_speak_command": outSpeakCmd,
+            "ttsSpeakCommand": outSpeakCmd,
+            "tts_speak_command_configured": ttsSpeakCommand != nil,
+            "allow_non_loopback_tts": allowNonLoopbackTts,
+            "allowNonLoopbackTts": allowNonLoopbackTts,
             "tts_speak_enabled": ttsSpeakEnabled,
             "ttsSpeakEnabled": ttsSpeakEnabled,
             "tts_speak_emotion": ttsSpeakEmotion,
@@ -277,10 +351,14 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "engagedWindowSec": engagedWindowSec,
             "max_concurrent_pets": maxConcurrentPets,
             "maxConcurrentPets": maxConcurrentPets,
+            "dock_edge": dockEdge.rawValue,
+            "dockEdge": dockEdge.rawValue,
             "bottom_safe_inset": bottomSafeInset,
             "bottomSafeInset": bottomSafeInset,
             "roam_radius_pt": roamRadiusPt,
-            "roamRadiusPt": roamRadiusPt
+            "roamRadiusPt": roamRadiusPt,
+            "privacy_demo_mode": privacyDemoMode,
+            "privacyDemoMode": privacyDemoMode
         ]
     }
 }
@@ -303,6 +381,7 @@ public struct StageConfigPatch: Sendable {
     public var ttsStatusUrl: OptionalPatch<String>
     public var ttsSpeakUrl: OptionalPatch<String>
     public var ttsSpeakCommand: OptionalPatch<String>
+    public var allowNonLoopbackTts: Bool?
     public var ttsSpeakEnabled: Bool?
     public var ttsSpeakEmotion: String?
     public var clickCooldownSec: Double?
@@ -313,8 +392,10 @@ public struct StageConfigPatch: Sendable {
     public var appearanceScope: AppearanceScope?
     public var engagedWindowSec: Double?
     public var maxConcurrentPets: Int?
+    public var dockEdge: DockEdge?
     public var bottomSafeInset: Double?
     public var roamRadiusPt: Double?
+    public var privacyDemoMode: Bool?
 
     public init(
         enabled: Bool? = nil,
@@ -329,6 +410,7 @@ public struct StageConfigPatch: Sendable {
         ttsStatusUrl: OptionalPatch<String> = .unchanged,
         ttsSpeakUrl: OptionalPatch<String> = .unchanged,
         ttsSpeakCommand: OptionalPatch<String> = .unchanged,
+        allowNonLoopbackTts: Bool? = nil,
         ttsSpeakEnabled: Bool? = nil,
         ttsSpeakEmotion: String? = nil,
         clickCooldownSec: Double? = nil,
@@ -339,8 +421,10 @@ public struct StageConfigPatch: Sendable {
         appearanceScope: AppearanceScope? = nil,
         engagedWindowSec: Double? = nil,
         maxConcurrentPets: Int? = nil,
+        dockEdge: DockEdge? = nil,
         bottomSafeInset: Double? = nil,
-        roamRadiusPt: Double? = nil
+        roamRadiusPt: Double? = nil,
+        privacyDemoMode: Bool? = nil
     ) {
         self.enabled = enabled
         self.dutyBot = dutyBot
@@ -354,6 +438,7 @@ public struct StageConfigPatch: Sendable {
         self.ttsStatusUrl = ttsStatusUrl
         self.ttsSpeakUrl = ttsSpeakUrl
         self.ttsSpeakCommand = ttsSpeakCommand
+        self.allowNonLoopbackTts = allowNonLoopbackTts
         self.ttsSpeakEnabled = ttsSpeakEnabled
         self.ttsSpeakEmotion = ttsSpeakEmotion
         self.clickCooldownSec = clickCooldownSec
@@ -364,13 +449,64 @@ public struct StageConfigPatch: Sendable {
         self.appearanceScope = appearanceScope
         self.engagedWindowSec = engagedWindowSec
         self.maxConcurrentPets = maxConcurrentPets
+        self.dockEdge = dockEdge
         self.bottomSafeInset = bottomSafeInset
         self.roamRadiusPt = roamRadiusPt
+        self.privacyDemoMode = privacyDemoMode
+    }
+
+    public static let privilegedHTTPKeys: Set<String> = [
+        "tts_status_url", "ttsStatusUrl",
+        "tts_speak_url", "ttsSpeakUrl",
+        "tts_speak_command", "ttsSpeakCommand",
+        "pets_dirs", "petsDirs",
+        "allow_non_loopback_tts", "allowNonLoopbackTts"
+    ]
+
+    /// Strict parser for HTTP `POST /config`: rejects privileged local-only fields and arbitrary filesystem paths in `botPets`.
+    public static func fromHTTPJSONObject(
+        _ obj: [String: Any],
+        allowedPackIds: Set<String>
+    ) -> HTTPConfigPatchResult {
+        var rejected: [String] = []
+        for key in privilegedHTTPKeys where obj.keys.contains(key) {
+            rejected.append(key)
+        }
+
+        // Validate botPets values when coming over HTTP: only discovered pack IDs, "__procedural__", or auto/null
+        var sanitizedObj = obj
+        if let rawBotPets = (obj["bot_pets"] ?? obj["botPets"]) as? [String: Any] {
+            var allowedUpdates: [String: Any] = [:]
+            for (rawBot, rawVal) in rawBotPets {
+                if rawVal is NSNull {
+                    allowedUpdates[rawBot] = rawVal
+                } else if let str = rawVal as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lower = trimmed.lowercased()
+                    if trimmed.isEmpty || lower == "__auto__" || lower == "auto" || lower == PetResolver.proceduralPackToken {
+                        allowedUpdates[rawBot] = trimmed
+                    } else if !trimmed.contains("/") && !trimmed.contains("\\") && !trimmed.hasPrefix("~") && allowedPackIds.contains(lower) {
+                        allowedUpdates[rawBot] = trimmed
+                    } else {
+                        rejected.append("botPets.\(rawBot)")
+                    }
+                }
+            }
+            sanitizedObj.removeValue(forKey: "bot_pets")
+            sanitizedObj["botPets"] = allowedUpdates
+        }
+
+        for key in privilegedHTTPKeys {
+            sanitizedObj.removeValue(forKey: key)
+        }
+
+        let patch = fromJSONObject(sanitizedObj)
+        return HTTPConfigPatchResult(patch: patch, rejectedFields: rejected.sorted())
     }
 
     public static func fromJSONObject(_ obj: [String: Any]) -> StageConfigPatch {
         var patch = StageConfigPatch()
-        if let enabled = obj["enabled"] as? Bool {
+        if let enabled = JSONTypeHelper.bool(obj["enabled"]) {
             patch.enabled = enabled
         }
         if obj.keys.contains("duty_bot") || obj.keys.contains("dutyBot") {
@@ -381,13 +517,27 @@ public struct StageConfigPatch: Sendable {
                 patch.dutyBot = .set(BotIdNormalizer.normalize(str))
             }
         }
-        if let scale = (obj["sprite_scale"] ?? obj["spriteScale"]) as? NSNumber {
-            patch.spriteScale = scale.doubleValue
+        if let scale = JSONTypeHelper.double(obj["sprite_scale"] ?? obj["spriteScale"]) {
+            patch.spriteScale = scale
         }
-        if let dur = (obj["bubble_duration_sec"] ?? obj["bubbleDurationSec"]) as? NSNumber {
-            patch.bubbleDurationSec = dur.doubleValue
+        if let dur = JSONTypeHelper.double(obj["bubble_duration_sec"] ?? obj["bubbleDurationSec"]) {
+            patch.bubbleDurationSec = dur
         }
-        if obj.keys.contains("language") {
+
+        // Prefer explicit `language_override` / `languageOverride` over `language` to prevent round-trip lock-in
+        if obj.keys.contains("language_override") || obj.keys.contains("languageOverride") {
+            let raw = obj["language_override"] ?? obj["languageOverride"]
+            if raw == nil || raw is NSNull {
+                patch.languageOverride = .set(nil)
+            } else if let lang = raw as? String {
+                let lower = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lower.isEmpty || lower == "auto" || lower == "system" {
+                    patch.languageOverride = .set(nil)
+                } else {
+                    patch.languageOverride = .set(StageLanguage(fuzzy: lower))
+                }
+            }
+        } else if obj.keys.contains("language") {
             let raw = obj["language"]
             if raw == nil || raw is NSNull {
                 patch.languageOverride = .set(nil)
@@ -400,6 +550,7 @@ public struct StageConfigPatch: Sendable {
                 }
             }
         }
+
         if let dirs = (obj["pets_dirs"] ?? obj["petsDirs"]) as? [String] {
             patch.petsDirs = dirs
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -469,7 +620,10 @@ public struct StageConfigPatch: Sendable {
                 patch.ttsSpeakCommand = .set(trimmed.isEmpty ? nil : trimmed)
             }
         }
-        if let speakEnabled = (obj["tts_speak_enabled"] ?? obj["ttsSpeakEnabled"]) as? Bool {
+        if let allowNonLoopback = JSONTypeHelper.bool(obj["allow_non_loopback_tts"] ?? obj["allowNonLoopbackTts"]) {
+            patch.allowNonLoopbackTts = allowNonLoopback
+        }
+        if let speakEnabled = JSONTypeHelper.bool(obj["tts_speak_enabled"] ?? obj["ttsSpeakEnabled"]) {
             patch.ttsSpeakEnabled = speakEnabled
         }
         if let emotion = (obj["tts_speak_emotion"] ?? obj["ttsSpeakEmotion"]) as? String {
@@ -478,8 +632,8 @@ public struct StageConfigPatch: Sendable {
                 patch.ttsSpeakEmotion = trimmed
             }
         }
-        if let cd = (obj["click_cooldown_sec"] ?? obj["clickCooldownSec"]) as? NSNumber {
-            patch.clickCooldownSec = cd.doubleValue
+        if let cd = JSONTypeHelper.double(obj["click_cooldown_sec"] ?? obj["clickCooldownSec"]) {
+            patch.clickCooldownSec = cd
         }
         if obj.keys.contains("click_phrases") || obj.keys.contains("clickPhrases") {
             let raw = obj["click_phrases"] ?? obj["clickPhrases"]
@@ -501,27 +655,34 @@ public struct StageConfigPatch: Sendable {
             }
             patch.botClickPhrasesUpdates = updates
         }
-        if let trackAll = (obj["track_all_workspaces"] ?? obj["trackAllWorkspaces"]) as? Bool {
+        if let trackAll = JSONTypeHelper.bool(obj["track_all_workspaces"] ?? obj["trackAllWorkspaces"]) {
             patch.trackAllWorkspaces = trackAll
         }
-        if let showDiscovered = (obj["show_discovered_bots"] ?? obj["showDiscoveredBots"]) as? Bool {
+        if let showDiscovered = JSONTypeHelper.bool(obj["show_discovered_bots"] ?? obj["showDiscoveredBots"]) {
             patch.showDiscoveredBots = showDiscovered
         }
         if let rawScope = (obj["appearance_scope"] ?? obj["appearanceScope"]) as? String,
            let parsedScope = AppearanceScope(fuzzy: rawScope) {
             patch.appearanceScope = parsedScope
         }
-        if let engagedWin = (obj["engaged_window_sec"] ?? obj["engagedWindowSec"]) as? NSNumber {
-            patch.engagedWindowSec = engagedWin.doubleValue
+        if let engagedWin = JSONTypeHelper.double(obj["engaged_window_sec"] ?? obj["engagedWindowSec"]) {
+            patch.engagedWindowSec = engagedWin
         }
-        if let maxPets = (obj["max_concurrent_pets"] ?? obj["maxConcurrentPets"]) as? NSNumber {
-            patch.maxConcurrentPets = maxPets.intValue
+        if let maxPets = JSONTypeHelper.int(obj["max_concurrent_pets"] ?? obj["maxConcurrentPets"]) {
+            patch.maxConcurrentPets = maxPets
         }
-        if let inset = (obj["bottom_safe_inset"] ?? obj["bottomSafeInset"]) as? NSNumber {
-            patch.bottomSafeInset = inset.doubleValue
+        if let rawDock = (obj["dock_edge"] ?? obj["dockEdge"]) as? String,
+           let parsedDock = DockEdge(fuzzy: rawDock) {
+            patch.dockEdge = parsedDock
         }
-        if let radius = (obj["roam_radius_pt"] ?? obj["roamRadiusPt"]) as? NSNumber {
-            patch.roamRadiusPt = radius.doubleValue
+        if let inset = JSONTypeHelper.double(obj["bottom_safe_inset"] ?? obj["bottomSafeInset"]) {
+            patch.bottomSafeInset = inset
+        }
+        if let radius = JSONTypeHelper.double(obj["roam_radius_pt"] ?? obj["roamRadiusPt"]) {
+            patch.roamRadiusPt = radius
+        }
+        if let privacy = JSONTypeHelper.bool(obj["privacy_demo_mode"] ?? obj["privacyDemoMode"]) {
+            patch.privacyDemoMode = privacy
         }
         return patch
     }
@@ -571,6 +732,7 @@ public struct StageConfigPatch: Sendable {
         case .unchanged: break
         case .set(let cmd): next.ttsSpeakCommand = cmd
         }
+        if let allowNonLoopbackTts { next.allowNonLoopbackTts = allowNonLoopbackTts }
         if let ttsSpeakEnabled { next.ttsSpeakEnabled = ttsSpeakEnabled }
         if let ttsSpeakEmotion { next.ttsSpeakEmotion = ttsSpeakEmotion }
         if let clickCooldownSec { next.clickCooldownSec = StageConfig.clampClickCooldown(clickCooldownSec) }
@@ -592,8 +754,10 @@ public struct StageConfigPatch: Sendable {
         if let appearanceScope { next.appearanceScope = appearanceScope }
         if let engagedWindowSec { next.engagedWindowSec = StageConfig.clampEngagedWindowSec(engagedWindowSec) }
         if let maxConcurrentPets { next.maxConcurrentPets = StageConfig.clampMaxConcurrentPets(maxConcurrentPets) }
+        if let dockEdge { next.dockEdge = dockEdge }
         if let bottomSafeInset { next.bottomSafeInset = StageConfig.clampBottomSafeInset(bottomSafeInset) }
         if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }
+        if let privacyDemoMode { next.privacyDemoMode = privacyDemoMode }
         return next
     }
 }
@@ -622,13 +786,13 @@ public final class ConfigStore: @unchecked Sendable {
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return .default
         }
+        FilePermissions.ensurePrivateDirectory(fileURL.deletingLastPathComponent())
+        FilePermissions.hardenExistingFile(fileURL)
         let patch = StageConfigPatch.fromJSONObject(raw)
         return patch.apply(to: .default)
     }
 
     public func save(_ config: StageConfig) {
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var payload: [String: Any] = [
             "enabled": config.enabled,
             "dutyBot": config.dutyBot as Any? ?? NSNull(),
@@ -642,6 +806,7 @@ public final class ConfigStore: @unchecked Sendable {
             "ttsStatusUrl": config.ttsStatusUrl as Any? ?? NSNull(),
             "ttsSpeakUrl": config.ttsSpeakUrl as Any? ?? NSNull(),
             "ttsSpeakCommand": config.ttsSpeakCommand as Any? ?? NSNull(),
+            "allowNonLoopbackTts": config.allowNonLoopbackTts,
             "ttsSpeakEnabled": config.ttsSpeakEnabled,
             "ttsSpeakEmotion": config.ttsSpeakEmotion,
             "clickCooldownSec": config.clickCooldownSec,
@@ -651,14 +816,16 @@ public final class ConfigStore: @unchecked Sendable {
             "appearanceScope": config.appearanceScope.rawValue,
             "engagedWindowSec": config.engagedWindowSec,
             "maxConcurrentPets": config.maxConcurrentPets,
+            "dockEdge": config.dockEdge.rawValue,
             "bottomSafeInset": config.bottomSafeInset,
-            "roamRadiusPt": config.roamRadiusPt
+            "roamRadiusPt": config.roamRadiusPt,
+            "privacyDemoMode": config.privacyDemoMode
         ]
         if let phrases = config.clickPhrases {
             payload["clickPhrases"] = phrases
         }
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: fileURL, options: .atomic)
+            _ = FilePermissions.writePrivateFile(data, to: fileURL)
         }
     }
 }

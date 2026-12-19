@@ -8,6 +8,7 @@ import type { AppearanceScope } from './protocol'
 interface RecordedCall {
   path: string
   method: string
+  headers: Record<string, string>
   body: Record<string, unknown> | null
 }
 
@@ -16,6 +17,8 @@ const originalFetch = globalThis.fetch
 afterEach(() => {
   globalThis.fetch = originalFetch
   main.setClockForTesting(null)
+  main.resetAuthTokenCacheForTesting()
+  delete process.env.ORCA_PET_STAGE_TOKEN_PATH
 })
 
 function installStageFetchMock(initial?: {
@@ -25,6 +28,7 @@ function installStageFetchMock(initial?: {
   ttsPlaying?: boolean
   ttsBot?: string | null
   initialActiveBots?: Array<Record<string, unknown>>
+  requiredToken?: string | null
 }): RecordedCall[] {
   const calls: RecordedCall[] = []
   let enabled = true
@@ -32,6 +36,9 @@ function installStageFetchMock(initial?: {
   let trackAllWorkspaces = false
   let showDiscoveredBots = false
   let appearanceScope: AppearanceScope = initial?.appearanceScope ?? 'engaged'
+  let dockEdge: 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer' = 'auto'
+  let ttsSpeakEnabled = true
+  let privacyDemoMode = false
   let engagedWindowSec = initial?.engagedWindowSec ?? 600
   let maxConcurrentPets = initial?.maxConcurrentPets ?? 3
   const ttsPlaying = initial?.ttsPlaying ?? false
@@ -43,9 +50,23 @@ function installStageFetchMock(initial?: {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const method = (init?.method ?? 'GET').toUpperCase()
+    const rawHeaders = (init?.headers ?? {}) as Record<string, string>
+    const headers: Record<string, string> = {}
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      headers[k.toLowerCase()] = v
+    }
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null
     const path = new URL(url).pathname
-    calls.push({ path, method, body })
+    calls.push({ path, method, headers, body })
+
+    if (initial?.requiredToken && method === 'POST') {
+      if (headers.authorization !== `Bearer ${initial.requiredToken}`) {
+        return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+    }
 
     let payload: unknown = { ok: true }
     if (path === '/state') {
@@ -64,6 +85,8 @@ function installStageFetchMock(initial?: {
         tts_current: ttsPlaying && ttsBot ? { bot: ttsBot, is_playing: true } : null,
         focused_bot: 'atlas',
         appearance_scope: appearanceScope,
+        dock_edge: dockEdge,
+        resolved_dock_mode: 'bottom-right',
         engaged_window_sec: engagedWindowSec,
         max_concurrent_pets: maxConcurrentPets,
         config: {
@@ -75,6 +98,9 @@ function installStageFetchMock(initial?: {
           trackAllWorkspaces,
           showDiscoveredBots,
           appearanceScope,
+          dockEdge,
+          ttsSpeakEnabled,
+          privacyDemoMode,
           engagedWindowSec,
           maxConcurrentPets,
           botPets
@@ -117,6 +143,11 @@ function installStageFetchMock(initial?: {
       if (typeof body?.appearanceScope === 'string') {
         appearanceScope = main.normalizeAppearanceScope(body.appearanceScope)
       }
+      if (typeof body?.dockEdge === 'string') {
+        dockEdge = main.normalizeDockEdge(body.dockEdge)
+      }
+      if (typeof body?.ttsSpeakEnabled === 'boolean') ttsSpeakEnabled = body.ttsSpeakEnabled
+      if (typeof body?.privacyDemoMode === 'boolean') privacyDemoMode = body.privacyDemoMode
       if (typeof body?.engagedWindowSec === 'number') engagedWindowSec = body.engagedWindowSec
       if (typeof body?.maxConcurrentPets === 'number') maxConcurrentPets = body.maxConcurrentPets
       if (body?.botPets && typeof body.botPets === 'object') {
@@ -127,26 +158,34 @@ function installStageFetchMock(initial?: {
       }
       payload = { ok: true }
     } else if (path === '/reset-positions') {
-      hiddenBots = []
       activeBots = [
-        { bot: 'atlas', displayName: 'Atlas', phase: 'roaming', animation: 'idle', anchored: false },
-        { bot: 'nova', displayName: 'Nova', phase: 'roaming', animation: 'idle', anchored: false }
+        { bot: 'atlas', displayName: 'Atlas', phase: 'roaming', animation: 'idle', anchored: false }
       ]
-      payload = { ok: true, active_count: 2, hidden_bots: [] }
+      payload = { ok: true, active_count: 1, hidden_bots: hiddenBots }
+    } else if (path === '/pet/action') {
+      if (body?.action === 'show' && typeof body?.bot === 'string') {
+        hiddenBots = hiddenBots.filter((b) => b !== body.bot)
+      } else if (body?.action === 'show-all') {
+        hiddenBots = []
+      }
+      payload = { ok: true, hidden_bots: hiddenBots }
     } else if (path === '/simulate') {
       if (body?.action === 'demo') {
         activeBots = [
-          { bot: 'atlas', displayName: 'Atlas', phase: 'working', animation: 'running', anchored: false },
+          { bot: 'atlas', displayName: 'Atlas', phase: 'working', animation: 'running', anchored: false, simulated: true },
           {
             bot: 'nova',
             displayName: 'Nova',
             phase: 'reviewing',
             animation: 'review',
             anchored: false,
+            simulated: true,
             bubble_from_tts: true,
             bubble_text: 'Build finished and tests are green.'
           }
         ]
+      } else if (body?.action === 'clear-bubbles') {
+        activeBots = activeBots.map((b) => ({ ...b, bubble_text: null, bubble_kind: null, bubble_from_tts: false }))
       } else if (body?.action === 'clear') {
         activeBots = []
       }
@@ -266,16 +305,31 @@ test('dynamically detects bots, syncs toggle & resetPositions, and handles botPe
   assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pets hidden')
   assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pets shown')
 
-  // Reset positions unhides hidden bots and resets custom anchors
+  // Reset positions resets custom anchors without silently unhiding hidden bots; unhideBot restores individually
   const resetRes = await worker.request('stage.resetPositions')
   assert.equal(resetRes.ok, true)
-  assert.deepEqual(resetRes.snapshot.hiddenBots, [])
-  assert.equal(resetRes.snapshot.activeCount, 2)
+  assert.deepEqual(resetRes.snapshot.hiddenBots, ['nova'])
 
-  // Demo, botPet assignment, trackAllWorkspaces, and clear
+  const unhideRes = await worker.request('stage.unhideBot', { botId: 'nova' })
+  assert.equal(unhideRes.ok, true)
+  assert.deepEqual(unhideRes.snapshot.hiddenBots, [])
+
+  // Demo, dockEdge, clickVoice, privacyDemoMode, botPet assignment, trackAllWorkspaces, and clear bubbles
   const demoRes = await worker.request('stage.demo')
   assert.equal(demoRes.ok, true)
   assert.equal(demoRes.snapshot.activeCount, 2)
+
+  const dockRes = await worker.request('stage.setDockEdge', { dockEdge: 'bottom-left' })
+  assert.equal(dockRes.ok, true)
+  assert.equal(dockRes.snapshot.dockEdge, 'bottom-left')
+
+  const voiceRes = await worker.request('stage.setClickVoice', { ttsSpeakEnabled: false })
+  assert.equal(voiceRes.ok, true)
+  assert.equal(voiceRes.snapshot.ttsSpeakEnabled, false)
+
+  const privRes = await worker.request('stage.setPrivacyDemoMode', { privacyDemoMode: true })
+  assert.equal(privRes.ok, true)
+  assert.equal(privRes.snapshot.privacyDemoMode, true)
 
   const petRes = await worker.request('stage.setBotPet', { botId: 'atlas', petId: 'owl-coder' })
   assert.equal(petRes.ok, true)
@@ -303,7 +357,9 @@ test('dynamically detects bots, syncs toggle & resetPositions, and handles botPe
 
   const clearRes = await worker.request('stage.clear')
   assert.equal(clearRes.ok, true)
-  assert.equal(clearRes.snapshot.activeCount, 0)
+  // Clear Bubbles clears speech bubbles only without removing pets from stage
+  assert.equal(clearRes.snapshot.activeCount, 2)
+  assert.equal(clearRes.snapshot.activeBots.every((b) => b.bubbleText === null), true)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
@@ -800,4 +856,95 @@ test('activation syncs initial workspace, sends engaged_bots, and dismisses stal
   assert.equal('echo' in engagedMap, false)
 
   await worker.deactivate()
+})
+
+test('sends auth.token Bearer header, retries once on token rotation, and preserves parallel waiting session on failure', async () => {
+  let fakeNow = 5_000_000
+  main.setClockForTesting(() => fakeNow)
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-pet-token-'))
+  const tokenFile = join(tmpDir, 'auth.token')
+  try {
+    writeFileSync(tokenFile, 'old-token-0123456789abcdef0123456789abcdef\n')
+    process.env.ORCA_PET_STAGE_TOKEN_PATH = tokenFile
+
+    const rotatedToken = 'new-token-abcdef0123456789abcdef0123456789'
+    let rotationTriggered = false
+    const calls = installStageFetchMock({ appearanceScope: 'all', requiredToken: rotatedToken })
+
+    // Wrap fetch so the first 401 triggers external token file rotation (simulating daemon restart)
+    const innerFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await innerFetch(input, init)
+      if (res.status === 401 && !rotationTriggered) {
+        rotationTriggered = true
+        writeFileSync(tokenFile, `${rotatedToken}\n`)
+      }
+      return res
+    }) as typeof fetch
+
+    const host = mockHost({
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'ws-atlas',
+          branch: '',
+          displayName: 'Atlas',
+          terminals: []
+        },
+        'agents.list': () => ({ agents: [] })
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    fakeNow += 4000
+
+    // Verify token rotation retry succeeded and authenticated POSTs carry the fresh Bearer token
+    const postWithNewToken = calls.some(
+      (c) => c.method === 'POST' && c.headers.authorization === `Bearer ${rotatedToken}`
+    )
+    assert.equal(postWithNewToken, true)
+
+    // Parallel waiting + working session: when working fails, bot MUST remain `waiting` (not clobbered to `failed`)
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-atlas',
+      workspaceListId: 'ws-atlas',
+      paneKey: 'pane-wait',
+      sessionId: 'sess-wait',
+      state: 'waiting',
+      receivedAt: fakeNow
+    })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-atlas',
+      workspaceListId: 'ws-atlas',
+      paneKey: 'pane-fail',
+      sessionId: 'sess-fail',
+      state: 'working',
+      receivedAt: fakeNow + 10
+    })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-atlas',
+      workspaceListId: 'ws-atlas',
+      paneKey: 'pane-fail',
+      sessionId: 'sess-fail',
+      state: 'done',
+      receivedAt: fakeNow + 30,
+      mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: fakeNow + 25 }
+    })
+
+    const lastAtlasEvent = calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)
+    assert.equal(lastAtlasEvent?.body?.state, 'waiting')
+
+    // Align normalizeBotId with Swift: 'undefined' returns null
+    assert.equal(main.normalizeBotId('undefined'), null)
+
+    await worker.deactivate()
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
 })
