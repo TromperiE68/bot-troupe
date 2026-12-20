@@ -1,122 +1,201 @@
-# Orca Pet Stage
+# AI Pet Stage
 
 [English](./README.md) | 简体中文
 
-原生 macOS 16-bit 像素互动桌宠舞台（`OrcaPetStage`）+ Orca v2 桥接插件（`local.orca-pet-stage`）。
+给你的 AI Agent 养一只桌宠。
 
-- **零辅助功能权限 · 零录屏权限 · 100% 本地运行**：独立透明非激活 `NSPanel` 渲染，不截屏、不抢焦点、默认零外部网络请求。
-- **智能边缘停靠**：默认 `dockEdge: "auto"` 按宿主窗口宽度自动避让（`>= 1280pt` 右下、`760–1279pt` 左下、`< 760pt` 输入框上方）。
-- **多宿主桌面端追踪 + 独立停靠**：默认支持 Orca、Codex、Claude Desktop 与 DeepSeek Harness，也可切换为仅 Orca 或常驻屏幕安全区的独立停靠模式。
+**AI Pet Stage**（`OrcaPetStage.app`）是一款原生 macOS 像素桌宠应用，面向本地 AI 编程工具。无需安装 Orca 即可独立使用，通过本地 Hook 接入 7 个 AI 工具；同时使用 Orca 时，可以按需安装可选的 Orca 桥接插件。
+
+> 兼容说明：应用显示名为 **AI Pet Stage**。包名（`OrcaPetStage.app`）、Bundle ID（`com.local.orca-pet-stage`）、配置目录（`~/.config/orca-pet-stage/`）和数据目录（`~/.local/share/orca-pet-stage/`）保持不变，避免影响已有安装。
 
 ## 快速开始
 
-```bash
-git clone https://github.com/TromperiE68/orca-pet-stage.git
-cd orca-pet-stage
+环境要求：macOS 13+（Apple Silicon 或 Intel）。源码编译需要 Xcode Command Line Tools（`swift` 5.9+；跑 `swift test` 需 Swift 6 / Xcode 16+）。使用预编译包 `--app-bundle <path>` 安装时无需 Command Line Tools。**不依赖 Orca**。
 
-# 1. 编译并安装 OrcaPetStage.app + LaunchAgent + Orca 插件
+```bash
+# 独立编译并安装 AI Pet Stage（默认不装 Orca 插件）
 ./scripts/install.sh
 
-# 2. 只读检查健康状态、鉴权守卫、/state 字段、特权键拒绝与内存占用
-./scripts/smoke.sh
+# 或直接从预编译 .app 包安装
+./scripts/install.sh --app-bundle /path/to/OrcaPetStage.app
+
+# 预览并给已检测到的 AI 工具写入 Hook（可选 CLI 路径）
+python3 ./scripts/integrate-tools.py status
+python3 ./scripts/integrate-tools.py install all --dry-run
+python3 ./scripts/integrate-tools.py install all
 ```
 
-在 Orca 右侧栏打开 **Pet Stage**，确认状态为 **运行中**，点击 **演示** 即可试玩；左键点击互动、按住拖动固定（`Esc` 取消，拖到屏幕左右边缘自动贴边半身探头）、右键或 `Ctrl+Click` 打开菜单。
+也可以在原生宠物设置窗口（`⌘,` 或点击菜单栏图标 → 设置… → 宠物）里操作接入。写入 Hook 前会先展示脱敏 diff 并保存 `0600` 私有备份。
 
-## v0.4.0 新能力
+生产 Hook 统一指向稳定安装路径：
 
-- **8 种细粒度行为态与大活皇冠**：支持 `thinking`、`reading`、`coding`、`running_cmd`、`searching`、`compacting`、`asking`（琥珀高亮提醒，解决前不变淡）与 `proud`（单轮工具调用 `>= 8` 次且成功结束时庆祝约 5s）。轮次计数保存在 `0700` 权限临时目录（`$TMPDIR/orca-pet-stage-turns` 或 `~/.local/share/orca-pet-stage/turns`），按 `(host, session)` 隔离并按调用 ID 去重，新轮次/失败/中断/结束后清零。
-- **跨 Bot 交接互动与 `POST /interaction`**：别名 `POST /handoff`，支持 `handoff`、`question`、`reply`、`dispatch`、`worker_done`、`collab`，以像素虚线与飞行图标连接两个 Bot；脚本直发：`./scripts/notify-stage.sh --handoff <fromBot> <toBot> [kind] [summary]`（摘要截断 `<= 80` 字符并清理控制字符）。
-- **桌面体验增强**：
-  - **`⌥ Option` 悬停穿透**（`optionPassthroughEnabled`）：悬停在宠物上按住 `Option` 临时半透明并穿透点击到底层窗口。
-  - **贴边探头**（`edgePeekEnabled`）：拖到屏幕左右外缘（多屏接壤边不吸附）自动半身收纳，悬停探头。
-  - **全屏隐藏**（`hideInFullscreen`）：全屏视频/演示时自动隐身，白名单 AI 宿主豁免。
-  - **原生程序化提示音**（`askingSoundEnabled` 默认 `true`，`doneSoundEnabled` 默认 `false`）：内存合成 44.1kHz 16-bit 单声道 PCM（零外部音频文件），完成音默认关闭以免抢 TTS。
-- **可选只读 `/tmp/crosspet` 桥接**：通过本地 `config.json` 开启 `crosspet_bridge_enabled` 并指定 `crosspet_state_dir`（默认 `"/tmp/crosspet"`，拒绝符号链接目录，限制文件大小 `<= 65536B`、mtime `<= 600s`、ts 偏差 `<= 30s`）。该两项属于特权键，HTTP `POST /config` 写入返回 `403 forbidden_config_fields`。
+```text
+~/.local/share/orca-pet-stage/bin/notify-stage.sh
+```
 
-## 7 家 AI 工具一键接入（`scripts/integrate-tools.py`）
+`StageHelper` 与其同目录安装，不指向 git 克隆目录。移动或删除源码目录不会影响正在运行的应用和已安装的 Hook。
 
-纯 Python 3 标准库实现，零外部依赖。写入前自动生成保留原权限的 `.bak.<timestamp>` 备份，可重复幂等执行，卸载时仅移除 `orca-pet-stage` 条目并保留用户原有配置。
+可选 Orca 桥接：如果本机使用 Orca（`>= 1.4.300`），显式开启即可：
 
 ```bash
-# 查看 7 家工具检测与接入状态（支持 --json）
+./scripts/install.sh --with-orca-plugin
+```
+
+`install.sh` 默认不安装、不启用也不批准 Orca 插件。即使加上 `--with-orca-plugin`，也不会自动批准权限指纹，需要在 Orca 内由用户手动审批。
+
+卸载：
+
+```bash
+# 先撤销受管 Hook（及已安装的可选 Orca 插件），再移除程序文件。
+# 默认保留 config.json、state.json 和备份。
+./scripts/uninstall.sh
+
+# 连同配置、状态、令牌、日志和备份一并删除
+./scripts/uninstall.sh --purge
+```
+
+## 支持的 AI 工具与宿主应用
+
+应用内部区分两套独立注册表：7 个一等 AI 工具（Harness）负责上报会话状态，11 个内建桌面宿主预设用于窗口跟随与双击激活。
+
+### 7 个一等 AI 工具（Harness）
+
+定义于 `HarnessID.sevenTools`（`StageContracts.swift`），由 `HookInstaller` 与 `scripts/integrate-tools.py` 维护。
+
+| 工具 | ID / 安装键 | 配置文件 | 事件与说明 |
+| --- | --- | --- | --- |
+| Codex | `codex` / `codex` | `~/.codex/hooks.json` | `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`、`Interrupt`。不修改 `config.toml`；新增后需在 Codex 内运行 `/hooks` 信任才会触发事件。 |
+| Claude Code | `claude-code` / `claude` | `~/.claude/settings.json` | `PreToolUse`、`PostToolUse`、`Stop`、`StopFailure`、`PreCompact`、`Notification`（超时 `5s`）。 |
+| DeepSeek Harness | `deepseek-harness` / `dsh` | `~/.dsh/hooks.json` | `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PermissionRequest`、`PreCompact`、`Notification`、`Stop`、`Interrupt`。需配合 Hook 桥接插件（如 `@deepseek-ai/dsh-hooks-codex`）加载 `hooks.json`；本工具不会自动安装该桥接插件。 |
+| Antigravity | `antigravity` / `antigravity` | `~/.gemini/config/hooks.json` | 仅操作顶层 `"orca-pet-stage"` 键：`PreInvocation`、`PostToolUse`、`Stop`（无 `PreToolUse`）。固定输出 `{}` 且 fail-open，与 Gemini CLI 分开。 |
+| Cursor | `cursor` / `cursor` | `~/.cursor/hooks.json` | `version: 1`、`failClosed: false`、超时 `2s`；事件：`beforeSubmitPrompt`（输出 `{"continue": true}`）、`postToolUse`、`postToolUseFailure`、`preCompact`、`stop`。 |
+| Gemini CLI | `gemini-cli` / `gemini` | `~/.gemini/settings.json` | `BeforeAgent`、`BeforeTool`、`AfterTool`、`AfterAgent`、`PreCompress`、`Notification`（超时 `5000ms`），固定输出 `{}`，与 Antigravity 分开。 |
+| OpenCode | `opencode` / `opencode` | `~/.config/opencode/plugins/orca-pet-stage.js` | 非阻塞 ESM 插件，直接通过参数数组调用稳定助手（无 shell），转发会话、工具、授权、提问与文件编辑事件。 |
+
+Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugin` 安装的可选多 Bot 桥接扩展。未知或自定义来源隔离在 `external` 命名空间。
+
+### 11 个内建桌面宿主预设
+
+定义于 `WindowTrackerCore.defaultHostPresets`（涵盖 13 个 Bundle ID），另有 13 个额外候选终端/编辑器 Bundle ID（合计 `26` 个受信任 Bundle ID）。
+
+| 分组 | 预设 | Bundle ID | 状态 |
+| --- | --- | --- | --- |
+| AI / 工作台应用（6） | Orca | `com.stablyai.orca` | 已核验（`Info.plist`） |
+| AI / 工作台应用（6） | Codex | `com.openai.codex` | 已核验（`Info.plist`） |
+| AI / 工作台应用（6） | Claude | `com.anthropic.claudefordesktop` | 候选 |
+| AI / 工作台应用（6） | DeepSeek Harness | `com.deepseek.dsh` | 已核验（`Info.plist`） |
+| AI / 工作台应用（6） | Cursor | `com.todesktop.230313mzl4w4u92` | 候选 |
+| AI / 工作台应用（6） | Antigravity | `com.google.antigravity` | 已核验（`Info.plist`） |
+| 终端 / 编辑器（5） | Terminal | `com.apple.Terminal` | 已核验（`Info.plist`） |
+| 终端 / 编辑器（5） | iTerm2 | `com.googlecode.iterm2` | 候选 |
+| 终端 / 编辑器（5） | Ghostty | `com.mitchellh.ghostty` | 候选 |
+| 终端 / 编辑器（5） | Warp | `dev.warp.Warp-Stable`, `dev.warp.Warp-Preview` | 候选 |
+| 终端 / 编辑器（5） | VS Code | `com.microsoft.VSCode`, `com.microsoft.VSCodeInsiders` | 候选 |
+
+另外 13 个受信任的候选终端/编辑器 Bundle ID：`org.alacritty`、`net.kovidgoyal.kitty`、`com.github.wez.wezterm`、`co.zeit.hyper`、`org.tabby`、`com.exafunction.windsurf`、`dev.zed.Zed`、`com.jetbrains.intellij`、`com.jetbrains.pycharm`、`com.jetbrains.WebStorm`、`com.jetbrains.goland`、`com.jetbrains.CLion`、`com.jetbrains.RustRover`。
+
+在终端或编辑器里运行的 CLI（如 Gemini CLI、OpenCode 或终端版 Claude Code）会通过祖先进程元数据绑定到实际宿主机应用（`host_bundle`、`host_pid`、`host_started_at`）。处于 SSH、tmux、screen 或 Zellij 时会抑制宿主绑定，活跃宠物会临时显示并提示「未识别终端」，不会猜测跳转到 Orca。
+
+双击宠物激活前会核验目标进程的 UID、顶层常规 `.app` 路径、`Info.plist` Bundle ID 以及 `(host_pid, host_started_at)` 启动时间戳。不启动未运行的应用，也不按应用名猜测，不保证切到具体标签页。如需额外宿主，可在本地 `config.json` 的 `customHostApps` 中填写反向 DNS Bundle ID。
+
+## 产品形态与功能
+
+- 顶部菜单栏常驻图标与统一菜单：macOS 菜单栏常驻 16×16（2× 下 `32×32`）像素图标。平时与暂停时为单色模板图标，任意会话进入 `asking` 时变为琥珀色并带 `!` 角标（附无障碍计数）。菜单栏菜单与宠物右键菜单共用同一模型：每个工具最多展示 5 条会话（超出跳转设置页）、换装、固定/隐藏/取消贴边、跳到应用、暂停 1 小时 / 恢复、叫回全部宠物、设置…（`⌘,`）与退出（`⌘Q`）。
+- 原生 3 页签设置窗：没有本地 Web 管理页，原生 App 是 `config.json` 唯一写入者（`⌘1`/`⌘2`/`⌘3` 切换页签，`⌘W` 仅隐藏窗口不退出，`Esc` 关闭弹层，`orcapet://settings` 可重新唤起）：
+  - 宠物：7 张工具卡片（已检测/已验证靠前；仅在收到真实鉴权 v2 事件握手后变绿，未到达前保持琥珀色等待状态），检测到或已连接时内联展示可选 Orca 卡片；接入前预览脱敏 diff 并保存 `0600` 备份；支持换装与可逆的 Orca Bot 代演。
+  - 行为（4 项）：
+    1. 显示位置：跟着对应的 AI 应用（默认）/ 一直在桌面上。
+    2. 提示音：需要我时提醒（默认开）/ 完成时也提醒（默认关）。`44.1kHz` 16-bit 单声道 PCM 在内存中合成，不带外部音频文件。
+    3. 语音：关 / 系统语音（`AVSpeechSynthesizer`）/ 自定义…（本机回环 HTTP URL 或需本地确认的无 shell 直传参数命令）。
+    4. 登录时启动：macOS 13+ `SMAppService.mainApp`。
+  - 高级（5 行）：打开 `config.json`（附内建 v2 字段说明）、打开素材目录、复制脱敏诊断信息、卸载全部 Hook、重置状态。
+- 多会话聚合与 TTL 看门狗：
+  - 在 App 内严格按 `(harness, session_id)` 聚合，`notify-stage.sh` 与 `StageHelper` 保持无状态；仅 Orca 支持具名 Bot 命名空间（`orca:<slug>`）。
+  - 优先级仲裁：`asking > failed > working > done > idle`，其后按最新 `occurred_at_ms`、`event_id`、规范会话键排序。
+  - 并发角标 `×N` 仅统计 `asking` 与 `working`，且在 `count >= 2` 时显示（上限 `×99+`，有 `asking` 时呈琥珀色）。
+  - 气泡只显示经清理的目录 `basename`（最多 24 字符，剥离斜杠、控制字符与双向控制符），不显示完整路径。
+  - 独立 TTL 看门狗基于休眠期间继续走时的单调时钟：`asking` `600s`、`working` `180s`、`failed` `12s`、`done` `6s`、`idle` `0s`。活跃会话上限 `512`（满表时拒绝新会话，不会淘汰 `asking`）。
+- 8 种行为态：`thinking`、`reading`、`coding`、`running_cmd`、`searching`、`compacting`、`asking`、`proud`。`asking` 在解决前保持高亮并阻止低优先级气泡与语音覆盖；原地 `working` 姿态与水平走动精灵严格分离。
+- 桌面交互：拖动固定（`Esc` 取消），或拖到屏幕左右外缘收起半身探头（忽略多屏接壤边）。悬停时按住 `⌥ Option` 临时穿透点击到底层窗口。全屏非宿主应用时自动隐藏。单实例锁防止重复启动，退出后不会自动拉起（`KeepAlive=false`）。
+
+## 皮肤与素材体系
+
+皮肤只改变外观，与工具身份严格解耦。不会重命名工具、不按名字自动绑定皮肤，也不推测工具背后使用的模型。
+
+- 内建程序像素宠物：代码内 CoreGraphics 生成 7 款抽象剪影，无需任何外部素材。
+- 用户自定义 `.codex-pet` 素材包：自动扫描 `~/.config/orca-pet-stage/pets`（以及本地 `petsDirs` 和已有的 Orca 自定义 sidekick 目录）。禁止用户包冒用保留 Harness ID 或覆盖预装包。
+- 独立可选 `model-pets` 共享皮肤：运行时动态扫描 `OrcaPetStage.app/Contents/Resources/model-pets/<asset-id>/`（上限 `128` 项），读取 `pet.json` 与静态无损 `spritesheet.webp`（`19` 行 / `113` 帧，逻辑尺寸 `64×70`、`3×` 缩放即 `192×210` 物理像素）。任意工具均可通过 `model:<asset-id>` 选用同一套皮肤。
+
+正式打包脚本 `scripts/package-release.sh` 对 `assets/model-pets/manifest.json` 执行 fail-closed 校验（核对 SHA-256、approved/public/未撤回状态与非 NC 许可）。缺少素材包时默认回退到内建程序像素形象；传入 `--require-model-pets` 时直接报错退出。
+
+## 可选 Orca 桥接插件
+
+`plugin/` 提供可选插件 `local.orca-pet-stage`（要求 Orca `>= 1.4.300`）：
+
+- 仅声明只读权限（`workspace:read`、`agent:read`）和 4 个 `onError: "pass"` 透传钩子（`agent.tool.before`、`agent.tool.after`、`agent.prompt.before`、`terminal.send`）。
+- 右侧栏面板仅保留：运行状态卡（已连接工具数、活跃会话数、持久错误提示）、打开宠物设置（`POST /ui/open-settings`，空请求体）与分开显示 Orca Bot 开关（`POST /orca/presentation`，仅提交布尔意图）。
+- 不会自行安装、自动批准权限、写 `config.json` 或跨会话聚合状态。
+
+## 命令行与直接调用
+
+```bash
+# 查看 Hook 状态（支持 --json）
 python3 ./scripts/integrate-tools.py status
 
-# 仅预览变更，不写入文件
-python3 ./scripts/integrate-tools.py install all --dry-run
-
-# 安装全部已检测到的工具，或指定单个工具
-python3 ./scripts/integrate-tools.py install all
+# 为单个或全部已检测到的工具安装/卸载 Hook
 python3 ./scripts/integrate-tools.py install claude
-
-# 仅移除 orca-pet-stage 条目
 python3 ./scripts/integrate-tools.py uninstall all
+
+# 通过稳定安装路径手动上报状态、气泡或交接互动
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --state working --activity coding --cwd-basename my-repo
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --bubble "等待查看" --duration 6
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --handoff agent-a agent-b handoff "移交检查"
 ```
 
-| 工具 | 配置文件 | 事件与注意事项 |
-| --- | --- | --- |
-| `claude` | `~/.claude/settings.json` | `PreToolUse`、`PostToolUse`、`Stop`、`StopFailure`、`PreCompact`、`Notification`（超时 `5s`）。 |
-| `codex` | `~/.codex/hooks.json` | `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`、`Interrupt`。新增后需在 Codex 内运行 `/hooks` 信任；兼容旧版顶层 `notify = [..., "--codex-notify"]`。 |
-| `antigravity` | `~/.gemini/config/hooks.json` | 仅操作顶层键 `"orca-pet-stage"`，挂 `PreInvocation`、`PostToolUse`、`Stop`（不挂 `PreToolUse`），stdout 严格输出 `{}`。 |
-| `cursor` | `~/.cursor/hooks.json` | `version: 1`、`failClosed: false`、超时 `2s`；事件：`beforeSubmitPrompt`（输出 `{"continue": true}`）、`postToolUse`、`postToolUseFailure`、`preCompact`、`stop`。 |
-| `gemini` | `~/.gemini/settings.json` | `BeforeAgent`、`BeforeTool`、`AfterTool`、`AfterAgent`、`PreCompress`、`Notification`（超时 `5000ms`），输出 `{}`。 |
-| `dsh` | `~/.dsh/hooks.json` | `install all` 仅在 `~/.dsh` 存在时写入；需配合 DSH hook 桥接插件（如 `@deepseek-ai/dsh-hooks-codex`）加载。 |
-| `opencode` | `~/.config/opencode/plugins/orca-pet-stage.js` | 非阻塞 ESM 转发插件，监听会话/工具/授权事件；卸载时仅删除带 `orca-pet-stage` 标记的脚本。 |
+交接摘要截断至 `80` 字符以内并剥离控制字符。手动 CLI 调用不能触发 Hook 握手验证。
 
-### 手动调用（`scripts/notify-stage.sh`）
+## 安全与隐私边界
 
-```bash
-./scripts/notify-stage.sh --bot my-agent --state working --activity coding --tool edit_file --tool-count 3 --host-app orca
-./scripts/notify-stage.sh --bot my-agent --state done --big-task --message "构建完成"
-./scripts/notify-stage.sh --bot my-agent --bubble "等待确认" --duration 6
-./scripts/notify-stage.sh --handoff agent-a agent-b handoff "移交基线检查"
-```
+- 零辅助功能权限、零录屏权限：使用非激活透明 `NSPanel` 窗口与标准 macOS 进程/窗口元数据。
+- 仅 `127.0.0.1:19882` 监听：严格绑定 IPv4 回环地址，除公开的最小 `GET /health` 外所有接口均要求 `0600` Bearer token（`~/.local/share/orca-pet-stage/auth.token`，经请求头/文件描述符读取，不暴露在命令行参数中，未鉴权返回 `401`），校验 `Host`、`Origin` 与 `Sec-Fetch-Site`，写接口强制 `Content-Type: application/json`（空请求体的 `POST /ui/open-settings` 除外），请求体上限 `256 KiB`，空闲超时 `5s`，最大并发连接 `32`。
+- HTTP 配置写保护：App 进程本身是 `config.json` 唯一写入源。`* /config` 一律返回 `403 config_write_forbidden`（未鉴权返回 `401`），不解析也不修改配置。完整路由矩阵见 [docs/security.md](./docs/security.md)。
+- 外部事件与 TTS 隔离：外部事件不能修改配置，也不能执行本地 TTS 命令。自定义语音 URL 默认仅限回环地址且禁用重定向；自定义命令直接按可执行文件路径 + 参数数组执行（禁止 shell 与解释器包装），必须通过 `~/.local/share/orca-pet-stage/state/tts-command-trust.json`（`0600`）中的本地版本绑定确认，不自动信任 `config.json` 中自报的哈希。
+- 最小化数据与脱敏：v2 `POST /event` 拒绝敏感字段（`prompt`、`message`、`last_assistant_message`、`last-assistant-message`、`transcript`、`tool_input`、`tool_output`、`args`、`arguments`、`stdout`、`stderr`、`cwd`、`full_path`、`env`、`command`、`token`、`authorization`、`api_key`、`secret`）；不记录 token、原始载荷、`session_id`、完整目录路径或 prompt。Hook 配置、状态与备份使用 `0700`/`0600` 原子写入并拒绝符号链接与硬链接。
+- 不随包分发受限外部素材：仓库不包含受限第三方立绘或音频文件。
 
-所有 Hook 调用均读取 `~/.local/share/orca-pet-stage/auth.token` 走 `127.0.0.1:19882` Bearer 鉴权（不回退无鉴权通道，token 不出现在命令行参数），并对 stdin 做超时与体积限制、对 curl 使用 `--connect-timeout 0.5 --max-time 1.2`，不会拖慢或挂死宿主。
-
-## 多宿主模式与外部事件隔离
-
-| `hostMode` | 行为 |
-| --- | --- |
-| `"hosts"`（默认） | 跟随前台匹配的桌面端 Agent 主窗（Orca `com.stablyai.orca`、Codex `com.openai.codex`、Claude Desktop `com.anthropic.claudefordesktop`、DeepSeek Harness `com.deepseek.dsh`），切到无关应用时隐藏。 |
-| `"orca"` | 仅追踪 Orca。 |
-| `"standalone"` | 不依赖 Orca，停靠在当前屏幕 `visibleFrame` 安全区；空闲或隐藏时保持零渲染 CPU 休眠。 |
-
-外部事件（未标 `"source": "orca"`）与 Orca 10 秒 `sync` 隔离，自带 20 分钟防僵尸 TTL；发送 `done` / `failed` / `idle` 可立即退场。
-
-## 本地配置与安全边界
-
-配置文件：`~/.config/orca-pet-stage/config.json`（修改后点侧栏 **刷新** 热生效）。
-
-| 字段 | 默认值 | HTTP `POST /config` | 说明 |
-| --- | --- | --- | --- |
-| `hostMode` | `"hosts"` | 可写 | `"hosts"` / `"orca"` / `"standalone"` |
-| `dockEdge` | `"auto"` | 可写 | `"auto"` / `"bottom-left"` / `"bottom-right"` / `"above-composer"` |
-| `bottomSafeInset` | `156.0` | 可写 | `above-composer` / 窄屏距底抬高（`0–320pt`） |
-| `spriteScale` | `1.0` | 可写 | 缩放比例（`0.5–2.0`） |
-| `bubbleDurationSec` | `7.0` | 可写 | 气泡停留时长（`3–15s`） |
-| `appearanceScope` | `"all"` | 可写 | `"all"` / `"engaged"` / `"focused"`（仅作用于 Orca 来源） |
-| `edgePeekEnabled` / `edge_peek_enabled` | `true` | 可写 | 贴边探头 |
-| `hideInFullscreen` / `hide_in_fullscreen` | `true` | 可写 | 全屏隐藏 |
-| `optionPassthroughEnabled` / `option_passthrough_enabled` | `true` | 可写 | `⌥ Option` 悬停穿透 |
-| `askingSoundEnabled` / `asking_sound_enabled` | `true` | 可写 | `asking` 提示音 |
-| `doneSoundEnabled` / `done_sound_enabled` | `false` | 可写 | 完成提示音（默认关） |
-| `interactionEffectsEnabled` / `interaction_effects_enabled` | `true` | 可写 | 协作互动连线与图标 |
-| `crosspetBridgeEnabled` / `crosspet_bridge_enabled` | `false` | **403 拒绝** | 可选只读 CrossPet 状态目录桥接 |
-| `crosspetStateDir` / `crosspet_state_dir` | `"/tmp/crosspet"` | **403 拒绝** | CrossPet 状态目录（拒绝符号链接） |
-| `customHostApps` / `ttsStatusUrl` / `ttsSpeakUrl` / `ttsSpeakCommand` / `petsDirs` / `allowNonLoopbackTts` | — | **403 拒绝** | 仅限本地 `config.json` 或环境变量配置 |
-
-## 常用校验命令
+## 校验与文档
 
 ```bash
+# 离线单测、release 编译、Orca 插件校验、Hook 测试与可选 shellcheck/tsc
 ./scripts/check.sh
+
+# 7 工具 Hook 安装器与 StageHelper 隔离测试（临时假 HOME + 本机回环监听）
 bash ./scripts/test-tools.sh
+
+# README 与 Swift 源码注册表一致性门禁
+bash ./scripts/test-docs.sh
+
+# 独立只读运行检查（不依赖 Orca；仅发送 GET /health 与 GET /state）
 ./scripts/smoke.sh
-./scripts/uninstall.sh
 ```
 
-## 许可证与致谢
+| 文档 | 内容 |
+| --- | --- |
+| [docs/connect.md](./docs/connect.md) | Hook 安装、备份、回滚与 `--connection-id` 握手 |
+| [docs/events.md](./docs/events.md) | `POST /event` v2 协议与敏感字段禁表 |
+| [docs/sessions.md](./docs/sessions.md) | `(harness, session_id)` 聚合、TTL 与 `SessionStore` |
+| [docs/hosts.md](./docs/hosts.md) | 宿主预设、进程核验与双击激活 |
+| [docs/pets.md](./docs/pets.md) | 皮肤发现、`model-pets` 规范与安全校验 |
+| [docs/settings.md](./docs/settings.md) | 原生 3 页签设置窗与 TTS 信任确认 |
+| [docs/menu.md](./docs/menu.md) | 菜单栏图标、统一菜单、单实例与登录项 |
+| [docs/stage.md](./docs/stage.md) | 舞台投影、行走与静止姿态分离、叫回恢复 |
+| [docs/orca.md](./docs/orca.md) | 可选 Orca 桥接插件协议与错误诊断 |
+| [docs/config.md](./docs/config.md) | `config.json` / `state.json` v2 结构与 v1 迁移 |
+| [docs/adapters.md](./docs/adapters.md) | `StageHelper` 钩子归一化与回环传输 |
+| [docs/release.md](./docs/release.md) | 独立安装、卸载、`model-pets` 清单与打包 |
+| [docs/security.md](./docs/security.md) | 安全架构、HTTP 路由矩阵与审计清单 |
+| [docs/acceptance.md](./docs/acceptance.md) | 离线门禁、独立与 Orca 验收矩阵及缺口登记规范 |
 
-本项目采用 [MIT 许可证](./LICENSE) 开源，为 [Orca](https://github.com/stablyai/orca) 独立社区项目，与上游 Orca 仓库无隶属关系。
+## 致谢
 
-行为态分类、跨工具 Hook 集成思路及程序化提示音波形参数参考了 MIT 开源项目 [`lokicorvus/crosspet`](https://github.com/lokicorvus/crosspet)。本仓库**不包含**任何 CrossPet 立绘或美术资源。
+行为态分类、跨工具 Hook 集成思路及程序化 PCM 提示音波形参数参考了 MIT 开源项目 [`lokicorvus/crosspet`](https://github.com/lokicorvus/crosspet)。本仓库不包含任何 CrossPet 立绘或美术资源。

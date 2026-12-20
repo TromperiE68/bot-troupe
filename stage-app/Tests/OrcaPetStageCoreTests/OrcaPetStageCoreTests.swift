@@ -484,7 +484,8 @@ struct OrcaPetStageCoreTests {
             sm.tick(dt: 0.1, now: t)
             let bot = try #require(sm.bots["worker-a"])
             #expect(abs(bot.anchoredX - 560.0) < 0.1, "Working bot should remain calmly in place at its anchor")
-            #expect(bot.animation == .running)
+            #expect(bot.animation == .idle)
+            #expect(bot.isMoving == false)
         }
 
         // Finish task -> transitions to reviewing; user drags mid-review so it MUST NOT exit while held
@@ -876,6 +877,16 @@ struct OrcaPetStageCoreTests {
             body: Data("{}".utf8)
         )
         #expect(HTTPSecurityGuard.validate(request: headerPost, port: 19882, expectedToken: token) == nil)
+        #expect(StageRouteValidator.classify(method: "POST", path: "/config") == .forbiddenConfig)
+
+        // Non-/health GET endpoints (such as /state) MUST require Bearer or X-Orca-Pet-Token auth
+        let unauthState = ParsedHTTPRequest(
+            method: "GET",
+            path: "/state",
+            headers: ["host": "127.0.0.1:19882"],
+            body: Data()
+        )
+        #expect(HTTPSecurityGuard.validate(request: unauthState, port: 19882, expectedToken: token)?.statusCode == 401)
     }
 
     @Test("HTTP POST /config rejects privileged fields and arbitrary botPets paths, and fixes Bool-as-NSNumber & language_override lock")

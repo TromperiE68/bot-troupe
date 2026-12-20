@@ -7,6 +7,14 @@ struct HTTPResponse {
     let statusText: String
     let body: Data
 
+    static func from(_ routeResponse: StageRouteResponse) -> HTTPResponse {
+        HTTPResponse(
+            statusCode: routeResponse.statusCode,
+            statusText: routeResponse.statusText,
+            body: routeResponse.body
+        )
+    }
+
     static func json(_ object: Any, statusCode: Int = 200, statusText: String = "OK") -> HTTPResponse {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         return HTTPResponse(statusCode: statusCode, statusText: statusText, body: data)
@@ -194,6 +202,7 @@ final class LocalHTTPServer {
         header += "Content-Length: \(response.body.count)\r\n"
         header += "Cache-Control: no-store\r\n"
         header += "X-Content-Type-Options: nosniff\r\n"
+        header += "X-Frame-Options: DENY\r\n"
         header += "Connection: close\r\n"
         header += "\r\n"
 
@@ -211,6 +220,8 @@ final class LocalHTTPServer {
         header += "Content-Type: application/json; charset=utf-8\r\n"
         header += "Content-Length: \(response.body.count)\r\n"
         header += "Cache-Control: no-store\r\n"
+        header += "X-Content-Type-Options: nosniff\r\n"
+        header += "X-Frame-Options: DENY\r\n"
         header += "Connection: close\r\n"
         header += "\r\n"
         var wire = Data(header.utf8)

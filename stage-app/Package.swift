@@ -14,7 +14,8 @@ let package = Package(
     ],
     products: [
         .library(name: "OrcaPetStageCore", targets: ["OrcaPetStageCore"]),
-        .executable(name: "OrcaPetStage", targets: ["OrcaPetStage"])
+        .executable(name: "OrcaPetStage", targets: ["OrcaPetStage"]),
+        .executable(name: "StageHelper", targets: ["StageHelper"])
     ],
     targets: [
         .target(
@@ -25,6 +26,11 @@ let package = Package(
             name: "OrcaPetStage",
             dependencies: ["OrcaPetStageCore"],
             path: "Sources/OrcaPetStage"
+        ),
+        .executableTarget(
+            name: "StageHelper",
+            dependencies: ["OrcaPetStageCore"],
+            path: "Sources/StageHelper"
         ),
         .testTarget(
             name: "OrcaPetStageCoreTests",

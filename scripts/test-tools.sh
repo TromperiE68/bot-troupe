@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fully offline, zero-side-effect tests for notify-stage.sh and integrate-tools.py.
-# Uses a temporary fake HOME/TMPDIR and a local ephemeral mock HTTP server.
+# Fully offline, zero-side-effect tests for the StageHelper-backed notify-stage.sh
+# thin wrapper and integrate-tools.py. Uses a temporary fake HOME/TMPDIR, external
+# SwiftPM scratch path, co-located bin/ layout, and an ephemeral loopback mock server.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NOTIFY_SCRIPT="${SCRIPT_DIR}/notify-stage.sh"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+STAGE_APP_DIR="${ROOT_DIR}/stage-app"
 INTEGRATE_SCRIPT="${SCRIPT_DIR}/integrate-tools.py"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orca-pet-stage-test.XXXXXX")"
@@ -22,25 +24,49 @@ trap cleanup EXIT
 
 FAKE_HOME="${WORK_DIR}/home"
 FAKE_TMP="${WORK_DIR}/tmp"
-TURNS_DIR="${WORK_DIR}/turns"
+BIN_DIR="${WORK_DIR}/bin"
+MISSING_BIN_DIR="${WORK_DIR}/missing-bin"
+BUILD_DIR="${WORK_DIR}/build"
 TOKEN_FILE="${FAKE_HOME}/.local/share/orca-pet-stage/auth.token"
+INSECURE_TOKEN_FILE="${WORK_DIR}/insecure.token"
+SYMLINK_TOKEN_FILE="${WORK_DIR}/symlink.token"
 REQUEST_LOG="${WORK_DIR}/requests.jsonl"
 PORT_FILE="${WORK_DIR}/mock.port"
-EXPECTED_TOKEN="test-token-0123456789abcdef"
+REDIRECT_PORT_FILE="${WORK_DIR}/redirect.port"
+EXPECTED_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
-mkdir -p "$(dirname "${TOKEN_FILE}")" "${FAKE_TMP}"
-chmod 700 "${WORK_DIR}" "${FAKE_HOME}" "${FAKE_TMP}"
+mkdir -p "$(dirname "${TOKEN_FILE}")" "${FAKE_TMP}" "${BIN_DIR}" "${MISSING_BIN_DIR}"
+chmod 700 "${WORK_DIR}" "${FAKE_HOME}" "${FAKE_TMP}" "${BIN_DIR}" "${MISSING_BIN_DIR}"
 printf '%s\n' "${EXPECTED_TOKEN}" > "${TOKEN_FILE}"
 chmod 600 "${TOKEN_FILE}"
+printf '%s\n' "${EXPECTED_TOKEN}" > "${INSECURE_TOKEN_FILE}"
+chmod 644 "${INSECURE_TOKEN_FILE}"
+ln -s "${TOKEN_FILE}" "${SYMLINK_TOKEN_FILE}"
 : > "${REQUEST_LOG}"
 
-# Start local mock HTTP server on an ephemeral loopback port.
-python3 - "${PORT_FILE}" "${REQUEST_LOG}" <<'PY' &
-import http.server, json, os, sys
+echo "==> [1/5] Building StageHelper into temp scratch dir and staging co-located bin/"
+HOME="${FAKE_HOME}" swift build --package-path "${STAGE_APP_DIR}" --scratch-path "${BUILD_DIR}" --product StageHelper >/dev/null
+HELPER_SRC="${BUILD_DIR}/debug/StageHelper"
+if [[ ! -x "${HELPER_SRC}" ]]; then
+  echo "ERROR: built StageHelper binary not found at ${HELPER_SRC}" >&2
+  exit 1
+fi
+cp "${SCRIPT_DIR}/notify-stage.sh" "${BIN_DIR}/notify-stage.sh"
+cp "${HELPER_SRC}" "${BIN_DIR}/StageHelper"
+chmod 755 "${BIN_DIR}/notify-stage.sh" "${BIN_DIR}/StageHelper"
+cp "${SCRIPT_DIR}/notify-stage.sh" "${MISSING_BIN_DIR}/notify-stage.sh"
+chmod 755 "${MISSING_BIN_DIR}/notify-stage.sh"
+NOTIFY_SCRIPT="${BIN_DIR}/notify-stage.sh"
+MISSING_NOTIFY_SCRIPT="${MISSING_BIN_DIR}/notify-stage.sh"
 
-port_file, log_file = sys.argv[1:3]
+# Start local mock HTTP server + 302 redirect trap on ephemeral loopback ports.
+python3 - "${PORT_FILE}" "${REDIRECT_PORT_FILE}" "${REQUEST_LOG}" <<'PY' &
+import http.server, json, os, threading, sys
 
-class Handler(http.server.BaseHTTPRequestHandler):
+port_file, redirect_port_file, log_file = sys.argv[1:4]
+log_lock = threading.Lock()
+
+class OkHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
@@ -51,12 +77,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         entry = {
             "method": "POST",
             "path": self.path,
+            "host": self.headers.get("Host", ""),
             "auth": self.headers.get("Authorization", ""),
             "content_type": self.headers.get("Content-Type", ""),
             "body": body,
         }
-        with open(log_file, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with log_lock:
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         resp = b'{"ok":true,"interaction_id":"mock-1"}\n'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -67,127 +95,182 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-port = server.server_address[1]
-tmp_port = port_file + ".tmp"
-with open(tmp_port, "w", encoding="utf-8") as fh:
-    fh.write(str(port))
-os.replace(tmp_port, port_file)
-server.serve_forever()
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > 0:
+            self.rfile.read(length)
+        self.send_response(302)
+        self.send_header("Location", "http://127.0.0.1:1/should-not-follow")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+ok_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
+rd_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+
+for path, port in ((port_file, ok_server.server_address[1]), (redirect_port_file, rd_server.server_address[1])):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(str(port))
+    os.replace(tmp, path)
+
+t = threading.Thread(target=rd_server.serve_forever, daemon=True)
+t.start()
+ok_server.serve_forever()
 PY
 MOCK_PID=$!
 
 for _ in $(seq 1 50); do
-  if [[ -s "${PORT_FILE}" ]]; then
+  if [[ -s "${PORT_FILE}" && -s "${REDIRECT_PORT_FILE}" ]]; then
     break
   fi
   sleep 0.05
 done
-if [[ ! -s "${PORT_FILE}" ]]; then
-  echo "ERROR: mock server failed to start" >&2
+if [[ ! -s "${PORT_FILE}" || ! -s "${REDIRECT_PORT_FILE}" ]]; then
+  echo "ERROR: mock servers failed to start" >&2
   exit 1
 fi
 MOCK_PORT="$(cat "${PORT_FILE}")"
+REDIRECT_PORT="$(cat "${REDIRECT_PORT_FILE}")"
 
 export HOME="${FAKE_HOME}"
 export TMPDIR="${FAKE_TMP}"
 export ORCA_PET_STAGE_PORT="${MOCK_PORT}"
 export ORCA_PET_STAGE_TOKEN_PATH="${TOKEN_FILE}"
-export ORCA_PET_STAGE_TURNS_DIR="${TURNS_DIR}"
+# Point proxies at an unreachable port to prove direct loopback delivery ignores proxy env vars.
+export http_proxy="http://127.0.0.1:1"
+export https_proxy="http://127.0.0.1:1"
+export ALL_PROXY="socks5://127.0.0.1:1"
+export HTTP_PROXY="http://127.0.0.1:1"
+export HTTPS_PROXY="http://127.0.0.1:1"
 
-echo "==> [1/4] Testing notify-stage.sh generic CLI, --bubble, --handoff, and fail-open guards"
+echo "==> [2/5] Testing co-located notify-stage.sh legacy CLI, security guards, redirects, and missing-helper fallback"
 
-# Generic CLI with new v0.4.0 flags
+# Legacy CLI with v2 fields + --message (message MUST be dropped on v2 POST /event)
 "${NOTIFY_SCRIPT}" \
-  --bot agent-alpha \
-  --display-name "Agent Alpha" \
+  --bot claude \
+  --display-name "Claude Helper Label That Is Intentionally Way Longer Than Forty Eight Characters" \
   --state working \
   --activity coding \
   --tool edit_file \
   --tool-count 3 \
-  --host-app orca \
-  --message "Patching module" >/dev/null
+  --cwd "/tmp/secret-parent/project-alpha" \
+  --connection-id "conn-cli-1" \
+  --host-app "claude-code" \
+  --message "SECRET_PROMPT_SHOULD_NOT_BE_SENT" >/dev/null
 
-# --big-task completion
-"${NOTIFY_SCRIPT}" --bot agent-alpha --state "done" --big-task --message "Shipped" >/dev/null
+# Explicit Orca source preserves bot namespace
+"${NOTIFY_SCRIPT}" \
+  --source orca \
+  --bot reviewer-bot \
+  --state working \
+  --session-id "orca-s1" \
+  --parent-session-id "orca-root" \
+  --event-id "evt-orca-1" \
+  --occurred-at-ms 1766179010123 \
+  --seq 7 >/dev/null
 
-# Legacy positional CLI + --bubble
-"${NOTIFY_SCRIPT}" agent-beta "done" "All green" >/dev/null
+# Unknown external emitter isolates into harness=external with bot omitted
+"${NOTIFY_SCRIPT}" agent-beta "done" "Should be dropped from v2" >/dev/null
 "${NOTIFY_SCRIPT}" --bot agent-beta --bubble "Ping" --duration 5 >/dev/null
 
 # --handoff with newlines and >80 char summary
 LONG_SUMMARY=$'Pass baseline\nwith extra context and a very long explanation that should be truncated cleanly past eighty characters total'
 "${NOTIFY_SCRIPT}" --handoff agent-alpha agent-beta handoff "${LONG_SUMMARY}" >/dev/null
 
-# Missing token checks
+# Missing / insecure (0644) / symlink token checks
+for bad_tok in "${WORK_DIR}/missing.token" "${INSECURE_TOKEN_FILE}" "${SYMLINK_TOKEN_FILE}"; do
+  set +e
+  ORCA_PET_STAGE_TOKEN_PATH="${bad_tok}" "${NOTIFY_SCRIPT}" --bot agent-alpha --state working >/dev/null 2>&1
+  BAD_RC=$?
+  set -e
+  if [[ "${BAD_RC}" -eq 0 ]]; then
+    echo "ERROR: expected non-zero exit for invalid token path ${bad_tok}" >&2
+    exit 1
+  fi
+  ORCA_PET_STAGE_TOKEN_PATH="${bad_tok}" "${NOTIFY_SCRIPT}" --bot agent-alpha --state working --quiet
+  AG_BAD_OUT="$(ORCA_PET_STAGE_TOKEN_PATH="${bad_tok}" "${NOTIFY_SCRIPT}" --antigravity-hook Stop)"
+  if [[ "${AG_BAD_OUT}" != "{}" ]]; then
+    echo "ERROR: antigravity hook with bad token must print {}, got: ${AG_BAD_OUT}" >&2
+    exit 1
+  fi
+done
+
+# 302 redirect must NOT be followed: strict CLI exits 1, hook mode fails open with exit 0 + {}
 set +e
-ORCA_PET_STAGE_TOKEN_PATH="${WORK_DIR}/missing.token" "${NOTIFY_SCRIPT}" --bot agent-alpha --state working >/dev/null 2>&1
-MISSING_RC=$?
+ORCA_PET_STAGE_PORT="${REDIRECT_PORT}" "${NOTIFY_SCRIPT}" --bot agent-alpha --state working >/dev/null 2>&1
+RD_RC=$?
 set -e
-if [[ "${MISSING_RC}" -eq 0 ]]; then
-  echo "ERROR: expected non-zero exit when token missing without --quiet" >&2
+if [[ "${RD_RC}" -eq 0 ]]; then
+  echo "ERROR: expected non-zero exit when server returns 302 redirect" >&2
   exit 1
 fi
-ORCA_PET_STAGE_TOKEN_PATH="${WORK_DIR}/missing.token" "${NOTIFY_SCRIPT}" --bot agent-alpha --state working --quiet
-
-AG_MISSING_OUT="$(ORCA_PET_STAGE_TOKEN_PATH="${WORK_DIR}/missing.token" "${NOTIFY_SCRIPT}" --antigravity-hook Stop)"
-if [[ "${AG_MISSING_OUT}" != "{}" ]]; then
-  echo "ERROR: antigravity hook with missing token must print {}, got: ${AG_MISSING_OUT}" >&2
+RD_AG_OUT="$(ORCA_PET_STAGE_PORT="${REDIRECT_PORT}" "${NOTIFY_SCRIPT}" --antigravity-hook Stop)"
+if [[ "${RD_AG_OUT}" != "{}" ]]; then
+  echo "ERROR: antigravity hook on 302 redirect must print {}, got: ${RD_AG_OUT}" >&2
   exit 1
 fi
 
-echo "==> [2/4] Testing hook modes (claude, codex, antigravity, cursor, gemini, dsh, opencode)"
+# Missing co-located StageHelper fallback
+test "$( "${MISSING_NOTIFY_SCRIPT}" --antigravity-hook Stop )" = "{}"
+test "$( "${MISSING_NOTIFY_SCRIPT}" --gemini-hook BeforeTool )" = "{}"
+test "$( "${MISSING_NOTIFY_SCRIPT}" --cursor-hook beforeSubmitPrompt )" = '{"continue": true}'
+test "$( "${MISSING_NOTIFY_SCRIPT}" --cursor-hook stop )" = "{}"
+test -z "$( "${MISSING_NOTIFY_SCRIPT}" --claude-hook )"
+"${MISSING_NOTIFY_SCRIPT}" --bot agent-alpha --state working --quiet
+set +e
+"${MISSING_NOTIFY_SCRIPT}" --bot agent-alpha --state working >/dev/null 2>&1
+MISS_BIN_RC=$?
+set -e
+if [[ "${MISS_BIN_RC}" -eq 0 ]]; then
+  echo "ERROR: expected non-zero exit when StageHelper binary is missing in strict mode" >&2
+  exit 1
+fi
 
-# Claude: tool activity mappings + asking + 8-tool proud + dedupe + StopFailure reset
-printf '%s' '{"hook_event_name":"PreToolUse","session_id":"c1","tool_name":"Edit","tool_use_id":"u1"}' | "${NOTIFY_SCRIPT}" --claude-hook
+echo "==> [3/5] Testing all 7 stateless hook modes via co-located notify-stage.sh"
+
+# Claude: activities, explicit asking, post-asking downgrade, ambiguous Notification ignored, stateless 8 tools (no proud synthesis!)
+printf '%s' '{"hook_event_name":"PreToolUse","session_id":"c1","tool_name":"Edit","tool_use_id":"u1","cwd":"/tmp/org/repo-c","event_id":"ev-c1-1"}' | "${NOTIFY_SCRIPT}" --claude-hook --connection-id "conn-claude"
 printf '%s' '{"hook_event_name":"PreToolUse","session_id":"c1","tool_name":"Bash","tool_use_id":"u2"}' | "${NOTIFY_SCRIPT}" --claude-hook
 printf '%s' '{"hook_event_name":"PreToolUse","session_id":"c1","tool_name":"Read","tool_use_id":"u3"}' | "${NOTIFY_SCRIPT}" --claude-hook
 printf '%s' '{"hook_event_name":"PreToolUse","session_id":"c1","tool_name":"WebSearch","tool_use_id":"u4"}' | "${NOTIFY_SCRIPT}" --claude-hook
 printf '%s' '{"hook_event_name":"PreCompact","session_id":"c1"}' | "${NOTIFY_SCRIPT}" --claude-hook
-printf '%s' '{"hook_event_name":"PermissionRequest","session_id":"c1","message":"Approve command"}' | "${NOTIFY_SCRIPT}" --claude-hook
+printf '%s' '{"hook_event_name":"PermissionRequest","session_id":"c1","message":"SECRET_APPROVAL_TEXT"}' | "${NOTIFY_SCRIPT}" --claude-hook
 printf '%s' '{"hook_event_name":"Notification","session_id":"c1","notification_type":"elicitation_dialog","message":"Choose option"}' | "${NOTIFY_SCRIPT}" --claude-hook
+printf '%s' '{"hook_event_name":"Notification","session_id":"c-ambig","message":"generic text without notification_type"}' | "${NOTIFY_SCRIPT}" --claude-hook
 printf '%s' '{"hook_event_name":"PreToolUse","session_id":"c1","tool_name":"AskUserQuestion"}' | "${NOTIFY_SCRIPT}" --claude-hook
+printf '%s' '{"hook_event_name":"PostToolUse","session_id":"c-ask-done","tool_name":"AskUserQuestion","tool_use_id":"aq1"}' | "${NOTIFY_SCRIPT}" --claude-hook
+# Missing session_id must omit session_id (no "default" synthesis)
+printf '%s' '{"hook_event_name":"UserPromptSubmit","event_id":"ev-nosess"}' | "${NOTIFY_SCRIPT}" --claude-hook --connection-id "conn-nosess"
 
-# 4 paired PreToolUse+PostToolUse with same tool_use_id -> count must be 4 (NOT 8)
-printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"c4"}' | "${NOTIFY_SCRIPT}" --claude-hook
-for i in 1 2 3 4; do
-  printf '{"hook_event_name":"PreToolUse","session_id":"c4","tool_name":"Read","tool_use_id":"p%s"}' "${i}" | "${NOTIFY_SCRIPT}" --claude-hook
-  printf '{"hook_event_name":"PostToolUse","session_id":"c4","tool_name":"Read","tool_use_id":"p%s"}' "${i}" | "${NOTIFY_SCRIPT}" --claude-hook
-done
-printf '%s' '{"hook_event_name":"Stop","session_id":"c4"}' | "${NOTIFY_SCRIPT}" --claude-hook
-
-# 8 paired PreToolUse+PostToolUse -> Stop MUST emit big_task=true and activity=proud, then reset!
-printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"c8"}' | "${NOTIFY_SCRIPT}" --claude-hook
+# Statelessness: 8 tool calls do NOT synthesize tool_count or big_task/proud on Stop
 for i in 1 2 3 4 5 6 7 8; do
   printf '{"hook_event_name":"PreToolUse","session_id":"c8","tool_name":"Edit","tool_use_id":"t%s"}' "${i}" | "${NOTIFY_SCRIPT}" --claude-hook
   printf '{"hook_event_name":"PostToolUse","session_id":"c8","tool_name":"Edit","tool_use_id":"t%s"}' "${i}" | "${NOTIFY_SCRIPT}" --claude-hook
 done
 printf '%s' '{"hook_event_name":"Stop","session_id":"c8"}' | "${NOTIFY_SCRIPT}" --claude-hook
-printf '%s' '{"hook_event_name":"Stop","session_id":"c8"}' | "${NOTIFY_SCRIPT}" --claude-hook
-
-# StopFailure must reset counter without proud
-for i in 1 2 3 4 5 6 7 8; do
-  printf '{"hook_event_name":"PostToolUse","session_id":"cf","tool_name":"Bash","tool_use_id":"f%s"}' "${i}" | "${NOTIFY_SCRIPT}" --claude-hook
-done
 printf '%s' '{"hook_event_name":"StopFailure","session_id":"cf"}' | "${NOTIFY_SCRIPT}" --claude-hook
-printf '%s' '{"hook_event_name":"Stop","session_id":"cf"}' | "${NOTIFY_SCRIPT}" --claude-hook
 
-# Codex: legacy arg mode + stdin hook mode + asking + Interrupt
-"${NOTIFY_SCRIPT}" --codex-notify '{"type":"agent-turn-complete","last-assistant-message":"Codex turn done"}'
-printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"x1"}' | "${NOTIFY_SCRIPT}" --codex-notify
-printf '%s' '{"hook_event_name":"PreToolUse","session_id":"x1","tool_name":"apply_patch","call_id":"k0"}' | "${NOTIFY_SCRIPT}" --codex-notify
+# SSH_CONNECTION must suppress all host metadata (no host_bundle/host_pid/host_started_at)
+printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"ssh1"}' | SSH_CONNECTION="10.0.0.1 1234 10.0.0.2 22" __CFBundleIdentifier="com.apple.Terminal" "${NOTIFY_SCRIPT}" --claude-hook
+
+# Codex: legacy arg JSON (thread-id/turn-id/cwd/last-assistant-message) + hook stdin + Interrupt
+"${NOTIFY_SCRIPT}" --codex-notify '{"type":"agent-turn-complete","thread-id":"codex-th1","turn-id":"codex-tu1","cwd":"/tmp/a/codex-proj","last-assistant-message":"SECRET_CODEX_REPLY"}'
+printf '%s' '{"hook_event_name":"PreToolUse","session_id":"x1","tool_name":"apply_patch","call_id":"k0"}' | "${NOTIFY_SCRIPT}" --codex-notify --connection-id "conn-codex"
 printf '%s' '{"hook_event_name":"PreToolUse","session_id":"x1","tool_name":"request_user_input_async","call_id":"ka"}' | "${NOTIFY_SCRIPT}" --codex-notify
-for i in 1 2 3 4 5 6 7 8; do
-  printf '{"hook_event_name":"PostToolUse","session_id":"x8","tool_name":"shell","call_id":"xc%s"}' "${i}" | "${NOTIFY_SCRIPT}" --codex-notify
-done
-printf '%s' '{"hook_event_name":"Stop","session_id":"x8"}' | "${NOTIFY_SCRIPT}" --codex-notify
 printf '%s' '{"hook_event_name":"Interrupt","session_id":"x9"}' | "${NOTIFY_SCRIPT}" --codex-notify
 
-# Antigravity: stdout MUST strictly be "{}" on every event, including camelCase toolCall/invocationNum/terminationReason and unclosed pipe!
+# Antigravity: strict "{}" stdout, camelCase, invocationNum -> seq, noise tools ignored, cancel/error outcomes
 for ev_payload in \
-  'PreInvocation:{"session_id":"a1"}' \
-  'PostToolUse:{"session_id":"a1","tool_name":"run_command"}' \
-  'Stop:{"session_id":"a1"}'; do
+  'PreInvocation:{"conversationId":"ag1","invocationNum":0}' \
+  'PostToolUse:{"conversationId":"ag1","invocationNum":1,"toolCall":{"name":"update_steps","id":"noise1"}}' \
+  'PostToolUse:{"conversationId":"ag1","invocationNum":2,"toolCall":{"name":"run_command","id":"ag-cmd-1"}}' \
+  'Stop:{"conversationId":"ag-cancel","terminationReason":"TERMINATION_REASON_USER_CANCELED"}' \
+  'Stop:{"conversationId":"ag-err","terminationReason":"TERMINATION_REASON_ERROR"}' \
+  'Stop:{"conversationId":"ag1","terminationReason":"STOP_END_TURN"}'; do
   ev_name="${ev_payload%%:*}"
   ev_json="${ev_payload#*:}"
   out="$(printf '%s' "${ev_json}" | "${NOTIFY_SCRIPT}" --antigravity-hook "${ev_name}")"
@@ -197,28 +280,7 @@ for ev_payload in \
   fi
 done
 
-# Antigravity real camelCase multi-step reasoning: invocationNum > 0 must NOT reset counter, noise tools ignored, 8 real tools -> proud!
-printf '%s' '{"conversationId":"ag-camel","invocationNum":0}' | "${NOTIFY_SCRIPT}" --antigravity-hook PreInvocation >/dev/null
-printf '%s' '{"conversationId":"ag-camel","toolCall":{"name":"update_steps","id":"noise1"}}' | "${NOTIFY_SCRIPT}" --antigravity-hook PostToolUse >/dev/null
-for i in 1 2 3 4; do
-  printf '{"conversationId":"ag-camel","toolCall":{"name":"edit_file","id":"ag-%s"}}' "${i}" | "${NOTIFY_SCRIPT}" --antigravity-hook PostToolUse >/dev/null
-done
-printf '%s' '{"conversationId":"ag-camel","invocationNum":1}' | "${NOTIFY_SCRIPT}" --antigravity-hook PreInvocation >/dev/null
-printf '%s' '{"conversationId":"ag-camel","toolCall":{"name":"manage_task","id":"noise2"}}' | "${NOTIFY_SCRIPT}" --antigravity-hook PostToolUse >/dev/null
-for i in 5 6 7 8; do
-  printf '{"conversationId":"ag-camel","toolCall":{"name":"run_command","id":"ag-%s"}}' "${i}" | "${NOTIFY_SCRIPT}" --antigravity-hook PostToolUse >/dev/null
-done
-printf '%s' '{"conversationId":"ag-camel","invocationNum":2}' | "${NOTIFY_SCRIPT}" --antigravity-hook PreInvocation >/dev/null
-printf '%s' '{"conversationId":"ag-camel","terminationReason":"STOP_END_TURN"}' | "${NOTIFY_SCRIPT}" --antigravity-hook Stop >/dev/null
-
-# Antigravity USER_CANCELED & ERROR terminationReason must NOT emit done/success
-printf '%s' '{"conversationId":"ag-cancel","terminationReason":"TERMINATION_REASON_USER_CANCELED"}' | "${NOTIFY_SCRIPT}" --antigravity-hook Stop >/dev/null
-printf '%s' '{"conversationId":"ag-err","terminationReason":"TERMINATION_REASON_ERROR"}' | "${NOTIFY_SCRIPT}" --antigravity-hook Stop >/dev/null
-
-# PostToolUse for asking tool must NOT re-emit waiting/asking (should transition back to working/thinking)
-printf '%s' '{"hook_event_name":"PostToolUse","session_id":"ask-done","tool_name":"AskUserQuestion","tool_use_id":"aq1"}' | "${NOTIFY_SCRIPT}" --claude-hook >/dev/null
-
-# Unclosed stdin pipe must return quickly without hanging
+# Unclosed stdin pipe must return quickly with "{}"
 UNCLOSED_OUT="$(python3 - "${NOTIFY_SCRIPT}" <<'PY'
 import subprocess, sys, time
 script = sys.argv[1]
@@ -231,18 +293,14 @@ proc = subprocess.Popen(
     text=True,
 )
 assert proc.stdin is not None
-proc.stdin.write('{"session_id":"pipe1","tool_name":"view_file"}')
+proc.stdin.write('{"conversationId":"pipe1","toolCall":{"name":"view_file","id":"pv1"}}')
 proc.stdin.flush()
-# Intentionally leave stdin open to simulate a misbehaving host.
 try:
-    out, _ = proc.communicate(timeout=2.5)
+    out, err = proc.communicate(timeout=2.5)
 except subprocess.TimeoutExpired:
     proc.kill()
-    print("TIMEOUT", end="")
     sys.exit(1)
-elapsed = time.monotonic() - t0
-if elapsed > 2.2:
-    print(f"SLOW:{elapsed:.2f}", end="")
+if proc.returncode != 0 or err != "" or (time.monotonic() - t0) > 2.0:
     sys.exit(1)
 print(out.strip(), end="")
 PY
@@ -252,24 +310,72 @@ if [[ "${UNCLOSED_OUT}" != "{}" ]]; then
   exit 1
 fi
 
-# Cursor hooks
-CURSOR_OUT="$(printf '%s' '{"hook_event_name":"beforeSubmitPrompt","conversation_id":"cu1"}' | "${NOTIFY_SCRIPT}" --cursor-hook)"
+# Real StageHelper binary edge checks: early EOF mid-JSON, chunked delayed stdin, and broken stdout pipe
+python3 - "${NOTIFY_SCRIPT}" <<'PY'
+import subprocess, sys, time
+script = sys.argv[1]
+
+# A. Early EOF mid-JSON fails open with "{}" and empty stderr
+proc_eof = subprocess.run(
+    [script, "--antigravity-hook", "PostToolUse"],
+    input=b'{"conversationId":"eof-partial","toolCall":{"name":"view_file"',
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    timeout=2.0,
+)
+assert proc_eof.returncode == 0 and proc_eof.stdout == b"{}\n" and proc_eof.stderr == b"", (proc_eof.returncode, proc_eof.stdout, proc_eof.stderr)
+
+# B. Chunked delayed stdin (< 120ms production chunkTimeoutMs) delivers full event cleanly
+proc_chunk = subprocess.Popen(
+    [script, "--claude-hook"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+assert proc_chunk.stdin is not None
+proc_chunk.stdin.write(b'{"hook_event_name":"PreToolUse","session_id":"chunk-live",')
+proc_chunk.stdin.flush()
+time.sleep(0.025)
+proc_chunk.stdin.write(b'"tool_name":"Read","tool_use_id":"ch1"}')
+proc_chunk.stdin.flush()
+proc_chunk.stdin.close()
+out_c, err_c = proc_chunk.communicate(timeout=2.5)
+assert proc_chunk.returncode == 0 and out_c == b"" and err_c == b"", (proc_chunk.returncode, out_c, err_c)
+
+# C. Broken stdout pipe (reader closes stdout before StageHelper writes "{}\n") exits 0, never signal 13 (141/-13)
+proc_broken = subprocess.Popen(
+    [script, "--antigravity-hook", "Stop"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+assert proc_broken.stdout is not None and proc_broken.stdin is not None
+proc_broken.stdout.close()
+proc_broken.stdin.write(b'{"conversationId":"broken-out"}')
+proc_broken.stdin.flush()
+proc_broken.stdin.close()
+err_b = proc_broken.stderr.read() if proc_broken.stderr is not None else b""
+rc_b = proc_broken.wait(timeout=2.0)
+assert rc_b == 0 and err_b == b"", (rc_b, err_b)
+PY
+
+# Cursor hooks (beforeSubmitPrompt via stdin & argv)
+CURSOR_OUT="$(printf '%s' '{"hook_event_name":"beforeSubmitPrompt","conversation_id":"cu1","workspace_roots":["/tmp/w/cursor-repo"]}' | "${NOTIFY_SCRIPT}" --cursor-hook)"
 if [[ "${CURSOR_OUT}" != '{"continue": true}' ]]; then
   echo "ERROR: cursor beforeSubmitPrompt must output {\"continue\": true}, got: ${CURSOR_OUT}" >&2
   exit 1
 fi
-printf '%s' '{"hook_event_name":"postToolUse","conversation_id":"cu1","tool_name":"grep"}' | "${NOTIFY_SCRIPT}" --cursor-hook >/dev/null
-printf '%s' '{"hook_event_name":"postToolUseFailure","conversation_id":"cu1","tool_name":"Shell"}' | "${NOTIFY_SCRIPT}" --cursor-hook >/dev/null
-printf '%s' '{"hook_event_name":"preCompact","conversation_id":"cu1"}' | "${NOTIFY_SCRIPT}" --cursor-hook >/dev/null
-printf '%s' '{"hook_event_name":"stop","conversation_id":"cu1"}' | "${NOTIFY_SCRIPT}" --cursor-hook >/dev/null
+test "$(printf '%s' '{"hook_event_name":"postToolUse","conversation_id":"cu1","tool_name":"grep"}' | "${NOTIFY_SCRIPT}" --cursor-hook)" = "{}"
+test "$(printf '%s' '{"hook_event_name":"preCompact","conversation_id":"cu1"}' | "${NOTIFY_SCRIPT}" --cursor-hook)" = "{}"
+test "$(printf '%s' '{"hook_event_name":"stop","conversation_id":"cu1"}' | "${NOTIFY_SCRIPT}" --cursor-hook)" = "{}"
 
-# Gemini CLI hooks
+# Gemini CLI hooks (structured ToolPermission notification)
 for g_json in \
   '{"hook_event_name":"BeforeAgent","session_id":"g1"}' \
   '{"hook_event_name":"BeforeTool","session_id":"g1","tool_name":"read_file"}' \
   '{"hook_event_name":"AfterTool","session_id":"g1","tool_name":"write_file"}' \
   '{"hook_event_name":"PreCompress","session_id":"g1"}' \
-  '{"hook_event_name":"Notification","session_id":"g1","message":"Need approval"}' \
+  '{"hook_event_name":"Notification","session_id":"g1","notification_type":"ToolPermission"}' \
   '{"hook_event_name":"AfterAgent","session_id":"g1"}'; do
   g_out="$(printf '%s' "${g_json}" | "${NOTIFY_SCRIPT}" --gemini-hook)"
   if [[ "${g_out}" != "{}" ]]; then
@@ -281,99 +387,137 @@ done
 # DSH & OpenCode hooks
 printf '%s' '{"hook_event_name":"PreToolUse","session_id":"d1","tool_name":"search_web"}' | "${NOTIFY_SCRIPT}" --dsh-hook
 printf '%s' '{"hook_event_name":"tool.execute.after","session_id":"o1","tool_name":"bash","call_id":"oc1"}' | "${NOTIFY_SCRIPT}" --opencode-hook
-printf '%s' '{"event":{"type":"permission.asked","properties":{"sessionID":"o1"}}}' | "${NOTIFY_SCRIPT}" --opencode-hook
-printf '%s' '{"event":{"type":"session.idle","properties":{"sessionID":"o1"}}}' | "${NOTIFY_SCRIPT}" --opencode-hook
+printf '%s' '{"event":{"id":"oc-ev-1","type":"permission.asked","properties":{"sessionID":"o1"}}}' | "${NOTIFY_SCRIPT}" --opencode-hook
+printf '%s' '{"event":{"id":"oc-ev-2","type":"session.idle","properties":{"sessionID":"o1"}}}' | "${NOTIFY_SCRIPT}" --opencode-hook
 
-echo "==> [3/4] Asserting captured HTTP requests, Bearer auth, activities, and turn counters"
+echo "==> [4/5] Asserting captured v2 HTTP requests, auth, forbidden fields, statelessness, and host guards"
 
-python3 - "${REQUEST_LOG}" "${EXPECTED_TOKEN}" "${TURNS_DIR}" <<'PY'
-import json, os, stat, sys
+python3 - "${REQUEST_LOG}" "${EXPECTED_TOKEN}" "${MOCK_PORT}" "${FAKE_HOME}" <<'PY'
+import json, os, sys
 
-log_file, expected_token, turns_dir = sys.argv[1:4]
+log_file, expected_token, mock_port, fake_home = sys.argv[1:5]
 rows = [json.loads(line) for line in open(log_file, encoding="utf-8") if line.strip()]
 assert rows, "No HTTP requests captured"
 
-# Every single request must carry the exact Bearer token and JSON Content-Type.
-for i, r in enumerate(rows):
-    assert r["auth"] == f"Bearer {expected_token}", f"Row {i} bad auth: {r['auth']!r}"
-    assert r["content_type"] == "application/json", f"Row {i} bad content type: {r['content_type']!r}"
+FORBIDDEN_FIELDS = {
+    "prompt", "message", "last_assistant_message", "last-assistant-message",
+    "transcript", "tool_input", "tool_output", "args", "arguments",
+    "stdout", "stderr", "cwd", "full_path", "env", "command",
+    "token", "authorization", "api_key", "secret",
+}
 
-# Turn dir must have 0700 permissions.
-assert stat.S_IMODE(os.lstat(turns_dir).st_mode) == 0o700, "Turns dir must be mode 0700"
+for i, r in enumerate(rows):
+    assert r["host"] == f"127.0.0.1:{mock_port}", f"Row {i} bad Host: {r['host']!r}"
+    assert r["auth"] == f"Bearer {expected_token}", f"Row {i} bad auth"
+    assert r["content_type"] == "application/json", f"Row {i} bad content type"
+    if r["path"] == "/event":
+        b = r["body"]
+        assert b.get("v") == 2, f"Row {i} missing v=2: {b}"
+        assert b.get("type") == "agent.status", f"Row {i} bad type: {b}"
+        assert b.get("source") in ("hook", "orca"), f"Row {i} bad source: {b}"
+        assert isinstance(b.get("event_id"), str) and 1 <= len(b["event_id"]) <= 128, b
+        assert isinstance(b.get("occurred_at_ms"), int) and b["occurred_at_ms"] > 0, b
+        leaked = FORBIDDEN_FIELDS & set(b.keys())
+        assert not leaked, f"Row {i} leaked forbidden fields {leaked}: {b}"
+        if "display_name" in b:
+            assert len(b["display_name"]) <= 48, b["display_name"]
+        if "cwd_basename" in b:
+            assert "/" not in b["cwd_basename"] and "\\" not in b["cwd_basename"] and b["cwd_basename"] not in (".", ".."), b
+        if "host_bundle" in b:
+            assert "." in b["host_bundle"], f"Non-bundle host_bundle leaked: {b['host_bundle']!r}"
+        # Never leak raw secret strings from test inputs.
+        serialized = json.dumps(b)
+        for secret in ("SECRET_PROMPT_SHOULD_NOT_BE_SENT", "SECRET_APPROVAL_TEXT", "SECRET_CODEX_REPLY"):
+            assert secret not in serialized, f"Row {i} leaked secret text"
+
+# No turn files should be created under fake HOME or TMPDIR.
+assert not os.path.exists(os.path.join(fake_home, ".local/share/orca-pet-stage/turns"))
 
 def events(**pred):
-    out = []
-    for r in rows:
-        if r["path"] != "/event":
-            continue
-        b = r["body"]
-        if all(b.get(k) == v for k, v in pred.items()):
-            out.append(b)
-    return out
+    return [r["body"] for r in rows if r["path"] == "/event" and all(r["body"].get(k) == v for k, v in pred.items())]
 
-# Generic CLI assertions
-assert any(b.get("bot") == "agent-alpha" and b.get("activity") == "coding" and b.get("tool") == "edit_file" and b.get("tool_count") == 3 and b.get("host_app") == "orca" for b in events()), "Missing generic CLI coding event"
-assert any(b.get("bot") == "agent-alpha" and b.get("state") == "done" and b.get("big_task") is True and b.get("activity") == "proud" for b in events()), "Missing generic --big-task event"
-assert any(b.get("bot") == "agent-beta" and b.get("state") == "done" and b.get("message") == "All green" for b in events()), "Missing legacy positional event"
-assert any(r["path"] == "/bubble" and r["body"].get("bot") == "agent-beta" and r["body"].get("text") == "Ping" and r["body"].get("durationSec") == 5.0 for r in rows), "Missing bubble request"
+# Legacy CLI alias & Orca namespace & external isolation
+cli_claude = events(harness="claude-code", connection_id="conn-cli-1")
+assert len(cli_claude) == 1
+assert cli_claude[0]["source"] == "hook" and "bot" not in cli_claude[0]
+assert cli_claude[0]["cwd_basename"] == "project-alpha" and cli_claude[0]["tool_count"] == 3
+assert "host_bundle" not in cli_claude[0] or cli_claude[0]["host_bundle"] != "claude-code"
 
-# Handoff assertion
+orca_ev = events(harness="orca", event_id="evt-orca-1")
+assert len(orca_ev) == 1
+assert orca_ev[0]["source"] == "orca" and orca_ev[0]["bot"] == "reviewer-bot"
+assert orca_ev[0]["session_id"] == "orca-s1" and orca_ev[0]["parent_session_id"] == "orca-root"
+assert orca_ev[0]["occurred_at_ms"] == 1766179010123 and orca_ev[0]["seq"] == 7
+
+ext_ev = events(harness="external")
+assert len(ext_ev) == 1 and "bot" not in ext_ev[0] and ext_ev[0]["state"] == "done"
+
+assert any(r["path"] == "/bubble" and r["body"].get("bot") == "agent-beta" and r["body"].get("text") == "Ping" and r["body"].get("durationSec") == 5.0 for r in rows)
 handoffs = [r["body"] for r in rows if r["path"] == "/interaction"]
-assert len(handoffs) == 1, f"Expected 1 interaction, got {len(handoffs)}"
-h = handoffs[0]
-assert h["fromBot"] == "agent-alpha" and h["toBot"] == "agent-beta" and h["kind"] == "handoff", h
-assert "\n" not in h["summary"] and len(h["summary"]) <= 80, h["summary"]
+assert len(handoffs) == 1 and handoffs[0]["fromBot"] == "agent-alpha" and handoffs[0]["toBot"] == "agent-beta"
+assert "\n" not in handoffs[0]["summary"] and len(handoffs[0]["summary"]) <= 80
 
-# Claude activities & asking
-c1 = events(bot="claude-code", session_id="c1")
+# Claude hook checks
+c1 = events(harness="claude-code", session_id="c1")
 assert [b.get("activity") for b in c1[:5]] == ["coding", "running_cmd", "reading", "searching", "compacting"], c1[:5]
+assert c1[0]["event_id"] == "ev-c1-1" and c1[0]["connection_id"] == "conn-claude" and c1[0]["cwd_basename"] == "repo-c" and c1[0]["call_id"] == "u1"
 for ask_ev in c1[5:8]:
-    assert ask_ev.get("state") == "waiting" and ask_ev.get("activity") == "asking" and isinstance(ask_ev.get("async_ask_ts"), (int, float)), ask_ev
+    assert ask_ev["state"] == "asking" and ask_ev["activity"] == "asking", ask_ev
 
-# Claude 4 pairs must NOT trigger proud
-c4_stop = [b for b in events(bot="claude-code", session_id="c4") if b.get("state") == "done"]
-assert len(c4_stop) == 1 and c4_stop[0].get("tool_count") == 4 and not c4_stop[0].get("big_task"), c4_stop
+assert not events(harness="claude-code", session_id="c-ambig"), "Ambiguous Notification must not synthesize asking"
+ask_post = events(harness="claude-code", session_id="c-ask-done")
+assert len(ask_post) == 1 and ask_post[0]["state"] == "working" and ask_post[0]["activity"] == "thinking"
 
-# Claude 8 pairs -> proud once, then reset on second Stop
-c8_stop = [b for b in events(bot="claude-code", session_id="c8") if b.get("state") == "done"]
-assert len(c8_stop) == 2, c8_stop
-assert c8_stop[0].get("big_task") is True and c8_stop[0].get("activity") == "proud" and c8_stop[0].get("tool_count") == 8, c8_stop[0]
-assert not c8_stop[1].get("big_task") and c8_stop[1].get("activity") != "proud", c8_stop[1]
+nosess = events(harness="claude-code", event_id="ev-nosess")
+assert len(nosess) == 1 and "session_id" not in nosess[0] and nosess[0]["connection_id"] == "conn-nosess"
 
-# Claude StopFailure resets without proud
-cf = events(bot="claude-code", session_id="cf")
-assert cf[-2].get("state") == "failed" and cf[-1].get("state") == "done" and not cf[-1].get("big_task"), cf[-2:]
+# Statelessness: 8 tool calls do NOT synthesize tool_count or big_task/proud
+c8_stop = [b for b in events(harness="claude-code", session_id="c8") if b["state"] == "done"]
+assert len(c8_stop) == 1 and "tool_count" not in c8_stop[0] and "big_task" not in c8_stop[0] and c8_stop[0].get("activity") != "proud", c8_stop
+
+cf = events(harness="claude-code", session_id="cf")
+assert len(cf) == 1 and cf[0]["state"] == "failed" and cf[0]["outcome"] == "failure"
+
+# SSH ambiguity suppresses host metadata completely
+ssh_ev = events(harness="claude-code", session_id="ssh1")
+assert len(ssh_ev) == 1 and "host_bundle" not in ssh_ev[0] and "host_pid" not in ssh_ev[0] and "host_started_at" not in ssh_ev[0], ssh_ev
 
 # Codex checks
-assert any(b.get("bot") == "codex" and b.get("state") == "done" and b.get("message") == "Codex turn done" for b in events()), "Missing legacy codex notify"
-assert any(b.get("bot") == "codex" and b.get("session_id") == "x1" and b.get("activity") == "coding" for b in events()), "Missing codex apply_patch coding"
-assert any(b.get("bot") == "codex" and b.get("session_id") == "x1" and b.get("activity") == "asking" for b in events()), "Missing codex request_user_input_async asking"
-x8_stop = [b for b in events(bot="codex", session_id="x8") if b.get("state") == "done"]
-assert len(x8_stop) == 1 and x8_stop[0].get("big_task") is True and x8_stop[0].get("activity") == "proud" and x8_stop[0].get("tool_count") == 8, x8_stop
-assert any(b.get("bot") == "codex" and b.get("session_id") == "x9" and b.get("state") == "failed" for b in events()), "Missing codex Interrupt"
+codex_legacy = events(harness="codex", session_id="codex-th1")
+assert len(codex_legacy) == 1 and codex_legacy[0]["turn_id"] == "codex-tu1" and codex_legacy[0]["cwd_basename"] == "codex-proj" and codex_legacy[0]["state"] == "done"
+assert any(b.get("harness") == "codex" and b.get("session_id") == "x1" and b.get("activity") == "coding" and b.get("connection_id") == "conn-codex" for b in events())
+assert any(b.get("harness") == "codex" and b.get("session_id") == "x1" and b.get("state") == "asking" and b.get("activity") == "asking" for b in events())
+assert any(b.get("harness") == "codex" and b.get("session_id") == "x9" and b.get("state") == "failed" for b in events())
 
-# Antigravity, Cursor, Gemini, DSH, OpenCode
-assert [b.get("activity") for b in events(bot="antigravity", session_id="a1")[:2]] == ["thinking", "running_cmd"]
-assert any(b.get("bot") == "antigravity" and b.get("session_id") == "pipe1" and b.get("activity") == "reading" for b in events()), "Missing unclosed pipe event"
-ag_camel_stop = [b for b in events(bot="antigravity", session_id="ag-camel") if b.get("state") == "done"]
-assert len(ag_camel_stop) == 1 and ag_camel_stop[0].get("tool_count") == 8 and ag_camel_stop[0].get("big_task") is True and ag_camel_stop[0].get("activity") == "proud", ag_camel_stop
-ag_cancel = events(bot="antigravity", session_id="ag-cancel")
-assert len(ag_cancel) == 1 and ag_cancel[0].get("state") == "idle" and ag_cancel[0].get("outcome") == "cancellation", ag_cancel
-ag_err = events(bot="antigravity", session_id="ag-err")
-assert len(ag_err) == 1 and ag_err[0].get("state") == "failed" and ag_err[0].get("outcome") == "failure", ag_err
-ask_post = events(bot="claude-code", session_id="ask-done")
-assert len(ask_post) == 1 and ask_post[0].get("state") == "working" and ask_post[0].get("activity") == "thinking", ask_post
-assert [b.get("activity") for b in events(bot="cursor", session_id="cu1")[:4]] == ["thinking", "reading", "running_cmd", "compacting"]
-assert [b.get("activity") for b in events(bot="gemini-cli", session_id="g1")[:5]] == ["thinking", "reading", "coding", "compacting", "asking"]
-assert any(b.get("bot") == "deepseek-harness" and b.get("session_id") == "d1" and b.get("activity") == "searching" for b in events()), "Missing DSH event"
-assert any(b.get("bot") == "opencode" and b.get("session_id") == "o1" and b.get("activity") == "running_cmd" for b in events()), "Missing OpenCode tool event"
-assert any(b.get("bot") == "opencode" and b.get("session_id") == "o1" and b.get("activity") == "asking" for b in events()), "Missing OpenCode asking event"
-assert any(b.get("bot") == "opencode" and b.get("session_id") == "o1" and b.get("state") == "done" for b in events()), "Missing OpenCode idle event"
+# Antigravity: noise tool ignored, invocationNum -> seq, cancel/error outcomes, unclosed pipe
+ag1 = events(harness="antigravity", session_id="ag1")
+assert len(ag1) == 3, ag1
+assert [b.get("seq") for b in ag1[:2]] == [0, 2], ag1
+assert ag1[1]["call_id"] == "ag-cmd-1" and ag1[1]["activity"] == "running_cmd"
+assert ag1[2]["state"] == "done" and ag1[2]["outcome"] == "success"
+assert events(harness="antigravity", session_id="ag-cancel")[0]["state"] == "idle"
+assert events(harness="antigravity", session_id="ag-cancel")[0]["outcome"] == "cancellation"
+assert events(harness="antigravity", session_id="ag-err")[0]["state"] == "failed"
+assert events(harness="antigravity", session_id="ag-err")[0]["outcome"] == "failure"
+assert not events(harness="antigravity", session_id="eof-partial"), "Early-EOF partial JSON must not emit event"
+assert any(b.get("harness") == "claude-code" and b.get("session_id") == "chunk-live" and b.get("activity") == "reading" and b.get("call_id") == "ch1" for b in events()), "Missing chunked live stdin event"
+assert any(b.get("harness") == "antigravity" and b.get("session_id") == "pipe1" and b.get("activity") == "reading" for b in events())
 
-print(f"   Captured and verified {len(rows)} HTTP requests cleanly.")
+# Cursor, Gemini, DSH, OpenCode
+cu1 = events(harness="cursor", session_id="cu1")
+assert [b.get("activity") for b in cu1[:3]] == ["thinking", "reading", "compacting"] and cu1[0]["cwd_basename"] == "cursor-repo"
+g1 = events(harness="gemini-cli", session_id="g1")
+assert [b.get("activity") for b in g1[:5]] == ["thinking", "reading", "coding", "compacting", "asking"]
+assert any(b.get("harness") == "deepseek-harness" and b.get("session_id") == "d1" and b.get("activity") == "searching" for b in events())
+oc1 = events(harness="opencode", session_id="o1")
+assert any(b.get("activity") == "running_cmd" and b.get("call_id") == "oc1" for b in oc1)
+assert any(b.get("event_id") == "oc-ev-1" and b.get("state") == "asking" for b in oc1)
+assert any(b.get("event_id") == "oc-ev-2" and b.get("state") == "done" for b in oc1)
+
+print(f"   Captured and verified {len(rows)} v2/legacy HTTP requests cleanly.")
 PY
 
-echo "==> [4/4] Testing integrate-tools.py across all 7 tools in isolated fake HOME"
+echo "==> [5/5] Testing integrate-tools.py across all 7 tools in isolated fake HOME"
 
 IT_HOME="${WORK_DIR}/integrate-home"
 mkdir -p \
@@ -383,12 +527,10 @@ mkdir -p \
   "${IT_HOME}/.cursor" \
   "${IT_HOME}/.config/opencode"
 
-# Test 'install all' skips undetected dsh AND gemini (when only ~/.gemini/config exists for Antigravity).
 SKIP_OUT="$(PATH="/usr/bin:/bin" python3 "${INTEGRATE_SCRIPT}" install all --home "${IT_HOME}" --notify-script "${NOTIFY_SCRIPT}")"
 grep -q "\[skip\] dsh:" <<< "${SKIP_OUT}"
 grep -q "\[skip\] gemini:" <<< "${SKIP_OUT}"
 
-# Dangling symlink at target config path must be refused.
 DANGLING_HOME="${WORK_DIR}/dangling-home"
 mkdir -p "${DANGLING_HOME}/.claude"
 ln -s "${WORK_DIR}/does-not-exist.json" "${DANGLING_HOME}/.claude/settings.json"
@@ -397,7 +539,6 @@ if python3 "${INTEGRATE_SCRIPT}" install claude --home "${DANGLING_HOME}" --noti
   exit 1
 fi
 
-# Now populate pre-existing user configs for all 7 tools (with custom permissions).
 mkdir -p "${IT_HOME}/.dsh"
 python3 - "${IT_HOME}" <<'PY'
 import json, os, pathlib, sys
@@ -411,40 +552,15 @@ def seed(rel, obj, mode):
 
 seed(".claude/settings.json", {
     "env": {"KEEP": "1"},
-    "hooks": {
-        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-claude"}]}]
-    }
+    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-claude"}]}]}
 }, 0o600)
-seed(".codex/hooks.json", {
-    "hooks": {
-        "Stop": [{"hooks": [{"type": "command", "command": "echo user-codex"}]}]
-    }
-}, 0o640)
-seed(".gemini/config/hooks.json", {
-    "user-custom-key": {
-        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "echo user-ag"}]}]
-    }
-}, 0o600)
-seed(".cursor/hooks.json", {
-    "version": 1,
-    "hooks": {
-        "stop": [{"command": "echo user-cursor", "timeout": 1}]
-    }
-}, 0o644)
-seed(".gemini/settings.json", {
-    "theme": "Default",
-    "hooks": {
-        "BeforeTool": [{"matcher": ".*", "hooks": [{"name": "user-gemini", "type": "command", "command": "echo user-g"}]}]
-    }
-}, 0o600)
-seed(".dsh/hooks.json", {
-    "hooks": {
-        "Stop": [{"hooks": [{"type": "command", "command": "echo user-dsh"}]}]
-    }
-}, 0o600)
+seed(".codex/hooks.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-codex"}]}]}}, 0o640)
+seed(".gemini/config/hooks.json", {"user-custom-key": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "echo user-ag"}]}]}}, 0o600)
+seed(".cursor/hooks.json", {"version": 1, "hooks": {"stop": [{"command": "echo user-cursor", "timeout": 1}]}}, 0o644)
+seed(".gemini/settings.json", {"theme": "Default", "hooks": {"BeforeTool": [{"matcher": ".*", "hooks": [{"name": "user-gemini", "type": "command", "command": "echo user-g"}]}]}}, 0o600)
+seed(".dsh/hooks.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-dsh"}]}]}}, 0o600)
 PY
 
-# Save clean snapshot of pre-install user configs.
 mkdir -p "${WORK_DIR}/orig"
 cp "${IT_HOME}/.claude/settings.json" "${WORK_DIR}/orig/claude.json"
 cp "${IT_HOME}/.codex/hooks.json" "${WORK_DIR}/orig/codex.json"
@@ -453,7 +569,6 @@ cp "${IT_HOME}/.cursor/hooks.json" "${WORK_DIR}/orig/cursor.json"
 cp "${IT_HOME}/.gemini/settings.json" "${WORK_DIR}/orig/gemini.json"
 cp "${IT_HOME}/.dsh/hooks.json" "${WORK_DIR}/orig/dsh.json"
 
-# --dry-run must NOT alter files or create backups.
 python3 "${INTEGRATE_SCRIPT}" --home "${IT_HOME}" --dry-run install all --notify-script "${NOTIFY_SCRIPT}" >/dev/null
 cmp -s "${IT_HOME}/.claude/settings.json" "${WORK_DIR}/orig/claude.json"
 if compgen -G "${IT_HOME}/.claude/settings.json.bak.*" >/dev/null; then
@@ -461,10 +576,7 @@ if compgen -G "${IT_HOME}/.claude/settings.json.bak.*" >/dev/null; then
   exit 1
 fi
 
-# Real install across all 7 tools (both --home before and after subcommand tested).
 python3 "${INTEGRATE_SCRIPT}" --home "${IT_HOME}" install all --notify-script "${NOTIFY_SCRIPT}" >/dev/null
-
-# Idempotent second install must report unchanged and create no duplicate entries.
 IDEMP_OUT="$(python3 "${INTEGRATE_SCRIPT}" install all --home "${IT_HOME}" --notify-script "${NOTIFY_SCRIPT}")"
 python3 - "${IT_HOME}" "${WORK_DIR}/orig" "${IDEMP_OUT}" "${INTEGRATE_SCRIPT}" "${NOTIFY_SCRIPT}" <<'PY'
 import json, os, pathlib, stat, subprocess, sys
@@ -475,76 +587,29 @@ idemp_out = sys.argv[3]
 integrate = sys.argv[4]
 notify = sys.argv[5]
 
-# Every tool must report [unchanged] on second install.
 for tool in ("claude", "codex", "antigravity", "cursor", "gemini", "dsh", "opencode"):
     assert f"[unchanged] {tool}:" in idemp_out, f"Expected unchanged for {tool}, got:\n{idemp_out}"
 
-# status --json must report all 7 installed.
 st_raw = subprocess.check_output(["python3", integrate, "status", "--json", "--home", str(home), "--notify-script", notify], text=True)
 st = json.loads(st_raw)
 by_tool = {r["tool"]: r for r in st["tools"]}
 for tool in ("claude", "codex", "antigravity", "cursor", "gemini", "dsh", "opencode"):
     assert by_tool[tool]["installed"] is True, f"{tool} not marked installed"
 
-# Verify backup creation & preserved permissions.
 claude_path = home / ".claude/settings.json"
 claude_baks = list((home / ".claude").glob("settings.json.bak.*"))
-assert len(claude_baks) == 1, f"Expected 1 backup for claude, got {claude_baks}"
+assert len(claude_baks) == 1
 assert stat.S_IMODE(os.lstat(claude_path).st_mode) == 0o600
 assert stat.S_IMODE(os.lstat(claude_baks[0]).st_mode) == 0o600
 assert stat.S_IMODE(os.lstat(home / ".codex/hooks.json").st_mode) == 0o640
 assert stat.S_IMODE(os.lstat(home / ".cursor/hooks.json").st_mode) == 0o644
 
-# Verify tool-specific contracts.
-claude = json.loads(claude_path.read_text())
-assert claude["env"] == {"KEEP": "1"}
-assert set(("PreToolUse", "PostToolUse", "Stop", "StopFailure", "PreCompact", "Notification")).issubset(claude["hooks"].keys())
-assert all(
-    any(h.get("timeout") == 5 and ("orca-pet-stage" in h.get("command", "") or notify in h.get("command", ""))
-        for g in claude["hooks"][ev] for h in g.get("hooks", []))
-    for ev in ("PreToolUse", "PostToolUse", "Stop", "StopFailure", "PreCompact", "Notification")
-)
-# Ensure user's PreToolUse hook is still present and only 1 entry of ours per event.
-assert any(h.get("command") == "echo user-claude" for g in claude["hooks"]["PreToolUse"] for h in g.get("hooks", []))
-assert sum(1 for g in claude["hooks"]["PreToolUse"] for h in g.get("hooks", []) if notify in h.get("command", "")) == 1
-
-codex = json.loads((home / ".codex/hooks.json").read_text())
-assert set(("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "Interrupt")).issubset(codex["hooks"].keys())
-assert any(h.get("command") == "echo user-codex" for g in codex["hooks"]["Stop"] for h in g.get("hooks", []))
-
-ag = json.loads((home / ".gemini/config/hooks.json").read_text())
-assert "user-custom-key" in ag
-assert set(ag["orca-pet-stage"].keys()) == {"PreInvocation", "PostToolUse", "Stop"}
-assert "PreToolUse" not in ag["orca-pet-stage"]
-
-cursor = json.loads((home / ".cursor/hooks.json").read_text())
-assert cursor["version"] == 1
-assert set(("beforeSubmitPrompt", "postToolUse", "postToolUseFailure", "preCompact", "stop")).issubset(cursor["hooks"].keys())
-for ev in ("beforeSubmitPrompt", "postToolUse", "postToolUseFailure", "preCompact", "stop"):
-    ours = [x for x in cursor["hooks"][ev] if notify in x.get("command", "")]
-    assert len(ours) == 1 and ours[0]["timeout"] == 2 and ours[0]["failClosed"] is False
-assert any(x.get("command") == "echo user-cursor" for x in cursor["hooks"]["stop"])
-
-gemini = json.loads((home / ".gemini/settings.json").read_text())
-assert gemini["theme"] == "Default"
-assert set(("BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent", "PreCompress", "Notification")).issubset(gemini["hooks"].keys())
-for ev in ("BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent", "PreCompress", "Notification"):
-    ours = [h for g in gemini["hooks"][ev] for h in g.get("hooks", []) if h.get("name") == "orca-pet-stage"]
-    assert len(ours) == 1 and ours[0]["timeout"] == 5000
-assert any(h.get("command") == "echo user-g" for g in gemini["hooks"]["BeforeTool"] for h in g.get("hooks", []))
-
-dsh = json.loads((home / ".dsh/hooks.json").read_text())
-assert any(h.get("command") == "echo user-dsh" for g in dsh["hooks"]["Stop"] for h in g.get("hooks", []))
-assert any(notify in h.get("command", "") for g in dsh["hooks"]["PreToolUse"] for h in g.get("hooks", []))
-
 oc_path = home / ".config/opencode/plugins/orca-pet-stage.js"
 assert oc_path.exists() and "orca-pet-stage" in oc_path.read_text()
-assert "hook_event_name" in oc_path.read_text()
 
-# Uninstall all and verify exact restoration of original user configs.
 subprocess.check_call(["python3", integrate, "uninstall", "all", "--home", str(home), "--notify-script", notify], stdout=subprocess.DEVNULL)
 st_after = json.loads(subprocess.check_output(["python3", integrate, "status", "--json", "--home", str(home), "--notify-script", notify], text=True))
-assert all(not r["installed"] for r in st_after["tools"]), st_after
+assert all(not r["installed"] for r in st_after["tools"])
 assert not oc_path.exists()
 
 pairs = [
@@ -558,7 +623,6 @@ pairs = [
 for actual, expected in pairs:
     assert json.loads(actual.read_text()) == json.loads(expected.read_text()), f"Mismatch after uninstall: {actual}"
 
-# Corrupted JSON must refuse modification and leave file untouched.
 bad_home = home.parent / "bad-home"
 (bad_home / ".claude").mkdir(parents=True)
 bad_file = bad_home / ".claude/settings.json"

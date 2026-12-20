@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import type { StageConfigPatch, StagePanelSnapshot } from './protocol'
+import type { StagePanelSnapshot } from './protocol'
 
 let view: TestPanel | undefined
 afterEach(() => view?.unmount())
@@ -9,288 +9,166 @@ function createSnapshot(partial?: Partial<StagePanelSnapshot>): StagePanelSnapsh
   return {
     stageOnline: true,
     errorKind: null,
-    visible: true,
-    visibilityReason: 'ok',
-    enabled: true,
-    dutyBot: null,
-    spriteScale: 1.0,
-    bubbleDurationSec: 7.0,
+    runtimeState: 'running',
     language: 'en',
-    trackAllWorkspaces: false,
-    showDiscoveredBots: false,
-    appearanceScope: 'all',
-    hostMode: 'hosts',
-    activeHost: 'orca',
-    activeHostName: 'Orca',
-    dockEdge: 'auto',
-    resolvedDockMode: 'bottom-right',
-    engagedWindowSec: 600,
-    maxConcurrentPets: 3,
-    edgePeekEnabled: true,
-    hideInFullscreen: true,
-    optionPassthroughEnabled: true,
-    askingSoundEnabled: true,
-    doneSoundEnabled: false,
-    interactionEffectsEnabled: true,
-    fullscreenHidden: false,
-    optionPassthrough: false,
-    activeInteractions: [],
-    discoveredPetsCount: 2,
-    usingProceduralFallback: false,
-    ttsConfigured: false,
-    ttsOnline: false,
-    ttsSpeakConfigured: false,
-    ttsSpeakEnabled: true,
-    focusedBot: 'atlas',
-    activeCount: 1,
-    hiddenBots: ['nova'],
-    activeBots: [
-      {
-        bot: 'atlas',
-        displayName: 'Atlas',
-        accentColor: '#6C9BD2',
-        petPackId: 'fox-pixel',
-        phase: 'roaming',
-        animation: 'idle',
-        anchored: true,
-        simulated: false,
-        bubbleText: null,
-        bubbleKind: null,
-        bubbleFromTTS: false
-      }
-    ],
-    discoveredBots: [
-      {
-        id: 'atlas',
-        displayName: 'Atlas',
-        accentColor: '#6C9BD2',
-        explicitPetId: null,
-        assignedPetId: 'fox-pixel',
-        assignedPetName: 'Pixel Fox',
-        isProcedural: false,
-        hidden: false,
-        anchored: true
-      },
-      {
-        id: 'nova',
-        displayName: 'Nova',
-        accentColor: '#D99B52',
-        explicitPetId: 'owl-coder',
-        assignedPetId: 'owl-coder',
-        assignedPetName: 'Owl Coder',
-        isProcedural: false,
-        hidden: true,
-        anchored: false
-      }
-    ],
-    discoveredPets: [
-      { id: 'fox-pixel', displayName: 'Pixel Fox', directoryName: 'fox-pixel.codex-pet' },
-      { id: 'owl-coder', displayName: 'Owl Coder', directoryName: 'owl-coder.codex-pet' }
-    ],
+    connectedHarnessCount: 3,
+    totalActiveSessions: 2,
+    hasAnyAsking: false,
+    orcaSplitNamedBots: true,
+    orcaConnectionState: 'connected',
     ...partial
   }
 }
 
-test('renders minimalist settings panel without debug clutter and wires demo, reload, reset, unpin, show, and advanced', async () => {
+test('renders single minimal status card without removed engineering controls and wires openSettings + Orca split switch', async () => {
   let state = createSnapshot()
-  const triggered: string[] = []
+  const calls: Array<string> = []
 
   const host = mockHost({
     requests: {
       'stage.status': () => state,
-      'stage.reload': () => {
-        triggered.push('stage.reload')
-        return { ok: true, message: 'Reloaded 2 bot(s), 2 skin(s)', snapshot: state }
+      'stage.openSettings': () => {
+        calls.push('stage.openSettings')
+        return { ok: true, message: '', snapshot: state }
       },
-      'stage.unpinBot': ({ botId }) => {
-        triggered.push(`stage.unpinBot:${botId}`)
-        state = createSnapshot({
-          activeBots: state.activeBots.map((b) => (b.bot === botId ? { ...b, anchored: false } : b)),
-          discoveredBots: state.discoveredBots.map((b) => (b.id === botId ? { ...b, anchored: false } : b))
-        })
-        return { ok: true, message: `Unpinned ${botId}`, snapshot: state }
-      },
-      'stage.unhideBot': ({ botId }) => {
-        triggered.push(`stage.unhideBot:${botId}`)
-        state = createSnapshot({
-          hiddenBots: state.hiddenBots.filter((id) => id !== botId),
-          discoveredBots: state.discoveredBots.map((b) => (b.id === botId ? { ...b, hidden: false } : b))
-        })
-        return { ok: true, message: `Shown ${botId}`, snapshot: state }
-      },
-      'stage.resetPositions': () => {
-        triggered.push('stage.resetPositions')
-        return { ok: true, message: 'Reset to safe dock position', snapshot: state }
-      },
-      'stage.demo': () => {
-        triggered.push('stage.demo')
-        state = createSnapshot({ activeCount: 3 })
-        return { ok: true, message: 'Demo started', snapshot: state }
+      'stage.setOrcaPresentation': ({ orcaSplitNamedBots }) => {
+        calls.push(`stage.setOrcaPresentation:${String(orcaSplitNamedBots)}`)
+        state = createSnapshot({ orcaSplitNamedBots })
+        return { ok: true, message: '', snapshot: state }
       }
     }
   })
 
   view = await mount(panel, { host })
 
-  // Minimalist top bar & settings
-  assert.ok(view.find({ text: '● Running' }))
-  assert.ok(view.find({ label: 'Enabled' }))
-  assert.ok(view.find({ text: 'Demo' }))
-  assert.ok(view.find({ label: 'Refresh' }))
-  assert.ok(view.find({ label: 'Host Mode' }))
-  assert.ok(view.find({ label: 'Dock' }))
-  assert.ok(view.find({ label: 'Trigger' }))
-  assert.ok(view.find({ label: 'Click Voice' }))
-  assert.ok(view.find({ label: 'Keep All' }))
-  assert.ok(view.find({ text: 'Skins' }))
-  assert.ok(view.find({ label: 'Atlas' }))
-  assert.ok(view.find({ text: 'Unpin' }))
-  assert.ok(view.find({ text: 'Show' }))
+  assert.ok(view.find({ type: 'Card', label: 'AI Pet Stage' }))
+  assert.ok(view.find({ text: 'Running' }))
+  assert.ok(view.find({ text: '3 connected · 2 active sessions' }))
+  assert.ok(view.find({ label: 'Split Orca bots' }))
+  assert.ok(view.find({ text: 'Off merges named Orca bots into one pet.' }))
+  assert.ok(view.find({ text: 'Open Pet Settings' }))
 
-  // Clutter & removed features must NOT appear
-  assert.equal(view.find({ label: 'Privacy demo mode' }), null)
-  assert.equal(view.find({ text: /Active Pets/ }), null)
-  assert.equal(view.find({ text: 'Clear Bubbles' }), null)
-  assert.equal(view.find({ text: /Click to interact/ }), null)
-  assert.equal(view.find({ text: /2 \.codex-pet/ }), null)
-  assert.equal(view.find({ label: 'Code Workspaces' }), null)
-  assert.equal(view.find({ label: 'Sound' }), null)
-  assert.equal(view.find({ label: 'Edge Peek' }), null)
-  assert.equal(view.find({ label: 'Collab' }), null)
-  assert.equal(view.find({ label: 'Fullscreen Hide' }), null)
-  assert.equal(view.find({ label: 'Option Click-Through' }), null)
+  // All removed v0.4.0 general management & engineering controls must NOT exist.
+  for (const label of [
+    'Enabled',
+    'Host Mode',
+    'Dock',
+    'Trigger',
+    'Click Voice',
+    'Keep All',
+    'Sound',
+    'Edge Peek',
+    'Collab',
+    'Fullscreen Hide',
+    'Option Click-Through',
+    'Code Workspaces',
+    'Refresh'
+  ]) {
+    assert.equal(view.find({ label }), null, `unexpected control label: ${label}`)
+  }
+  for (const text of ['Demo', 'Reset Positions', 'Advanced', 'Skins', 'Unpin', 'Show']) {
+    assert.equal(view.find({ text }), null, `unexpected control text: ${text}`)
+  }
 
-  // Advanced disclosure reveals Code Workspaces and v0.4.0 short switches cleanly
-  await view.press({ text: 'Advanced' })
-  assert.ok(view.find({ label: 'Sound' }))
-  assert.ok(view.find({ label: 'Edge Peek' }))
-  assert.ok(view.find({ label: 'Collab' }))
-  assert.ok(view.find({ label: 'Fullscreen Hide' }))
-  assert.ok(view.find({ label: 'Option Click-Through' }))
-  assert.ok(view.find({ label: 'Code Workspaces' }))
+  await view.toggle({ label: 'Split Orca bots' })
+  assert.equal(view.valueOf({ label: 'Split Orca bots' }), false)
+  await view.press({ text: 'Open Pet Settings' })
 
-  // Actions wire directly to RPC handlers and stay quiet on success
-  await view.press({ text: 'Reset Positions' })
-  await view.press({ text: 'Unpin' })
-  await view.press({ text: 'Show' })
-  await view.press({ text: 'Demo' })
-  await view.press({ label: 'Refresh' })
+  assert.deepEqual(calls, ['stage.setOrcaPresentation:false', 'stage.openSettings'])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
 
-  assert.deepEqual(triggered, [
-    'stage.resetPositions',
-    'stage.unpinBot:atlas',
-    'stage.unhideBot:nova',
-    'stage.demo',
-    'stage.reload'
-  ])
+test('keeps paused stage interactive and displays Chinese status card accurately', async () => {
+  const state = createSnapshot({
+    runtimeState: 'paused',
+    language: 'zh',
+    connectedHarnessCount: 2,
+    totalActiveSessions: 1,
+    orcaSplitNamedBots: false
+  })
 
-  // Quiet success: no lingering toast text after successful actions
-  assert.equal(view.find({ text: /Reloaded 2 bot/ }), null)
-  assert.equal(view.find({ text: 'Demo started' }), null)
+  const host = mockHost({
+    requests: {
+      'stage.status': () => state
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: '已暂停' }))
+  assert.ok(view.find({ text: '已连接 2 · 活跃会话 1' }))
+  assert.equal(view.find({ label: '分开显示 Orca Bot' })?.props.disabled, false)
+  assert.equal(view.find({ text: '打开宠物设置' })?.props.disabled, false)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })
 
-test('shows concise offline hint, disables Trigger when Keep All is on, and disables Reset Positions when clean', async () => {
-  const offlineSnap = createSnapshot({
-    stageOnline: false,
-    errorKind: 'unreachable',
-    visible: false,
-    activeCount: 0,
-    activeBots: [],
-    hiddenBots: [],
-    discoveredBots: []
-  })
-
-  const host = mockHost({
-    requests: {
-      'stage.status': () => offlineSnap
-    }
-  })
-
-  view = await mount(panel, { host })
-  assert.ok(view.find({ text: '○ Offline' }))
-  assert.ok(view.find({ text: /Start OrcaPetStage/ }))
-  assert.equal(view.find({ text: 'Skins' }), null)
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
-  assert.deepEqual(view.refusals, [])
-  view.unmount()
-
-  const cleanKeepAllSnap = createSnapshot({
-    showDiscoveredBots: true,
-    hiddenBots: [],
-    activeBots: [],
-    discoveredBots: [
-      {
-        id: 'atlas',
-        displayName: 'Atlas',
-        accentColor: '#6C9BD2',
-        explicitPetId: null,
-        assignedPetId: 'fox-pixel',
-        assignedPetName: 'Pixel Fox',
-        isProcedural: false,
-        hidden: false,
-        anchored: false
-      }
-    ]
-  })
-  const cleanHost = mockHost({
-    requests: {
-      'stage.status': () => cleanKeepAllSnap
-    }
-  })
-  view = await mount(panel, { host: cleanHost })
-  const triggerSelect = view.find({ label: 'Trigger' })
-  assert.equal(triggerSelect?.props.disabled, true)
-  const resetBtn = view.find({ text: 'Reset Positions' })
-  assert.equal(resetBtn?.props.disabled, true)
-  assert.equal(view.find({ text: 'Unpin' }), null)
-  assert.equal(view.find({ text: 'Show' }), null)
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
-  assert.deepEqual(view.refusals, [])
-})
-
-test('wires Advanced v0.4.0 switches to stage.setConfig with concise labels', async () => {
+test('persists offline, auth, port conflict, and action errors until recovery', async () => {
   let state = createSnapshot()
-  const patches: StageConfigPatch[] = []
+  let openShouldFail = true
 
   const host = mockHost({
     requests: {
       'stage.status': () => state,
-      'stage.setConfig': (patch) => {
-        patches.push(patch)
-        state = createSnapshot({ ...state, ...patch })
-        return { ok: true, message: 'Updated', snapshot: state }
+      'stage.openSettings': () => {
+        if (openShouldFail) {
+          return { ok: false, message: 'Settings window unavailable.', snapshot: state }
+        }
+        return { ok: true, message: '', snapshot: state }
       }
     }
   })
 
   view = await mount(panel, { host })
-  await view.press({ text: 'Advanced' })
+  await view.press({ text: 'Open Pet Settings' })
+  assert.ok(view.find({ text: 'Settings window unavailable.' }))
 
-  await view.toggle({ label: 'Sound' })
-  await view.toggle({ label: 'Edge Peek' })
-  await view.toggle({ label: 'Collab' })
-  await view.toggle({ label: 'Fullscreen Hide' })
-  await view.toggle({ label: 'Option Click-Through' })
+  // Online state.changed poll does NOT erase the persistent action error.
+  await view.post('state.changed', createSnapshot({ totalActiveSessions: 3 }))
+  assert.ok(view.find({ text: 'Settings window unavailable.' }))
 
-  assert.deepEqual(patches, [
-    { askingSoundEnabled: false },
-    { edgePeekEnabled: false },
-    { interactionEffectsEnabled: false },
-    { hideInFullscreen: false },
-    { optionPassthroughEnabled: false }
-  ])
+  // Confirm no auto-dismiss timer clears the error.
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.ok(view.find({ text: 'Settings window unavailable.' }))
 
-  assert.equal(view.valueOf({ label: 'Sound' }), false)
-  assert.equal(view.valueOf({ label: 'Edge Peek' }), false)
-  assert.equal(view.valueOf({ label: 'Collab' }), false)
-  assert.equal(view.valueOf({ label: 'Fullscreen Hide' }), false)
-  assert.equal(view.valueOf({ label: 'Option Click-Through' }), false)
+  // Successful retry clears the error.
+  openShouldFail = false
+  await view.press({ text: 'Open Pet Settings' })
+  assert.equal(view.find({ text: 'Settings window unavailable.' }), null)
+
+  // Distinct persistent diagnostics for auth_failed, port_conflict, incompatible, and unreachable.
+  state = createSnapshot({ stageOnline: false, errorKind: 'auth_failed', orcaConnectionState: 'error' })
+  await view.post('state.changed', state)
+  assert.ok(view.find({ text: 'Auth Failed' }))
+  assert.ok(view.find({ text: /Restart AI Pet Stage/ }))
+  assert.equal(view.find({ text: 'Open Pet Settings' })?.props.disabled, true)
+  assert.equal(view.find({ label: 'Split Orca bots' })?.props.disabled, true)
+
+  state = createSnapshot({ stageOnline: false, errorKind: 'port_conflict' })
+  await view.post('state.changed', state)
+  assert.ok(view.find({ text: 'Port Conflict' }))
+  assert.ok(view.find({ text: /occupied by another service/ }))
+
+  state = createSnapshot({ stageOnline: false, errorKind: 'incompatible' })
+  await view.post('state.changed', state)
+  assert.ok(view.find({ text: 'Incompatible' }))
+  assert.ok(view.find({ text: /Update AI Pet Stage/ }))
+
+  state = createSnapshot({ stageOnline: false, errorKind: 'unreachable' })
+  await view.post('state.changed', state)
+  assert.ok(view.find({ text: 'Offline' }))
+  assert.ok(view.find({ text: /AI Pet Stage is not running/ }))
+
+  // Recovery clears offline state and restores controls.
+  state = createSnapshot({ stageOnline: true, errorKind: null })
+  await view.post('state.changed', state)
+  assert.ok(view.find({ text: 'Running' }))
+  assert.equal(view.find({ text: /not running/ }), null)
+  assert.equal(view.find({ text: 'Open Pet Settings' })?.props.disabled, false)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

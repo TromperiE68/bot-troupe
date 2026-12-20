@@ -43,10 +43,14 @@ const INTERACTION_KIND_MAP = new Map<string, BotInteractionKind>([
   ['collab', 'collab']
 ])
 
+const UNSAFE_CONTROL_OR_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
 const SECRET_ASSIGNMENT_RE =
   /\b[a-z0-9_]*(?:token|api[_-]?key|apikey|secret|password|passwd|auth(?:orization)?|cookie|bearer)[a-z0-9_]*\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)/gi
 const SECRET_VALUE_RE =
   /(?:-----BEGIN [A-Z0-9 ]+-----|\bBearer\s+[A-Za-z0-9._~+/=-]+|\bBasic\s+\S+|\bAIza[0-9A-Za-z_-]{35}\b|\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|glpat)[-_][A-Za-z0-9_-]{12,}|\bAKIA[0-9A-Z]{16}\b|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9+/=_-]{40,}\b)/g
+const FILESYSTEM_PATH_RE =
+  /(?:(?:^|(?<=[\s=:"'(\[]))~\/[^\s"'`,;)]+|(?:^|(?<=[\s=:"'(\[]))[A-Za-z]:\\[^\s"'`,;)]+|(?:^|(?<=[\s=:"'(\[]))\/(?:Users|home|private|var|tmp|opt|etc|Volumes)\/[^\s"'`,;)]+|(?:^|(?<=[\s=:"'(\[]))\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)/g
 
 const SHELL_OPERATORS = new Set([';', '&&', '||', '|', '&', '\n'])
 const IGNORED_VALUE_FLAGS = new Set([
@@ -55,7 +59,15 @@ const IGNORED_VALUE_FLAGS = new Set([
   '--note',
   '--note-file',
   '--question',
+  '--question-file',
   '--spec',
+  '--spec-file',
+  '--prompt',
+  '--prompt-file',
+  '--message',
+  '--message-file',
+  '--cwd',
+  '--dir',
   '--task-id',
   '--dispatch-id',
   '--item',
@@ -109,15 +121,21 @@ export function sanitizeInteractionSummary(
   if (!raw) return undefined
   let cleaned = raw
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(UNSAFE_CONTROL_OR_BIDI_RE, '')
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleaned) return undefined
 
   cleaned = cleaned.replace(SECRET_ASSIGNMENT_RE, '[redacted]')
   cleaned = cleaned.replace(SECRET_VALUE_RE, '[redacted]')
+  cleaned = cleaned.replace(FILESYSTEM_PATH_RE, '[path]')
   cleaned = cleaned.replace(/\s+/g, ' ').trim()
-  if (!cleaned || cleaned === '[redacted]') return undefined
+  if (!cleaned) return undefined
+
+  const withoutPlaceholders = cleaned
+    .replace(/\[(?:redacted|path)\]/g, '')
+    .replace(/[\s:;,.!?()[\]{}"'`\-_/\\]+/g, '')
+  if (!withoutPlaceholders) return undefined
 
   const codePoints = Array.from(cleaned)
   if (codePoints.length <= maxLen) return cleaned

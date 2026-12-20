@@ -3,17 +3,73 @@ import CoreGraphics
 import Foundation
 import OrcaPetStageCore
 
+/// Thin adapter delegating Settings' `LaunchAtLoginControlling` to `AppDelegate.loginController`
+/// so the app has exactly one runtime `SMAppService.mainApp` control source.
+private final class AppDelegateLoginControllerAdapter: LaunchAtLoginControlling {
+    private weak var loginController: LoginController?
+    private let languageProvider: () -> StageLanguage
+
+    init(loginController: LoginController, languageProvider: @escaping () -> StageLanguage) {
+        self.loginController = loginController
+        self.languageProvider = languageProvider
+    }
+
+    var currentState: LaunchAtLoginState {
+        guard let loginController else { return .error }
+        return Self.map(snapshot: loginController.refresh())
+    }
+
+    func setEnabled(_ enabled: Bool) -> (state: LaunchAtLoginState, errorMessage: String?) {
+        guard let loginController else { return (.error, nil) }
+        let result = loginController.setEnabled(enabled)
+        let mapped = Self.map(snapshot: result.snapshot)
+        if mapped == .managedByLaunchAgent {
+            return (.managedByLaunchAgent, nil)
+        }
+        let errorText = result.snapshot.lastError?.localizedMessage(language: languageProvider())
+        return (mapped, errorText)
+    }
+
+    private static func map(snapshot: LoginItemSnapshot) -> LaunchAtLoginState {
+        // Keep `.enabled` interactive when LaunchAgent + SMAppService are both active so the user can disable the duplicate login item.
+        if (snapshot.isManagedByLaunchAgent || snapshot.lastError == .managedByLaunchAgent) && !snapshot.canToggle {
+            return .managedByLaunchAgent
+        }
+        switch snapshot.status {
+        case .enabled: return .enabled
+        case .notRegistered: return .disabled
+        case .requiresApproval: return .requiresApproval
+        case .notFound: return .notFound
+        case .unknown: return .error
+        }
+    }
+}
+
+private final class WeakStageControllerRef: @unchecked Sendable {
+    weak var value: StageController?
+
+    init(_ value: StageController) {
+        self.value = value
+    }
+}
+
 final class StageController: PetSpriteViewDelegate {
-    static let versionString = "0.4.0"
+    static let versionString = "0.5.0"
+    private static let orcaSplitStorageKey = "orca_split_named_bots"
 
     let startedAt: Double = Date().timeIntervalSince1970
     let port: UInt16
 
+    private let isIsolatedMode: Bool
     private let configStore: ConfigStore
     private let stateStore: PetStateStore
     private let authTokenManager: AuthTokenManager
+    private let hookInstaller: HookInstaller
+    private let trustStore: LocalTTSCommandTrustStore
+    private let liveTrustValidator: @Sendable (String) -> Bool
     private let botRegistry: BotRegistry
     private let petResolver: PetResolver
+    private let sessionStore: SessionStore
     private let stateMachine: StageStateMachine
     private let windowTracker: OrcaWindowTracker
     private let ttsClient: TTSClient
@@ -21,9 +77,30 @@ final class StageController: PetSpriteViewDelegate {
     private let alertSoundPlayer: AlertSoundPlayer
     private let interactionOverlay: InteractionOverlayPanel
     private let httpServer: LocalHTTPServer
+    private var routeDispatcher: StageRouteDispatcher?
+
+    private var statusMenu: StatusMenuController?
+    private var ownsStatusMenu: Bool = false
+    private var settingsModel: SettingsModel?
+    private var settingsWindowController: SettingsWindowController?
+    private var hookObserverToken: UUID?
+    private var wakeObserver: NSObjectProtocol?
+
+    private var persistedStateMirror: PersistedStageState
+    private var latestSnapshot: Snapshot
+    private var latestDisplayDecision: StageDisplayDecision?
+    private var detectedHarnesses: Set<HarnessID> = []
+    private var detectedUnconnectedHarnesses: [HarnessID] = []
+    private var lastConfigError: String?
+    private var lastTokenHealth: TokenHealth
+    private var orcaSplitNamedBots: Bool
+    private var isRefreshingProjection: Bool = false
+    private var snapshotRefreshScheduled: Bool = false
+    private var isStarted: Bool = false
 
     private var petWindows: [String: PetWindowPair] = [:]
     private var renderTimer: DispatchSourceTimer?
+    private var pauseExpiryTimer: DispatchSourceTimer?
     private var optionPassthroughTimer: DispatchSourceTimer?
     private var crosspetTimer: DispatchSourceTimer?
     private var currentRenderIntervalMs: Int = 110
@@ -37,36 +114,105 @@ final class StageController: PetSpriteViewDelegate {
     private var isMenuOpen: Bool = false
     private var smoothedPeekOffsetByBot: [String: Double] = [:]
     private var lastCrosspetSignatureByBot: [String: String] = [:]
+    private var transientFocusNotices: [String: (text: String, expiresAt: Double)] = [:]
 
     init() {
-        let envPort = ProcessInfo.processInfo.environment["ORCA_PET_STAGE_PORT"].flatMap { UInt16($0) }
-        self.port = envPort ?? 19882
+        let env = ProcessInfo.processInfo.environment
+        self.isIsolatedMode = (env["ORCA_PET_STAGE_ISOLATED"] == "1")
+        let envPort = env["ORCA_PET_STAGE_PORT"].flatMap { UInt16($0) }
+        self.port = envPort ?? StageProtocol.defaultPort
 
-        // Harden log file permissions if already created by LaunchAgent
-        let logURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/orca-pet-stage.log")
-        FilePermissions.hardenExistingFile(logURL)
+        if !isIsolatedMode {
+            let logURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/orca-pet-stage.log")
+            FilePermissions.hardenExistingFile(logURL)
+        }
 
+        // First-launch resource deployment & helper health verification (never toggles runtime login items).
+        do {
+            let resourceCfg = try ResourceInstallerConfig.fromEnvironment(env, bundle: .main)
+            let resourceInstaller = ResourceInstaller(config: resourceCfg)
+            let report = try resourceInstaller.ensureResourcesAndReport(
+                migrateLegacyAgent: true,
+                enableLoginItem: nil
+            )
+            fputs("[OrcaPetStage] Resource deployment outcome: \(report.outcome.rawValue)\n", stderr)
+            let health = resourceInstaller.verifyCoLocatedHelperHealth()
+            if !health.ok {
+                fputs("[OrcaPetStage] Helper health warnings: \(health.issues.joined(separator: "; "))\n", stderr)
+            }
+        } catch {
+            fputs("[OrcaPetStage] Resource installer skipped: \(error)\n", stderr)
+        }
+
+        // Dual-store v1 -> v2 migration before constructing SessionStore or StageStateMachine.
         self.configStore = ConfigStore()
         self.stateStore = PetStateStore()
+        let configMigration = configStore.loadAndMigrateIfNeeded()
+        let stateMigration = stateStore.loadAndMigrateIfNeeded()
+        let initialConfig = configMigration.config
+        self.persistedStateMirror = EntityKeyBridge.sanitizePersistedState(stateMigration.state)
+        self.lastConfigError = Self.statusErrorMessage(configMigration.status)
+            ?? Self.statusErrorMessage(stateMigration.status)
+
+        self.orcaSplitNamedBots = Self.extractOrcaSplitNamedBots(from: initialConfig)
+
         self.authTokenManager = AuthTokenManager()
         let authToken = authTokenManager.loadOrCreateToken()
+        self.lastTokenHealth = authTokenManager.tokenHealth()
 
-        let initialConfig = configStore.load()
+        self.hookInstaller = HookInstaller(config: HookInstallerConfig())
+        self.trustStore = LocalTTSCommandTrustStore()
+        self.liveTrustValidator = TTSCommandAuthorization.makeLiveTrustValidator(
+            configStore: configStore,
+            trustStore: trustStore
+        )
 
         self.botRegistry = BotRegistry()
-        let searchDirs = PetAssetLoader.defaultSearchDirectories(config: initialConfig)
-        let discovery = PetAssetLoader.discoverAll(in: searchDirs)
+        let discovery = PetAssetLoader.discoverForStage(config: initialConfig, bundle: .main)
         self.petResolver = PetResolver(discovery: discovery)
 
         let discoveredBotsCount = botRegistry.discoveredProfiles(config: initialConfig).count
-        fputs("[OrcaPetStage] Discovered \(discoveredBotsCount) bot(s) and \(discovery.loadedCount) .codex-pet pack(s)\n", stderr)
+        fputs("[OrcaPetStage] Discovered \(discoveredBotsCount) bot(s) and \(discovery.loadedCount) pet pack(s)\n", stderr)
         if !discovery.errors.isEmpty {
             fputs("[OrcaPetStage] Pet load warnings: \(discovery.errors)\n", stderr)
         }
 
-        let registryRef = botRegistry
-        let resolverRef = petResolver
+        let initialNowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let placeholderDiagnostics = DiagnosticsSummary(
+            port: port,
+            tokenHealth: lastTokenHealth,
+            uptimeSec: 0.0,
+            configPathDisplay: PathRedactor.redact(configStore.fileURL.path),
+            petAssetsCount: discovery.loadedCount,
+            usingProceduralFallback: discovery.loadedCount == 0,
+            lastConfigError: lastConfigError
+        )
+        let initialNow = Date().timeIntervalSince1970
+        let initialRuntime = Self.runtimeState(for: initialConfig, now: initialNow)
+        let initialVisibilityReason: String = {
+            switch initialRuntime {
+            case .paused: return "paused"
+            case .disabled: return "disabled"
+            case .running: return "starting"
+            }
+        }()
+        self.latestSnapshot = Snapshot(
+            generatedAtMs: initialNowMs,
+            runtimeState: initialRuntime,
+            pausedUntilMs: Self.pausedUntilMs(for: initialConfig),
+            visible: false,
+            visibilityReason: initialVisibilityReason,
+            language: initialConfig.language,
+            harnesses: [],
+            orcaSplitNamedBots: orcaSplitNamedBots,
+            diagnostics: placeholderDiagnostics
+        )
+
+        self.sessionStore = SessionStore(
+            initialOrcaSplitNamedBots: orcaSplitNamedBots,
+            callbackQueue: .main
+        )
         self.stateMachine = StageStateMachine(
             config: initialConfig,
             stageWidth: 1280.0,
@@ -79,80 +225,205 @@ final class StageController: PetSpriteViewDelegate {
             statusURLString: initialConfig.effectiveTTSStatusURL(),
             allowNonLoopback: initialConfig.allowNonLoopbackTts
         )
+        // Always bind TTSSpeaker to dynamic revision-bound trustValidator; never rely on static booleans.
         self.ttsSpeaker = TTSSpeaker(
             speakURLString: initialConfig.effectiveTTSSpeakURL(),
-            speakCommand: initialConfig.effectiveTTSSpeakCommand(),
-            allowNonLoopback: initialConfig.allowNonLoopbackTts
+            speakCommand: initialConfig.ttsSpeakCommand,
+            allowNonLoopback: initialConfig.allowNonLoopbackTts,
+            voiceMode: initialConfig.effectiveVoiceMode,
+            commandConfirmedByUser: false,
+            trustValidator: liveTrustValidator
         )
         self.alertSoundPlayer = AlertSoundPlayer()
         self.interactionOverlay = InteractionOverlayPanel()
         self.httpServer = LocalHTTPServer(port: port, authToken: authToken)
 
         let smRef = stateMachine
+        let registryRef = botRegistry
+        let resolverRef = petResolver
         self.stateMachine.setFrameDurationsProvider { [weak smRef] botId, anim in
             let cfg = smRef?.config ?? initialConfig
             let profile = registryRef.profile(for: botId, config: cfg)
             let pack = resolverRef.resolvePack(for: profile, config: cfg)
-            let extKey = smRef?.bots[botId]?.activity?.rawValue
+            let extKey = smRef?.preferredExtendedKey(for: botId)
             return pack.durations(for: anim, preferredExtendedKey: extKey)
         }
     }
 
     func start() {
-        windowTracker.onDecision = { [weak self] decision, screenFrames in
-            self?.applyWindowDecision(decision, screenFrames: screenFrames)
-        }
+        guard !isStarted else { return }
+        isStarted = true
 
-        ttsClient.onStatus = { [weak self] payload in
-            guard let self else { return }
-            let now = Date().timeIntervalSince1970
-            if let payload {
-                self.stateMachine.handleTTSStatus(payload, now: now)
+        let now = Date().timeIntervalSince1970
+
+        // 1. Register HookInstaller observer and recover connection generations in SessionStore BEFORE opening HTTP.
+        let weakControllerRef = WeakStageControllerRef(self)
+        hookObserverToken = hookInstaller.addConnectionObserver { event in
+            if Thread.isMainThread {
+                weakControllerRef.value?.handleHookConnectionEvent(event)
             } else {
-                self.stateMachine.handleTTSOffline(now: now)
-            }
-            self.syncRuntimeState()
-            if self.isStageVisible {
-                self.syncAllPetWindows(now: now)
+                DispatchQueue.main.async {
+                    weakControllerRef.value?.handleHookConnectionEvent(event)
+                }
             }
         }
+        recoverExistingHookConnections()
 
-        httpServer.requestHandler = { [weak self] req, reply in
-            guard let self else {
+        // 2. Wire shared pure HTTP route dispatcher (zero legacy /config write, /simulate, /reload, or /pet/action).
+        let dispatcher = StageRouteDispatcher(
+            port: port,
+            authToken: authTokenManager.loadValidToken() ?? httpServer.authToken,
+            version: Self.versionString,
+            sessionStore: sessionStore,
+            snapshotContextProvider: { [weak self] in
+                guard let self else { return .default }
+                return self.buildSnapshotContext(now: Date().timeIntervalSince1970)
+            },
+            onVerifiedHandshake: { [weak self] harness, connectionId, occurredAtMs in
+                guard let self else { return }
+                _ = self.hookInstaller.recordVerifiedHandshake(
+                    harness: harness,
+                    connectionId: connectionId,
+                    eventOccurredAtMs: occurredAtMs
+                )
+            },
+            onOpenSettings: { [weak self] in
+                guard let self else { return false }
+                if let appDelegate = NSApp?.delegate as? AppDelegate {
+                    appDelegate.lifecycle.handleOpenSettings(tab: .pets, focusHarness: nil)
+                } else {
+                    self.presentSettingsWindow(tab: .pets, focusHarness: nil)
+                }
+                return true
+            },
+            onSetOrcaPresentation: { [weak self] split in
+                guard let self else {
+                    return .failure(HTTPErrorDetail(statusCode: 503, statusText: "Service Unavailable", code: "shutting_down"))
+                }
+                return self.applyOrcaPresentation(split: split, now: Date().timeIntervalSince1970)
+            },
+            onSnapshotUpdated: { [weak self] _, eventNow in
+                self?.syncFromSessionStore(emitSoundAlerts: true, now: eventNow)
+            },
+            nowProvider: { Date().timeIntervalSince1970 },
+            allowInteractionsProvider: { [weak self] in
+                self?.stateMachine.config.interactionEffectsEnabled ?? true
+            }
+        )
+        self.routeDispatcher = dispatcher
+
+        httpServer.requestHandler = { [weak dispatcher] req, reply in
+            guard let dispatcher else {
                 reply(.error("shutting_down", statusCode: 503, statusText: "Service Unavailable"))
                 return
             }
-            reply(self.handleHTTPRequest(req))
+            reply(.from(dispatcher.handle(req)))
         }
 
+        // 3. Wire window tracker & system wake observer.
+        windowTracker.onDisplayDecision = { [weak self] decision, screenFrames in
+            self?.applyDisplayDecision(decision, screenFrames: screenFrames)
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+
+        // 4. Wire TTS status polling (overlay only; never overrides asking or runs commands).
+        ttsClient.onStatus = { [weak self] payload in
+            guard let self else { return }
+            let t = Date().timeIntervalSince1970
+            if let payload {
+                self.stateMachine.handleTTSStatus(payload, now: t)
+            } else {
+                self.stateMachine.handleTTSOffline(now: t)
+            }
+            self.syncRuntimeState(now: t)
+            if self.isStageVisible {
+                self.syncAllPetWindows(now: t)
+            }
+        }
+
+        // 5. Wire native Settings window & single SMAppService controller from AppDelegate.
+        initializeSettingsUI()
+
+        // 6. Start hot file watchers (debounced, excludes self-writes, never overwrites corrupt/future versions).
+        startFileWatchers()
+
+        // 7. Initial snapshot projection & periodic 1 Hz SessionStore sweep.
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+        sessionStore.startPeriodicSweep(intervalSec: 1.0) { [weak self] in
+            self?.buildSnapshotContext(now: Date().timeIntervalSince1970) ?? .default
+        }
+
+        // 8. Open loopback HTTP server only AFTER pending handshakes are registered.
         do {
             try httpServer.start()
         } catch {
             fputs("[OrcaPetStage] Failed to start HTTP server on 127.0.0.1:\(port): \(error)\n", stderr)
         }
 
-        windowTracker.updateInputs(
-            enabled: stateMachine.config.enabled,
-            hasActiveBots: !stateMachine.isIdle,
-            hostMode: stateMachine.config.hostMode,
+        // 9. Start trackers & optional pollers.
+        windowTracker.updateSnapshot(
+            latestSnapshot,
+            displayMode: stateMachine.config.displayMode,
+            enabled: stateMachine.config.enabled || stateMachine.config.paused,
             customHostApps: stateMachine.config.customHostApps,
             hideInFullscreen: stateMachine.config.hideInFullscreen
         )
         windowTracker.start()
         ttsClient.start()
         syncCrossPetTimer()
-        syncRuntimeState()
+        syncPauseExpiryTimer(now: now)
+        syncRuntimeState(now: now)
+
+        // 10. Attach cleanly to AppDelegate's single StatusMenuController right after launch completes.
+        DispatchQueue.main.async { [weak self] in
+            self?.attachToStatusMenu()
+        }
     }
 
     func stop() {
+        isStarted = false
         stopRenderTimer()
+        stopPauseExpiryTimer()
         stopOptionPassthroughTimer()
         stopCrossPetTimer()
+        sessionStore.stopPeriodicSweep()
+        configStore.stopWatching()
+        stateStore.stopWatching()
+
+        if let token = hookObserverToken {
+            hookInstaller.removeConnectionObserver(token)
+            hookObserverToken = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+
         httpServer.stop()
+        routeDispatcher = nil
         ttsClient.stop()
         ttsSpeaker.stop()
         alertSoundPlayer.stop()
         windowTracker.stop()
+
+        runOnMainActor {
+            settingsWindowController?.hide()
+            settingsWindowController = nil
+            settingsModel = nil
+        }
+
+        if ownsStatusMenu {
+            statusMenu?.uninstall()
+        }
+        statusMenu = nil
+        ownsStatusMenu = false
+
         interactionOverlay.orderOut(nil)
         interactionOverlay.close()
         for pair in petWindows.values {
@@ -161,7 +432,884 @@ final class StageController: PetSpriteViewDelegate {
         petWindows.removeAll()
     }
 
-    // MARK: - Window & Adaptive Render Loop (60fps active, low-power idle, 0% CPU when hidden/empty)
+    // MARK: - Settings UI & Status Menu Integration
+
+    private func runOnMainActor<T>(_ body: @MainActor () -> T) -> T {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated(body)
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated(body)
+        }
+    }
+
+    private func initializeSettingsUI() {
+        let appDelegate = NSApp?.delegate as? AppDelegate
+        let loginAdapter: LaunchAtLoginControlling
+        if let delegate = appDelegate {
+            loginAdapter = AppDelegateLoginControllerAdapter(
+                loginController: delegate.loginController,
+                languageProvider: { [weak self] in self?.stateMachine.config.language ?? .en }
+            )
+        } else {
+            loginAdapter = NoOpLaunchAtLoginController()
+        }
+
+        appDelegate?.settingsPresenter = { [weak self] tab, focusHarness in
+            self?.presentSettingsWindow(tab: tab, focusHarness: focusHarness)
+        }
+        appDelegate?.settingsHider = { [weak self] in
+            self?.hideSettingsWindow()
+        }
+
+        runOnMainActor {
+            let deps = SettingsDependencies(
+                configStore: configStore,
+                hookInstaller: hookInstaller,
+                trustStore: trustStore,
+                petResolver: petResolver,
+                botRegistry: botRegistry,
+                launchAtLogin: loginAdapter,
+                snapshotProvider: { [weak self] in self?.latestSnapshot },
+                onConfigDidChange: { [weak self] updatedConfig, _ in
+                    self?.applyUpdatedConfigFromSettings(updatedConfig)
+                },
+                onIntegrationDidChange: { [weak self] _ in
+                    self?.refreshHookStatuses()
+                    self?.syncFromSessionStore(emitSoundAlerts: false, now: Date().timeIntervalSince1970)
+                },
+                onUninstallAllCompleted: { [weak self] _ in
+                    self?.refreshHookStatuses()
+                    self?.syncFromSessionStore(emitSoundAlerts: false, now: Date().timeIntervalSince1970)
+                },
+                onResumeStage: { [weak self] in
+                    self?.handleStageAction(.resume)
+                },
+                onSetOrcaSplitNamedBots: { [weak self] split in
+                    self?.handleStageAction(.setOrcaSplitNamedBots(split: split))
+                },
+                onFocusHost: { [weak self] target, _ in
+                    guard let self else { return }
+                    self.handleStageAction(.focusHost(target: target, binding: nil))
+                },
+                onResetAllState: { [weak self] in
+                    guard let self else { return .success(()) }
+                    return self.resetAllStageState()
+                }
+            )
+            let model = SettingsModel(dependencies: deps)
+            let windowController = SettingsWindowController(model: model)
+            windowController.onShouldClose = { [weak appDelegate] in
+                appDelegate?.lifecycle.handleSettingsWindowShouldClose() ?? true
+            }
+            self.settingsModel = model
+            self.settingsWindowController = windowController
+        }
+    }
+
+    private func attachToStatusMenu() {
+        guard isStarted else { return }
+        if let appDelegate = NSApp?.delegate as? AppDelegate, let existing = appDelegate.statusMenu {
+            self.statusMenu = existing
+            self.ownsStatusMenu = false
+            existing.onAction = { [weak self] action in
+                self?.handleStageAction(action)
+            }
+            existing.update(snapshot: latestSnapshot, options: buildMenuOptions(now: Date().timeIntervalSince1970))
+            return
+        }
+        guard statusMenu == nil else { return }
+        let menu = StatusMenuController()
+        menu.onAction = { [weak self] action in
+            self?.handleStageAction(action)
+        }
+        menu.install(initialSnapshot: latestSnapshot, options: buildMenuOptions(now: Date().timeIntervalSince1970))
+        self.statusMenu = menu
+        self.ownsStatusMenu = true
+    }
+
+    private func presentSettingsWindow(tab: SettingsTab, focusHarness: HarnessID?) {
+        runOnMainActor {
+            settingsModel?.updateSnapshot(latestSnapshot)
+            settingsWindowController?.show(tab: tab, focusHarness: focusHarness)
+        }
+    }
+
+    private func hideSettingsWindow() {
+        runOnMainActor {
+            settingsWindowController?.hide()
+        }
+    }
+
+    private func refreshMenuAndSettings(now: Double) {
+        let options = buildMenuOptions(now: now)
+        statusMenu?.update(snapshot: latestSnapshot, options: options)
+        let snap = latestSnapshot
+        runOnMainActor {
+            settingsModel?.updateSnapshot(snap)
+        }
+    }
+
+    // MARK: - Hook Recovery & Generation Lifecycle
+
+    private func recoverExistingHookConnections() {
+        let statuses = hookInstaller.detectAllStatuses()
+        updateDetectedSets(from: statuses)
+        for status in statuses {
+            switch status.connection.state {
+            case .pendingHandshake, .connected:
+                if let connId = status.connection.connectionId, !connId.isEmpty {
+                    _ = sessionStore.beginPendingHandshake(
+                        harness: status.harness,
+                        connectionId: connId,
+                        hookWrittenAtMs: status.connection.hookWrittenAtMs,
+                        note: status.connection.note,
+                        clearPreviousGenerationSessions: false
+                    )
+                }
+            case .error:
+                sessionStore.markConnectionError(
+                    harness: status.harness,
+                    errorCode: status.connection.errorCode ?? "hook_error",
+                    note: status.connection.note
+                )
+            case .notConnected:
+                break
+            }
+        }
+    }
+
+    private func refreshHookStatuses() {
+        let statuses = hookInstaller.detectAllStatuses()
+        updateDetectedSets(from: statuses)
+    }
+
+    private func updateDetectedSets(from statuses: [HookToolStatus]) {
+        var detected: Set<HarnessID> = []
+        var unconnected: [HarnessID] = []
+        for status in statuses where status.detected {
+            detected.insert(status.harness)
+            let conn = sessionStore.connectionSnapshot(for: status.harness)
+            if !conn.isHandshakeVerified {
+                unconnected.append(status.harness)
+            }
+        }
+        self.detectedHarnesses = detected
+        self.detectedUnconnectedHarnesses = unconnected
+    }
+
+    private func handleHookConnectionEvent(_ event: HookConnectionChangeEvent) {
+        let now = Date().timeIntervalSince1970
+        switch event.reason {
+        case .installedPendingHandshake:
+            if let connId = event.current.connectionId, !connId.isEmpty {
+                _ = sessionStore.beginPendingHandshake(
+                    harness: event.harness,
+                    connectionId: connId,
+                    hookWrittenAtMs: event.current.hookWrittenAtMs,
+                    note: event.current.note,
+                    clearPreviousGenerationSessions: false
+                )
+            }
+        case .reconnectedPendingHandshake:
+            if let connId = event.current.connectionId, !connId.isEmpty {
+                _ = sessionStore.beginPendingHandshake(
+                    harness: event.harness,
+                    connectionId: connId,
+                    hookWrittenAtMs: event.current.hookWrittenAtMs,
+                    note: event.current.note,
+                    clearPreviousGenerationSessions: true
+                )
+            }
+        case .disconnected:
+            _ = sessionStore.disconnect(
+                harness: event.harness,
+                clearSessions: true,
+                reason: .userDisconnected,
+                context: buildSnapshotContext(now: now)
+            )
+        case .uninstalled:
+            _ = sessionStore.disconnect(
+                harness: event.harness,
+                clearSessions: true,
+                reason: .hookUninstalled,
+                context: buildSnapshotContext(now: now)
+            )
+        case .restored:
+            if event.current.state == .pendingHandshake,
+               let connId = event.current.connectionId,
+               !connId.isEmpty {
+                _ = sessionStore.beginPendingHandshake(
+                    harness: event.harness,
+                    connectionId: connId,
+                    hookWrittenAtMs: event.current.hookWrittenAtMs,
+                    note: event.current.note,
+                    clearPreviousGenerationSessions: true
+                )
+            } else {
+                _ = sessionStore.disconnect(
+                    harness: event.harness,
+                    clearSessions: true,
+                    reason: .reset,
+                    context: buildSnapshotContext(now: now)
+                )
+            }
+        case .error:
+            sessionStore.markConnectionError(
+                harness: event.harness,
+                errorCode: event.current.errorCode ?? "hook_error",
+                note: event.current.note
+            )
+        case .idempotentUnchanged, .handshakeVerified:
+            break
+        }
+        refreshHookStatuses()
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+    }
+
+    // MARK: - Hot Watchers & Config / Persistence Helpers
+
+    private func startFileWatchers() {
+        _ = configStore.startWatching(debounceInterval: 0.15, queue: .main) { [weak self] event in
+            self?.handleConfigFileChange(event)
+        }
+        _ = stateStore.startWatching(debounceInterval: 0.15, queue: .main) { [weak self] event in
+            self?.handleStateFileChange(event)
+        }
+    }
+
+    private func handleConfigFileChange(_ event: ConfigChangeEvent) {
+        let now = Date().timeIntervalSince1970
+        if let errMsg = Self.statusErrorMessage(event.loadResult.status) {
+            // Never overwrite corrupt / future-version / insecure config; retain last valid in-memory state.
+            lastConfigError = errMsg
+            fputs("[OrcaPetStage] Config watch warning: \(errMsg)\n", stderr)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+            return
+        }
+
+        lastConfigError = nil
+        let nextConfig = event.loadResult.config
+        let prevPetsDirs = stateMachine.config.petsDirs
+        let nextSplit = Self.extractOrcaSplitNamedBots(from: nextConfig)
+        let splitChanged = (nextSplit != orcaSplitNamedBots)
+        orcaSplitNamedBots = nextSplit
+        if splitChanged {
+            _ = sessionStore.setOrcaSplitNamedBots(nextSplit, context: buildSnapshotContext(now: now))
+        }
+
+        stateMachine.updateConfig(nextConfig, now: now)
+        syncTTSClients(config: nextConfig)
+        if nextConfig.petsDirs != prevPetsDirs {
+            reloadAssetsAndBots(config: nextConfig, now: now)
+        }
+        syncPauseExpiryTimer(now: now)
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+    }
+
+    private func handleStateFileChange(_ event: StateChangeEvent) {
+        let now = Date().timeIntervalSince1970
+        if let errMsg = Self.statusErrorMessage(event.loadResult.status) {
+            // Never overwrite corrupt / future-version / insecure state; retain last valid in-memory state.
+            lastConfigError = errMsg
+            fputs("[OrcaPetStage] State watch warning: \(errMsg)\n", stderr)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+            return
+        }
+        persistedStateMirror = EntityKeyBridge.sanitizePersistedState(event.loadResult.state)
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+    }
+
+    private func applyUpdatedConfigFromSettings(_ updated: StageConfig) {
+        let now = Date().timeIntervalSince1970
+        let prevPetsDirs = stateMachine.config.petsDirs
+        lastConfigError = nil
+        let nextSplit = Self.extractOrcaSplitNamedBots(from: updated)
+        if nextSplit != orcaSplitNamedBots {
+            orcaSplitNamedBots = nextSplit
+            _ = sessionStore.setOrcaSplitNamedBots(nextSplit, context: buildSnapshotContext(now: now))
+        }
+        stateMachine.updateConfig(updated, now: now)
+        syncTTSClients(config: updated)
+        if updated.petsDirs != prevPetsDirs {
+            reloadAssetsAndBots(config: updated, now: now)
+        }
+        syncPauseExpiryTimer(now: now)
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+    }
+
+    private func syncTTSClients(config: StageConfig) {
+        ttsClient.updateStatusURL(config.effectiveTTSStatusURL(), allowNonLoopback: config.allowNonLoopbackTts)
+        ttsSpeaker.update(
+            speakURLString: config.effectiveTTSSpeakURL(),
+            speakCommand: config.ttsSpeakCommand,
+            allowNonLoopback: config.allowNonLoopbackTts,
+            voiceMode: config.effectiveVoiceMode,
+            commandConfirmedByUser: false,
+            trustValidator: liveTrustValidator
+        )
+    }
+
+    @discardableResult
+    private func persistConfig(_ config: StageConfig) -> Result<ConfigWriteResult, Error> {
+        let previousLoad = configStore.loadResult()
+        let previousRev = previousLoad.revision
+        let previousCmd = previousLoad.config.ttsSpeakCommand
+        let wasTrusted = trustStore.isTrusted(command: previousCmd, configRevision: previousRev)
+
+        do {
+            let writeResult = try configStore.write(config, expectation: .any)
+            if wasTrusted, writeResult.config.ttsSpeakCommand == previousCmd {
+                trustStore.rebindRevisionIfCommandUnchanged(
+                    previousRevision: previousRev,
+                    newRevision: writeResult.revision,
+                    command: previousCmd,
+                    nowMs: Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+                )
+            }
+            lastConfigError = nil
+            return .success(writeResult)
+        } catch {
+            lastConfigError = "Failed to save config: \(error)"
+            fputs("[OrcaPetStage] \(lastConfigError!)\n", stderr)
+            return .failure(error)
+        }
+    }
+
+    @discardableResult
+    private func persistStageState(_ state: PersistedStageState) -> Result<Void, Error> {
+        let sanitized = EntityKeyBridge.sanitizePersistedState(state)
+        persistedStateMirror = sanitized
+        do {
+            _ = try stateStore.write(sanitized, expectation: .any)
+            return .success(())
+        } catch {
+            lastConfigError = "Failed to save state: \(error)"
+            fputs("[OrcaPetStage] \(lastConfigError!)\n", stderr)
+            return .failure(error)
+        }
+    }
+
+    private func currentPersistedStateFromStateMachine() -> PersistedStageState {
+        EntityKeyBridge.sanitizePersistedState(PersistedStageState(
+            schemaVersion: PersistedStageState.currentSchemaVersion,
+            placements: stateMachine.placements,
+            hiddenBots: Array(stateMachine.hiddenBots).sorted(),
+            peekEdges: stateMachine.persistedPeekEdges,
+            unknownFields: persistedStateMirror.unknownFields
+        ))
+    }
+
+    private func applyOrcaPresentation(split: Bool, now: Double) -> Result<Bool, HTTPErrorDetail> {
+        var nextConfig = stateMachine.config
+        nextConfig.unknownFields[Self.orcaSplitStorageKey] = .bool(split)
+        if case .failure = persistConfig(nextConfig) {
+            return .failure(HTTPErrorDetail(statusCode: 500, statusText: "Internal Server Error", code: "config_write_failed"))
+        }
+        orcaSplitNamedBots = split
+        stateMachine.updateConfig(nextConfig, now: now)
+        _ = sessionStore.setOrcaSplitNamedBots(split, context: buildSnapshotContext(now: now))
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+        return .success(split)
+    }
+
+    private func resetAllStageState() -> Result<Void, Error> {
+        let now = Date().timeIntervalSince1970
+        let resetConfig = StageConfig.default
+        if case .failure(let err) = persistConfig(resetConfig) {
+            return .failure(err)
+        }
+        if case .failure(let err) = persistStageState(.empty) {
+            return .failure(err)
+        }
+        try? trustStore.clearRecord()
+        orcaSplitNamedBots = true
+        stateMachine.updateConfig(resetConfig, now: now)
+        stateMachine.resetAllProjectionState(now: now)
+        _ = sessionStore.resetAll(context: buildSnapshotContext(now: now))
+        _ = sessionStore.setOrcaSplitNamedBots(true, context: buildSnapshotContext(now: now))
+        recoverExistingHookConnections()
+        syncTTSClients(config: resetConfig)
+        syncPauseExpiryTimer(now: now)
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+        return .success(())
+    }
+
+    // MARK: - Unified StageAction Dispatch
+
+    private func handleStageAction(_ action: StageAction) {
+        let now = Date().timeIntervalSince1970
+        switch action {
+        case .focusHost(let target, _):
+            let outcome = OrcaWindowTracker.focusTarget(
+                target,
+                in: latestSnapshot,
+                customHostApps: stateMachine.config.customHostApps
+            )
+            if !outcome.focused {
+                showFocusFailureNotice(for: target.identifier, outcome: outcome, now: now)
+            }
+
+        case .focusSession(let key):
+            let outcome = OrcaWindowTracker.focusSession(
+                key,
+                in: latestSnapshot,
+                customHostApps: stateMachine.config.customHostApps
+            )
+            if !outcome.focused {
+                let entityId: String
+                if key.harness.isOrca && orcaSplitNamedBots, let slug = key.botNamespace {
+                    entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+                } else {
+                    entityId = key.harness.rawValue
+                }
+                showFocusFailureNotice(for: entityId, outcome: outcome, now: now)
+            }
+
+        case .openSettings(let tab, let focusHarness):
+            if let appDelegate = NSApp?.delegate as? AppDelegate {
+                appDelegate.lifecycle.handleOpenSettings(tab: tab, focusHarness: focusHarness)
+            } else {
+                presentSettingsWindow(tab: tab, focusHarness: focusHarness)
+            }
+
+        case .connectHarness(let harness):
+            if let appDelegate = NSApp?.delegate as? AppDelegate {
+                appDelegate.lifecycle.handleOpenSettings(tab: .pets, focusHarness: harness)
+            } else {
+                presentSettingsWindow(tab: .pets, focusHarness: harness)
+            }
+
+        case .disconnectHarness(let harness):
+            if let appDelegate = NSApp?.delegate as? AppDelegate {
+                appDelegate.lifecycle.handleOpenSettings(tab: .pets, focusHarness: harness)
+            } else {
+                presentSettingsWindow(tab: .pets, focusHarness: harness)
+            }
+            runOnMainActor {
+                settingsModel?.dispatch(.requestIntegrationPreview(harness: harness, operation: .uninstall))
+            }
+
+        case .selectSkin(let target, let packId):
+            applySelectSkin(target: target, packId: packId, now: now)
+
+        case .setProxyBot(let harness, let botId):
+            let nextConfig = stateMachine.config.settingProxyBot(for: harness, to: botId)
+            persistConfig(nextConfig)
+            stateMachine.updateConfig(nextConfig, now: now)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .setPinnedAlwaysVisible(let target, let pinned):
+            stateMachine.setPinned(target: target, pinned: pinned, now: now)
+            persistConfig(stateMachine.config)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .setHidden(let target, let hidden):
+            stateMachine.setHidden(target: target, hidden: hidden, now: now)
+            persistStageState(currentPersistedStateFromStateMachine())
+            if hidden {
+                petWindows[target.identifier]?.close()
+                petWindows.removeValue(forKey: target.identifier)
+            }
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .unpeek(let target):
+            stateMachine.unpeek(target: target, now: now)
+            smoothedPeekOffsetByBot.removeValue(forKey: target.identifier)
+            persistStageState(currentPersistedStateFromStateMachine())
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .freeRoam(let target):
+            stateMachine.unpeek(target: target, now: now)
+            stateMachine.freeRoam(target: target, now: now)
+            smoothedPeekOffsetByBot.removeValue(forKey: target.identifier)
+            persistStageState(currentPersistedStateFromStateMachine())
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .recallAllPets:
+            performRecallAllPets(now: now)
+
+        case .pause(let durationSec):
+            stateMachine.pause(durationSec: durationSec, now: now)
+            persistConfig(stateMachine.config)
+            syncPauseExpiryTimer(now: now)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .resume:
+            stateMachine.resume(now: now)
+            persistConfig(stateMachine.config)
+            syncPauseExpiryTimer(now: now)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+
+        case .setOrcaSplitNamedBots(let split):
+            _ = applyOrcaPresentation(split: split, now: now)
+
+        case .quit:
+            if let appDelegate = NSApp?.delegate as? AppDelegate {
+                appDelegate.requestQuit()
+            } else {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func applySelectSkin(target: PetTarget, packId: String?, now: Double) {
+        var nextConfig = stateMachine.config
+        switch target {
+        case .harness(let harness):
+            nextConfig = nextConfig.settingHarnessPet(for: harness, to: packId)
+        case .orcaBot(let botId):
+            let raw = botId.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix)
+                ? botId
+                : "\(HarnessIdNormalizer.orcaEntityPrefix)\(botId)"
+            guard let key = PersistedEntityKey(raw: raw) else { return }
+            if let trimmed = packId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                nextConfig.botPets[key.storageKey] = trimmed
+            } else {
+                nextConfig.botPets.removeValue(forKey: key.storageKey)
+            }
+        }
+        persistConfig(nextConfig)
+        stateMachine.updateConfig(nextConfig, now: now)
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+    }
+
+    /// Strict call order mandated by docs/stage.md:
+    /// recallAllPets -> persist config -> persist cleared state (never stage-guide) -> rebuild SnapshotContext ->
+    /// snapshot -> evaluateDisplay -> applySnapshot(emitSoundAlerts: false) -> refresh menu & settings.
+    private func performRecallAllPets(now: Double) {
+        _ = stateMachine.recallAllPets(now: now)
+        persistConfig(stateMachine.config)
+        let clearedState = PersistedStageState(
+            schemaVersion: PersistedStageState.currentSchemaVersion,
+            placements: [:],
+            hiddenBots: [],
+            peekEdges: [:],
+            unknownFields: persistedStateMirror.unknownFields
+        )
+        persistStageState(clearedState)
+        smoothedPeekOffsetByBot.removeAll()
+        syncPauseExpiryTimer(now: now)
+
+        let ctx = buildSnapshotContext(
+            now: now,
+            runtimeStateOverride: .running,
+            pausedUntilMsOverride: .some(nil),
+            hiddenTargetsOverride: [],
+            anchoredTargetsOverride: [],
+            peekEdgesOverride: [:]
+        )
+        let refreshedSnap = sessionStore.snapshot(context: ctx)
+        let refreshedDecision = windowTracker.evaluateDisplay(
+            snapshot: refreshedSnap,
+            displayMode: stateMachine.config.displayMode,
+            customHostApps: stateMachine.config.customHostApps
+        )
+        latestSnapshot = refreshedSnap
+        latestDisplayDecision = refreshedDecision
+        _ = stateMachine.applySnapshot(
+            refreshedSnap,
+            displayDecision: refreshedDecision,
+            emitSoundAlerts: false,
+            now: now
+        )
+        isStageVisible = stateMachine.isStageVisible
+        syncRuntimeState(now: now)
+        if isStageVisible {
+            ensureRenderTimerRunning(now: now)
+            syncAllPetWindows(now: now)
+        } else {
+            hideAllPetWindows()
+        }
+        refreshMenuAndSettings(now: now)
+    }
+
+    // MARK: - SnapshotContext & MenuBuildOptions (Single PersistedEntityKey Path)
+
+    private func buildSnapshotContext(
+        now: Double,
+        runtimeStateOverride: StageRuntimeState? = nil,
+        pausedUntilMsOverride: Int64?? = nil,
+        hiddenTargetsOverride: Set<PetTarget>? = nil,
+        anchoredTargetsOverride: Set<PetTarget>? = nil,
+        peekEdgesOverride: [PetTarget: PeekEdge]? = nil
+    ) -> SnapshotContext {
+        let cfg = stateMachine.config
+        let effectiveRuntime = runtimeStateOverride ?? Self.runtimeState(for: cfg, now: now)
+        let effectivePausedUntilMs: Int64? = {
+            if let override = pausedUntilMsOverride { return override }
+            return Self.pausedUntilMs(for: cfg)
+        }()
+
+        let pinnedHarnesses = EntityKeyBridge.pinnedHarnesses(from: cfg.pinnedBots)
+        let hiddenTargets = hiddenTargetsOverride ?? EntityKeyBridge.hiddenTargets(from: Array(stateMachine.hiddenBots))
+        let anchoredTargets = anchoredTargetsOverride ?? EntityKeyBridge.anchoredTargets(fromKeys: stateMachine.placements.keys)
+        let peekEdges = peekEdgesOverride ?? EntityKeyBridge.peekEdges(from: stateMachine.persistedPeekEdges)
+
+        var selectedPacks: [HarnessID: String] = [:]
+        var assignedPacks: [HarnessID: PetPackAssignment] = [:]
+        var proxyBots: [HarnessID: String] = [:]
+
+        for harness in HarnessID.allCases where harness.isFirstClass {
+            if let selected = cfg.selectedHarnessPet(for: harness) {
+                selectedPacks[harness] = selected
+            }
+            if let proxy = cfg.proxyBot(for: harness) {
+                proxyBots[harness] = proxy
+            }
+            let res = petResolver.resolveHarness(for: harness, config: cfg, orcaBotRegistry: botRegistry)
+            assignedPacks[harness] = PetPackAssignment(
+                packId: res.assignedPetPackId,
+                displayName: res.assignedPetName,
+                isProcedural: res.isProcedural
+            )
+        }
+
+        var orcaDisplayNames: [String: String] = [:]
+        var orcaAccentColors: [String: String] = [:]
+        var orcaAssignedPacks: [String: PetPackAssignment] = [:]
+        for profile in botRegistry.orcaNamedBotProfiles(config: cfg) {
+            let slug = profile.id
+            orcaDisplayNames[slug] = profile.displayName
+            orcaAccentColors[slug] = profile.accentColorHex
+            let pack = petResolver.resolvePack(for: profile, config: cfg)
+            orcaAssignedPacks[slug] = PetPackAssignment(
+                packId: pack.id,
+                displayName: pack.manifest.displayName,
+                isProcedural: pack.isProcedural
+            )
+        }
+
+        lastTokenHealth = authTokenManager.tokenHealth()
+        let diagnostics = DiagnosticsSummary(
+            port: port,
+            tokenHealth: lastTokenHealth,
+            uptimeSec: max(0.0, now - startedAt),
+            configPathDisplay: PathRedactor.redact(configStore.fileURL.path),
+            petAssetsCount: petResolver.discovery.loadedCount,
+            usingProceduralFallback: petResolver.discovery.loadedCount == 0,
+            lastConfigError: lastConfigError
+        )
+
+        let visReason: String = {
+            if effectiveRuntime == .paused {
+                return "paused"
+            }
+            if effectiveRuntime == .disabled {
+                return "disabled"
+            }
+            return latestDisplayDecision?.reason ?? "active"
+        }()
+        return SnapshotContext(
+            runtimeState: effectiveRuntime,
+            pausedUntilMs: effectivePausedUntilMs,
+            visible: isStageVisible,
+            visibilityReason: visReason,
+            language: cfg.language,
+            detectedHarnesses: detectedHarnesses,
+            selectedPetPackIds: selectedPacks,
+            assignedPetPacks: assignedPacks,
+            proxyBotIds: proxyBots,
+            pinnedHarnesses: pinnedHarnesses,
+            hiddenTargets: hiddenTargets,
+            anchoredTargets: anchoredTargets,
+            peekEdges: peekEdges,
+            orcaBotDisplayNames: orcaDisplayNames,
+            orcaBotAccentColors: orcaAccentColors,
+            orcaBotAssignedPacks: orcaAssignedPacks,
+            diagnostics: diagnostics
+        )
+    }
+
+    private func buildMenuOptions(now: Double) -> MenuBuildOptions {
+        let cfg = stateMachine.config
+        var skinsByTarget: [PetTarget: [MenuSkinChoice]] = [:]
+
+        for harness in HarnessID.allCases where harness.isFirstClass {
+            let selected = cfg.selectedHarnessPet(for: harness)?.lowercased()
+            let choices = petResolver.availableSkinOptions(for: harness).map { pack in
+                MenuSkinChoice(
+                    id: pack.selectionId,
+                    title: pack.manifest.displayName,
+                    isSelected: selected != nil && (selected == pack.selectionId.lowercased() || selected == pack.id.lowercased()),
+                    isPreinstalled: pack.isPreinstalled,
+                    isProcedural: pack.isProcedural
+                )
+            }
+            skinsByTarget[.harness(harness)] = choices
+        }
+
+        if let orca = latestSnapshot.harnesses.first(where: { $0.harness.isOrca }) {
+            let allPacks = petResolver.availableSkinOptions(for: nil)
+            for bot in orca.namedBots {
+                let target = PetTarget.orcaBot(botId: bot.botId)
+                let legacyFlatAllowed = !HarnessIdNormalizer.isHarnessOrAlias(bot.botId)
+                let selected = (cfg.botPets[target.identifier] ?? (legacyFlatAllowed ? cfg.botPets[bot.botId] : nil))?.lowercased()
+                skinsByTarget[target] = allPacks.map { pack in
+                    MenuSkinChoice(
+                        id: pack.selectionId,
+                        title: pack.manifest.displayName,
+                        isSelected: selected != nil && (selected == pack.selectionId.lowercased() || selected == pack.id.lowercased()),
+                        isPreinstalled: pack.isPreinstalled,
+                        isProcedural: pack.isProcedural
+                    )
+                }
+            }
+        }
+
+        // Always pass a non-nil set containing only "orca:<slug>" and unambiguous non-harness legacy flat keys.
+        let pinnedOrca = EntityKeyBridge.pinnedOrcaBots(from: cfg.pinnedBots)
+        let nowMs = Int64((now * 1000.0).rounded())
+        return MenuBuildOptions(
+            maxSessionsPerSubmenu: SessionAggregationPolicy.menuBarMaxVisibleSessions,
+            pauseDurationSec: UnifiedMenuModel.defaultPauseDurationSec,
+            skinsByTarget: skinsByTarget,
+            pinnedOrcaBots: pinnedOrca,
+            detectedUnconnectedHarnesses: detectedUnconnectedHarnesses,
+            nowMs: nowMs
+        )
+    }
+
+    // MARK: - Projection, Wake & Single-Channel Sound Alerts
+
+    private func syncFromSessionStore(emitSoundAlerts: Bool, now: Double) {
+        guard !isRefreshingProjection else {
+            if !snapshotRefreshScheduled {
+                snapshotRefreshScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.snapshotRefreshScheduled = false
+                    self.syncFromSessionStore(emitSoundAlerts: emitSoundAlerts, now: Date().timeIntervalSince1970)
+                }
+            }
+            return
+        }
+        isRefreshingProjection = true
+        defer { isRefreshingProjection = false }
+
+        checkTimedPauseExpiry(now: now)
+        let ctx = buildSnapshotContext(now: now)
+        let snap = sessionStore.snapshot(context: ctx)
+        let decision = windowTracker.evaluateDisplay(
+            snapshot: snap,
+            displayMode: stateMachine.config.displayMode,
+            customHostApps: stateMachine.config.customHostApps
+        )
+        latestSnapshot = snap
+        latestDisplayDecision = decision
+        if let orcaFrame = decision.windowDecision.orcaAppKitFrame {
+            lastOrcaAppKitFrame = orcaFrame
+            stateMachine.updateOrcaFrame(orcaFrame)
+        }
+        let report = stateMachine.applySnapshot(
+            snap,
+            displayDecision: decision,
+            emitSoundAlerts: emitSoundAlerts,
+            now: now
+        )
+        if emitSoundAlerts {
+            playSoundAlerts(report.soundAlerts, now: now)
+        }
+
+        isStageVisible = report.visible
+        syncRuntimeState(now: now)
+        if isStageVisible {
+            ensureRenderTimerRunning(now: now)
+            syncAllPetWindows(now: now)
+        } else {
+            hideAllPetWindows()
+            stopRenderTimer()
+        }
+        refreshMenuAndSettings(now: now)
+    }
+
+    private func handleSystemWake() {
+        let now = Date().timeIntervalSince1970
+        checkTimedPauseExpiry(now: now)
+        let ctx = buildSnapshotContext(now: now)
+        let wakeSnap = sessionStore.wake(context: ctx).snapshot
+        let wakeDecision = windowTracker.evaluateDisplay(
+            snapshot: wakeSnap,
+            displayMode: stateMachine.config.displayMode,
+            customHostApps: stateMachine.config.customHostApps
+        )
+        latestSnapshot = wakeSnap
+        latestDisplayDecision = wakeDecision
+        let report = stateMachine.wake(snapshot: wakeSnap, displayDecision: wakeDecision, now: now)
+        playSoundAlerts(report.soundAlerts, now: now)
+        isStageVisible = report.visible
+        syncPauseExpiryTimer(now: now)
+        syncRuntimeState(now: now)
+        if isStageVisible {
+            ensureRenderTimerRunning(now: now)
+            syncAllPetWindows(now: now)
+        } else {
+            hideAllPetWindows()
+            stopRenderTimer()
+        }
+        refreshMenuAndSettings(now: now)
+    }
+
+    /// Consumes a single alert channel (`report.soundAlerts`) per cycle; never also calls `drainSoundAlerts()`.
+    private func playSoundAlerts(_ alerts: [SoundAlertEvent], now: Double) {
+        guard !alerts.isEmpty else { return }
+        let cfg = stateMachine.config
+        guard cfg.enabled, !cfg.isPaused(at: now), !isFullscreenHidden, !OrcaWindowTracker.isScreenLocked() else {
+            return
+        }
+        for alert in alerts {
+            let allow: Bool
+            switch alert.kind {
+            case .asking: allow = cfg.askingSoundEnabled
+            case .done: allow = cfg.doneSoundEnabled
+            }
+            guard allow else { continue }
+            let cue: AlertSoundKind = (alert.kind == .asking) ? .asking : .done
+            _ = alertSoundPlayer.play(kind: cue, dedupeKey: alert.dedupeKey, now: alert.timestamp)
+        }
+    }
+
+    private func checkTimedPauseExpiry(now: Double) {
+        guard let resumed = stateMachine.config.resumingIfPauseExpired(at: now) else { return }
+        stateMachine.resume(now: now)
+        persistConfig(stateMachine.config)
+        _ = resumed
+        syncPauseExpiryTimer(now: now)
+    }
+
+    private func syncPauseExpiryTimer(now: Double) {
+        stopPauseExpiryTimer()
+        guard stateMachine.config.paused,
+              let until = stateMachine.config.pauseUntil,
+              until.isFinite else {
+            return
+        }
+        let delay = max(0.05, until - now)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let t = Date().timeIntervalSince1970
+            let before = (self.stateMachine.config.paused, self.stateMachine.config.pauseUntil)
+            _ = self.stateMachine.tick(dt: 0.001, now: t)
+            let after = (self.stateMachine.config.paused, self.stateMachine.config.pauseUntil)
+            if before != after {
+                self.persistConfig(self.stateMachine.config)
+                self.syncFromSessionStore(emitSoundAlerts: false, now: t)
+            } else {
+                self.syncPauseExpiryTimer(now: t)
+            }
+        }
+        timer.resume()
+        self.pauseExpiryTimer = timer
+    }
+
+    private func stopPauseExpiryTimer() {
+        pauseExpiryTimer?.cancel()
+        pauseExpiryTimer = nil
+    }
+
+    // MARK: - Window & Adaptive Render Loop
 
     private var shouldReduceMotion: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -178,22 +1326,29 @@ final class StageController: PetSpriteViewDelegate {
         return isLowPowerMode ? 140 : 110
     }
 
-    private func applyWindowDecision(_ decision: WindowTrackDecision, screenFrames: [CGRect]) {
+    private func applyDisplayDecision(_ displayDecision: StageDisplayDecision, screenFrames: [CGRect]) {
         let now = Date().timeIntervalSince1970
         if !screenFrames.isEmpty {
             lastScreenFrames = screenFrames
             stateMachine.updateScreenFrames(screenFrames)
         }
-        if let orcaFrame = decision.orcaAppKitFrame {
+        let windowDecision = displayDecision.windowDecision
+        if let orcaFrame = windowDecision.orcaAppKitFrame {
             lastOrcaAppKitFrame = orcaFrame
             stateMachine.updateOrcaFrame(orcaFrame)
         }
-        stateMachine.updateActiveHost(decision.activeHost)
+        stateMachine.updateActiveHost(windowDecision.activeHost)
+        latestDisplayDecision = displayDecision
 
-        let becameVisible = decision.visible && !isStageVisible
-        isStageVisible = decision.visible
+        let report = stateMachine.applySnapshot(
+            latestSnapshot,
+            displayDecision: displayDecision,
+            emitSoundAlerts: false,
+            now: now
+        )
+        let becameVisible = report.visible && !isStageVisible
+        isStageVisible = report.visible
 
-        // Evaluate fullscreen occlusion independently per pet screen (never hide secondary-screen pets for primary fullscreen).
         var anyVisibleUnoccluded = false
         for pair in petWindows.values {
             let suppressed = stateMachine.config.hideInFullscreen && windowTracker.isFullscreen(on: pair.petPanel.screen)
@@ -210,9 +1365,16 @@ final class StageController: PetSpriteViewDelegate {
             }
         }
 
-        if decision.visible {
+        if isStageVisible {
             if becameVisible {
-                stateMachine.tick(dt: 0.016, now: now)
+                let beforePause = (stateMachine.config.paused, stateMachine.config.pauseUntil)
+                _ = stateMachine.tick(dt: 0.016, now: now)
+                let afterPause = (stateMachine.config.paused, stateMachine.config.pauseUntil)
+                if beforePause != afterPause {
+                    persistConfig(stateMachine.config)
+                    syncPauseExpiryTimer(now: now)
+                    refreshMenuAndSettings(now: now)
+                }
             }
             ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
@@ -223,13 +1385,12 @@ final class StageController: PetSpriteViewDelegate {
         syncOptionPassthroughTimer()
     }
 
-    private func syncRuntimeState() {
-        let now = Date().timeIntervalSince1970
-        let active = !stateMachine.isIdle
-        windowTracker.updateInputs(
-            enabled: stateMachine.config.enabled,
-            hasActiveBots: active,
-            hostMode: stateMachine.config.hostMode,
+    private func syncRuntimeState(now: Double) {
+        let active = !stateMachine.orderedVisibleBots.isEmpty || !stateMachine.isIdle
+        windowTracker.updateSnapshot(
+            latestSnapshot,
+            displayMode: stateMachine.config.displayMode,
+            enabled: stateMachine.config.enabled || stateMachine.config.paused,
             customHostApps: stateMachine.config.customHostApps,
             hideInFullscreen: stateMachine.config.hideInFullscreen
         )
@@ -247,7 +1408,7 @@ final class StageController: PetSpriteViewDelegate {
         syncCrossPetTimer()
     }
 
-    // MARK: - Option-Key Temporary Click-Through Timer (runs only when visible pets exist)
+    // MARK: - Option-Key Temporary Click-Through Timer
 
     private func syncOptionPassthroughTimer() {
         let shouldRun = isStageVisible
@@ -287,7 +1448,6 @@ final class StageController: PetSpriteViewDelegate {
         let mouse = NSEvent.mouseLocation
         let over = petWindows.values.contains { $0.containsScreenPoint(mouse) }
 
-        // Also keep edge-peek hover stable across the union of tucked + revealed frames (no edge oscillation).
         var peekChanged = false
         for (botId, pair) in petWindows {
             guard let bot = stateMachine.bots[botId], bot.peekEdge != .none else { continue }
@@ -322,7 +1482,7 @@ final class StageController: PetSpriteViewDelegate {
         }
     }
 
-    // MARK: - Optional Read-Only CrossPet Bridge Timer (default off, zero overhead)
+    // MARK: - Optional Read-Only CrossPet Bridge Timer (default off)
 
     private func syncCrossPetTimer() {
         guard stateMachine.config.crosspetBridgeEnabled else {
@@ -356,53 +1516,30 @@ final class StageController: PetSpriteViewDelegate {
 
         var mutated = false
         for ev in events {
-            let sig = "\(ev.timestamp)|\(ev.state.rawValue)|\(ev.activity?.rawValue ?? "")|\(ev.toolName ?? "")|\(ev.message ?? "")|\(ev.asyncAskTs ?? -1.0)"
+            let sig = "\(ev.timestamp)|\(ev.state.rawValue)|\(ev.activity?.rawValue ?? "")|\(ev.toolName ?? "")|\(ev.asyncAskTs ?? -1.0)"
             if lastCrosspetSignatureByBot[ev.botId] == sig {
                 continue
             }
             lastCrosspetSignatureByBot[ev.botId] = sig
-            stateMachine.handleEvent(
-                bot: ev.botId,
-                displayName: ev.character.capitalized,
+            // Never execute local TTS commands or verify handshakes from CrossPet bridge events.
+            let event = Event(
+                type: .agentStatus,
+                source: .hook,
+                harness: HarnessIdNormalizer.normalizeOrExternal(ev.botId),
+                eventId: "crosspet_\(ev.botId)_\(Int64((ev.timestamp * 1000.0).rounded()))",
+                occurredAtMs: Int64((ev.timestamp * 1000.0).rounded()),
                 state: ev.state,
-                message: ev.message,
-                origin: .external,
-                sourceLabel: ev.sourceLabel,
-                activity: ev.activity,
-                toolName: ev.toolName,
-                asyncAskTs: ev.asyncAskTs,
-                hostApp: ev.client,
-                now: now
+                activity: ev.activity
+            )
+            _ = sessionStore.ingest(
+                event: event,
+                provenance: EventProvenance(isAuthenticated: false, transport: .manualCLI, isReplay: false),
+                context: buildSnapshotContext(now: now)
             )
             mutated = true
         }
         if mutated {
-            drainAndPlaySoundAlerts(now: now)
-            syncRuntimeState()
-            windowTracker.pollNow()
-            if isStageVisible {
-                ensureRenderTimerRunning(now: now)
-                syncAllPetWindows(now: now)
-            }
-        }
-    }
-
-    // MARK: - Native Alert Sound Gating
-
-    private func isScreenLocked() -> Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
-        }
-        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
-    }
-
-    private func drainAndPlaySoundAlerts(now: Double) {
-        let alerts = stateMachine.drainSoundAlerts()
-        guard !alerts.isEmpty else { return }
-        guard stateMachine.config.enabled, !isFullscreenHidden, !isScreenLocked() else { return }
-        for alert in alerts {
-            let soundKind: AlertSoundKind = (alert.kind == .asking) ? .asking : .done
-            _ = alertSoundPlayer.play(kind: soundKind, dedupeKey: alert.dedupeKey, now: alert.timestamp)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
         }
     }
 
@@ -438,8 +1575,16 @@ final class StageController: PetSpriteViewDelegate {
         let dt = max(0.001, min(0.18, now - lastTickTime))
         lastTickTime = now
 
+        let beforePause = (stateMachine.config.paused, stateMachine.config.pauseUntil)
         let stillActive = stateMachine.tick(dt: dt, now: now)
-        drainAndPlaySoundAlerts(now: now)
+        let afterPause = (stateMachine.config.paused, stateMachine.config.pauseUntil)
+        if beforePause != afterPause {
+            persistConfig(stateMachine.config)
+            syncPauseExpiryTimer(now: now)
+            syncFromSessionStore(emitSoundAlerts: false, now: now)
+            return
+        }
+
         if isStageVisible {
             syncAllPetWindows(now: now)
             if stillActive {
@@ -453,33 +1598,85 @@ final class StageController: PetSpriteViewDelegate {
             stopRenderTimer()
         }
         if !stillActive {
-            syncRuntimeState()
+            syncRuntimeState(now: now)
         }
     }
 
     private func syncAllPetWindows(now: Double) {
         let cfg = stateMachine.config
-        let bots = stateMachine.orderedBots
+        let bots = stateMachine.orderedVisibleBots
         let activeIds = Set(bots.map { $0.botId })
         pruneStaleWindows(keeping: activeIds)
 
         let spriteSize = CGSize(width: stateMachine.spriteWidth, height: stateMachine.spriteHeight)
-        let defaultBaselineY = SlotAllocator.freeRoamBaselineY(
-            orcaAppKitFrame: lastOrcaAppKitFrame,
-            spriteHeight: stateMachine.spriteHeight,
-            dockEdge: cfg.dockEdge,
-            bottomSafeInset: cfg.bottomSafeInset
-        )
+        let effectiveEdge = SlotAllocator.effectiveDockEdge(for: cfg.displayMode, configured: cfg.dockEdge)
+        let defaultBaselineY: Double = {
+            if cfg.displayMode == .desktop, let visibleFrame = lastScreenFrames.first {
+                return SlotAllocator.desktopBaselineY(visibleFrame: visibleFrame, inset: max(4.0, cfg.bottomSafeInset))
+            }
+            return SlotAllocator.freeRoamBaselineY(
+                orcaAppKitFrame: lastOrcaAppKitFrame,
+                spriteHeight: stateMachine.spriteHeight,
+                dockEdge: effectiveEdge,
+                bottomSafeInset: cfg.bottomSafeInset
+            )
+        }()
         let bubbleBias = SlotAllocator.bubbleBias(for: stateMachine.resolvedDockMode)
         let isDark = PixelBubbleRenderer.isSystemDarkMode()
         let reduceMotion = shouldReduceMotion
         let badgeFrame = Int(now * 4.0)
 
         var plannedBubbles: [String: PlannedBubblePlacement] = [:]
+        var displayBotsById: [String: StageBotState] = [:]
+
+        transientFocusNotices = transientFocusNotices.filter { $0.value.expiresAt > now }
 
         for bot in bots {
-            let profile = botRegistry.profile(for: bot.botId, config: cfg)
-            let pack = petResolver.resolvePack(for: profile, config: cfg)
+            let displayBot: StageBotState = {
+                guard let notice = transientFocusNotices[bot.botId] else { return bot }
+                var copy = bot
+                if let existing = bot.bubble, existing.kind == .asking || bot.urgency == .asking {
+                    copy.bubble = PetBubble(
+                        text: "\(existing.text) · \(notice.text)",
+                        kind: existing.kind,
+                        isFromTTS: existing.isFromTTS,
+                        wasStreamingTTS: existing.wasStreamingTTS,
+                        source: existing.source,
+                        ttsDedupKey: existing.ttsDedupKey,
+                        createdAt: existing.createdAt,
+                        expiresAt: existing.expiresAt,
+                        hardExpiresAt: existing.hardExpiresAt,
+                        alpha: 1.0,
+                        cwdBasename: existing.cwdBasename,
+                        badgeLabel: existing.badgeLabel
+                    )
+                } else {
+                    copy.bubble = PetBubble(
+                        text: notice.text,
+                        kind: .chat,
+                        isFromTTS: false,
+                        source: "host-focus",
+                        createdAt: now,
+                        expiresAt: notice.expiresAt,
+                        hardExpiresAt: notice.expiresAt,
+                        alpha: 1.0,
+                        cwdBasename: bot.cwdBasename,
+                        badgeLabel: bot.badgeSpec?.label
+                    )
+                }
+                return copy
+            }()
+            displayBotsById[bot.botId] = displayBot
+            let pack: LoadedPetPack
+            if bot.isEphemeralGuide {
+                let guide = BotRegistry.onboardingGuideProfile(language: cfg.language, config: cfg)
+                pack = petResolver.proceduralPack(for: guide)
+            } else if let harness = bot.harness, bot.target == .harness(harness) {
+                pack = petResolver.resolveHarness(for: harness, config: cfg, orcaBotRegistry: botRegistry).pack
+            } else {
+                let profile = botRegistry.profile(for: bot.botId, config: cfg)
+                pack = petResolver.resolvePack(for: profile, config: cfg)
+            }
             let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
 
             let pair: PetWindowPair
@@ -494,11 +1691,9 @@ final class StageController: PetSpriteViewDelegate {
                 pair = created
             }
 
-            // Re-evaluate fullscreen occlusion per pet's actual screen.
             let petScreen = pair.petPanel.screen ?? NSScreen.screens.first(where: { $0.frame.contains(pos) })
             pair.setSuppressedForFullscreen(cfg.hideInFullscreen && windowTracker.isFullscreen(on: petScreen))
 
-            // Smooth horizontal edge-peek slide (snap instantly when Reduce Motion is enabled).
             let targetPeekOffset = cfg.edgePeekEnabled
                 ? SlotAllocator.peekOffsetX(edge: bot.peekEdge, spriteWidth: stateMachine.spriteWidth, revealed: bot.peekRevealed)
                 : 0.0
@@ -510,7 +1705,6 @@ final class StageController: PetSpriteViewDelegate {
             }()
             smoothedPeekOffsetByBot[bot.botId] = currentPeekOffset
 
-            // Union of tucked and revealed sprite rects eliminates edge-peek hover flicker during sliding.
             if cfg.edgePeekEnabled && bot.peekEdge != .none {
                 let tuckedOffset = SlotAllocator.peekOffsetX(edge: bot.peekEdge, spriteWidth: stateMachine.spriteWidth, revealed: false)
                 let revealedRect = CGRect(
@@ -525,10 +1719,8 @@ final class StageController: PetSpriteViewDelegate {
                 pair.peekUnionScreenRect = nil
             }
 
-            // Resolve optional Phase-2 extended animation row; show activity badge overlay when base 9 rows are used
-            // or always for `asking` / `proud` unless an extended row explicitly covers it.
-            let preferredExtKey = bot.activity?.rawValue
-            let usedExtended = pack.hasExtendedAnimation(preferredExtKey)
+            let preferredExtKey = stateMachine.preferredExtendedKey(for: bot.botId)
+            let usedExtended = (preferredExtKey != nil) && pack.hasExtendedAnimation(preferredExtKey)
             let badgeImage: CGImage?
             let badgeKey: String
             if let act = bot.activity,
@@ -541,9 +1733,24 @@ final class StageController: PetSpriteViewDelegate {
                 badgeKey = ""
             }
 
+            let countBadgeImage: CGImage?
+            let countBadgeKey: String
+            if let spec = bot.badgeSpec,
+               let rendered = ActivityBadgeRenderer.renderSessionCountBadge(
+                   count: spec.count,
+                   hasAsking: spec.isAmber,
+                   darkMode: isDark
+               ) {
+                countBadgeImage = rendered
+                countBadgeKey = "\(spec.label)|\(spec.isAmber)|\(isDark)"
+            } else {
+                countBadgeImage = nil
+                countBadgeKey = ""
+            }
+
             let baseFacesLeft = (bot.animation == .runningLeft)
             let facingMirrored: Bool = {
-                guard let wantRight = bot.facingOverride else { return false }
+                guard !bot.isMoving, let wantRight = bot.facingOverride else { return false }
                 return wantRight ? baseFacesLeft : !baseFacesLeft
             }()
 
@@ -560,12 +1767,14 @@ final class StageController: PetSpriteViewDelegate {
                 badgeImage: badgeImage,
                 badgeKey: badgeKey,
                 preferredExtendedKey: usedExtended ? preferredExtKey : nil,
-                facingMirrored: facingMirrored
+                facingMirrored: facingMirrored,
+                sessionCountBadgeImage: countBadgeImage,
+                sessionCountBadgeKey: countBadgeKey
             )
 
             if isStageVisible,
                let plan = pair.planBubblePlacement(
-                   bot: bot,
+                   bot: displayBot,
                    spriteSize: spriteSize,
                    screenCenterX: Double(pos.x) + currentPeekOffset,
                    screenBottomY: Double(pos.y),
@@ -575,18 +1784,25 @@ final class StageController: PetSpriteViewDelegate {
                    screenFrames: lastScreenFrames,
                    isDark: isDark,
                    reduceMotion: reduceMotion,
-                   now: now
+                   now: now,
+                   cwdBasename: displayBot.cwdBasename
                ) {
                 plannedBubbles[bot.botId] = plan
             }
         }
 
-        // Resolve multi-bubble overlaps horizontally first, then vertically lift/drop if still overlapping
         resolveBubbleCollisions(&plannedBubbles)
 
         for bot in bots {
             guard let pair = petWindows[bot.botId] else { continue }
-            pair.applyBubblePlacement(plannedBubbles[bot.botId], bot: bot, language: cfg.language, isDark: isDark)
+            let displayBot = displayBotsById[bot.botId] ?? bot
+            pair.applyBubblePlacement(
+                plannedBubbles[bot.botId],
+                bot: displayBot,
+                language: cfg.language,
+                isDark: isDark,
+                cwdBasename: displayBot.cwdBasename
+            )
         }
 
         syncInteractionOverlay(now: now, isDark: isDark)
@@ -662,7 +1878,6 @@ final class StageController: PetSpriteViewDelegate {
                 guard let collider = placed.first(where: { $0.insetBy(dx: -padding * 0.5, dy: -padding * 0.5).intersects(plan.frame) }) else {
                     break
                 }
-                // Try gentle horizontal separation first
                 let shiftRightX = collider.maxX + padding
                 let shiftLeftX = collider.minX - plan.frame.width - padding
                 if shiftRightX <= maxX && abs(shiftRightX + plan.frame.width * 0.5 - plan.screenCenterX) <= plan.frame.width * 0.52 {
@@ -670,7 +1885,6 @@ final class StageController: PetSpriteViewDelegate {
                 } else if shiftLeftX >= minX && abs(shiftLeftX + plan.frame.width * 0.5 - plan.screenCenterX) <= plan.frame.width * 0.52 {
                     plan.frame.origin.x = shiftLeftX.rounded()
                 } else {
-                    // Lift upward (or lower if bubble is flipped below pet)
                     if plan.tailDirection == .down {
                         let liftedY = collider.maxY + padding
                         plan.frame.origin.y = min(liftedY, screen.maxY - plan.frame.height - 4.0).rounded()
@@ -719,11 +1933,10 @@ final class StageController: PetSpriteViewDelegate {
 
     private func reloadAssetsAndBots(config: StageConfig, now: Double) {
         botRegistry.reloadFromDisk()
-        let dirs = PetAssetLoader.defaultSearchDirectories(config: config)
-        let nextDiscovery = PetAssetLoader.discoverAll(in: dirs)
+        let nextDiscovery = PetAssetLoader.discoverForStage(config: config, bundle: .main)
         petResolver.updateDiscovery(nextDiscovery)
         stateMachine.reloadResidents(now: now)
-        syncRuntimeState()
+        syncRuntimeState(now: now)
         if isStageVisible {
             syncAllPetWindows(now: now)
         }
@@ -764,13 +1977,12 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     func petView(_ view: PetSpriteView, didDragToScreenCenter center: CGPoint) {
-        let now = Date().timeIntervalSince1970
         stateMachine.updateDrag(
             botId: view.botId,
             screenCenterX: Double(center.x),
             screenBottomY: Double(center.y)
         )
-        syncAllPetWindows(now: now)
+        syncAllPetWindows(now: Date().timeIntervalSince1970)
     }
 
     func petView(_ view: PetSpriteView, didDropAtScreenCenter center: CGPoint) {
@@ -804,6 +2016,7 @@ final class StageController: PetSpriteViewDelegate {
         } else {
             stateMachine.setPeekEdge(botId: view.botId, edge: .none, now: now)
         }
+        persistStageState(currentPersistedStateFromStateMachine())
         draggingBotId = nil
         updateInteractionGuard()
         ensureRenderTimerRunning(now: now)
@@ -820,26 +2033,63 @@ final class StageController: PetSpriteViewDelegate {
 
     func petViewDidClick(_ view: PetSpriteView) {
         let now = Date().timeIntervalSince1970
-        _ = triggerPetClick(botId: view.botId, allowSpeakOverride: nil, now: now)
+        _ = triggerPetClick(botId: view.botId, invocationSource: .userClick, now: now)
     }
 
     func petViewDidDoubleClick(_ view: PetSpriteView) {
-        let hostHint = stateMachine.bots[view.botId]?.hostApp ?? view.botId
-        _ = OrcaWindowTracker.activateHostApp(
-            hostHint: hostHint,
-            hostMode: stateMachine.config.hostMode,
+        let now = Date().timeIntervalSince1970
+        guard let target = EntityKeyBridge.petTarget(from: view.botId) else { return }
+        let outcome = OrcaWindowTracker.focusTarget(
+            target,
+            in: latestSnapshot,
             customHostApps: stateMachine.config.customHostApps
+        )
+        if !outcome.focused {
+            showFocusFailureNotice(for: target.identifier, outcome: outcome, now: now)
+        }
+    }
+
+    func petViewContextMenu(_ view: PetSpriteView) -> NSMenu? {
+        if statusMenu == nil {
+            attachToStatusMenu()
+        }
+        guard let statusMenu else {
+            return nil
+        }
+        let target = EntityKeyBridge.petTarget(from: view.botId)
+            ?? .orcaBot(botId: BotRegistry.onboardingGuideProfileId)
+        return statusMenu.buildContextMenu(
+            for: target,
+            snapshot: latestSnapshot,
+            options: buildMenuOptions(now: Date().timeIntervalSince1970)
         )
     }
 
     func petViewMenuItems(_ view: PetSpriteView) -> [PetContextMenuItem] {
-        let botState = stateMachine.bots[view.botId]
-        return PetContextMenuModel.buildItems(
-            botId: view.botId,
-            isAnchored: botState?.isAnchored ?? false,
-            language: stateMachine.config.language,
-            isPeeked: (botState?.peekEdge ?? .none) != .none
-        )
+        // Legacy menu items are disabled; unified v0.5.0 context menus come strictly from petViewContextMenu(_:).
+        return []
+    }
+
+    private func showFocusFailureNotice(for entityId: String, outcome: HostActivationOutcome, now: Double) {
+        let lang = stateMachine.config.language
+        let message = outcome.localizedMessage(language: lang)
+            ?? WindowTrackerCore.unrecognizedTerminalHint(language: lang)
+        let expiry = now + 3.0
+        transientFocusNotices[entityId] = (text: message, expiresAt: expiry)
+        if isStageVisible {
+            ensureRenderTimerRunning(now: now)
+            syncAllPetWindows(now: now)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.05) { [weak self] in
+            guard let self else { return }
+            let t = Date().timeIntervalSince1970
+            if let current = self.transientFocusNotices[entityId], t >= current.expiresAt {
+                self.transientFocusNotices.removeValue(forKey: entityId)
+                if self.isStageVisible {
+                    self.syncAllPetWindows(now: t)
+                }
+            }
+        }
     }
 
     func petView(_ view: PetSpriteView, didChangeMenuOpen open: Bool) {
@@ -848,28 +2098,49 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     func petView(_ view: PetSpriteView, didSelectMenuAction action: PetContextMenuAction) {
-        let now = Date().timeIntervalSince1970
-        performMenuAction(action, now: now)
+        // Resolve PetTarget strictly via PersistedEntityKey (never PetTarget.fromLegacyBotId on "orca:<slug>").
+        switch action {
+        case .freeRoam(let botId):
+            if let target = EntityKeyBridge.petTarget(from: botId) {
+                handleStageAction(.freeRoam(target: target))
+            }
+        case .unpeek(let botId):
+            if let target = EntityKeyBridge.petTarget(from: botId) {
+                handleStageAction(.unpeek(target: target))
+            }
+        case .hideBot(let botId):
+            if let target = EntityKeyBridge.petTarget(from: botId) {
+                handleStageAction(.setHidden(target: target, hidden: true))
+            }
+        case .resetPositions:
+            handleStageAction(.recallAllPets)
+        case .closeStage:
+            handleStageAction(.pause(durationSec: nil))
+        }
     }
 
     @discardableResult
-    private func triggerPetClick(botId: String, allowSpeakOverride: Bool?, now: Double) -> (result: PetClickResult?, speechDispatched: Bool) {
+    private func triggerPetClick(
+        botId: String,
+        invocationSource: TTSSpeechInvocationSource,
+        now: Double
+    ) -> (result: PetClickResult?, speechDispatched: Bool) {
         guard let result = stateMachine.handlePetClicked(botId: botId, now: now) else {
             return (nil, false)
         }
-        syncRuntimeState()
+        syncRuntimeState(now: now)
         if isStageVisible {
             ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
         }
-        let shouldSpeak = (allowSpeakOverride ?? true) && result.shouldSpeak
         var dispatched = false
-        if shouldSpeak {
+        if result.shouldSpeak {
             dispatched = ttsSpeaker.speak(
                 botId: result.botId,
                 text: result.phrase,
                 language: result.language,
-                emotion: result.emotion
+                emotion: result.emotion,
+                invocationSource: invocationSource
             )
             if dispatched && ttsClient.isConfigured {
                 ttsClient.boostPolling(forSeconds: 8.0)
@@ -878,810 +2149,39 @@ final class StageController: PetSpriteViewDelegate {
         return (result, dispatched)
     }
 
-    private func performMenuAction(_ action: PetContextMenuAction, now: Double) {
-        switch action {
-        case .freeRoam(let botId):
-            stateMachine.setPeekEdge(botId: botId, edge: .none, now: now)
-            stateMachine.setFreeRoam(botId: botId, now: now)
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
+    // MARK: - Static Helpers
 
-        case .unpeek(let botId):
-            stateMachine.setPeekEdge(botId: botId, edge: .none, now: now)
-            smoothedPeekOffsetByBot.removeValue(forKey: botId)
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-
-        case .hideBot(let botId):
-            stateMachine.hideBot(botId: botId, now: now)
-            petWindows[botId]?.close()
-            petWindows.removeValue(forKey: botId)
-            syncRuntimeState()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-
-        case .resetPositions:
-            stateMachine.resetPositions(now: now)
-            syncRuntimeState()
-            windowTracker.pollNow()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-
-        case .closeStage:
-            var nextConfig = stateMachine.config
-            nextConfig.enabled = false
-            configStore.save(nextConfig)
-            stateMachine.updateConfig(nextConfig, now: now)
-            isStageVisible = false
-            hideAllPetWindows()
-            stopRenderTimer()
-            syncRuntimeState()
-            windowTracker.pollNow()
+    private static func extractOrcaSplitNamedBots(from config: StageConfig) -> Bool {
+        if case .bool(let value)? = config.unknownFields[orcaSplitStorageKey] {
+            return value
         }
+        return true
     }
 
-    // MARK: - HTTP API
-
-    private func handleHTTPRequest(_ req: ParsedHTTPRequest) -> HTTPResponse {
-        let now = Date().timeIntervalSince1970
-
-        switch (req.method, req.path) {
-        case ("GET", "/health"):
-            return .json(buildHealthJSON(now: now))
-
-        case ("GET", "/state"):
-            return .json(buildStateJSON(now: now))
-
-        case ("POST", "/event"):
-            guard let json = parseJSONObject(req.body) else {
-                return .error("invalid_json")
-            }
-            return handleEventJSON(json, now: now)
-
-        case ("POST", "/interaction"), ("POST", "/handoff"):
-            guard let json = parseJSONObject(req.body) else {
-                return .error("invalid_json")
-            }
-            return handleInteractionJSON(json, now: now)
-
-        case ("POST", "/bubble"), ("POST", "/tts-preview"):
-            guard let json = parseJSONObject(req.body) else {
-                return .error("invalid_json")
-            }
-            return handleBubbleJSON(json, now: now)
-
-        case ("POST", "/config"):
-            guard let json = parseJSONObject(req.body) else {
-                return .error("invalid_json")
-            }
-            let validation = StageConfigPatch.fromHTTPJSONObject(json, allowedPackIds: petResolver.discoveredPackIds)
-            if validation.hasRejections {
-                return .error(
-                    "forbidden_config_fields",
-                    statusCode: 403,
-                    statusText: "Forbidden",
-                    extra: ["rejected_fields": validation.rejectedFields]
-                )
-            }
-            let previousConfig = stateMachine.config
-            let updated = validation.patch.apply(to: previousConfig)
-            configStore.save(updated)
-            ttsClient.updateStatusURL(updated.effectiveTTSStatusURL(), allowNonLoopback: updated.allowNonLoopbackTts)
-            ttsSpeaker.update(
-                speakURLString: updated.effectiveTTSSpeakURL(),
-                speakCommand: updated.effectiveTTSSpeakCommand(),
-                allowNonLoopback: updated.allowNonLoopbackTts
-            )
-            stateMachine.updateConfig(updated, now: now)
-            syncRuntimeState()
-            if !updated.enabled {
-                hideAllPetWindows()
-            } else if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            windowTracker.pollNow()
-            return .json([
-                "ok": true,
-                "config": stateMachine.config.jsonObject(sanitized: true),
-                "visible": isStageVisible,
-                "active_count": stateMachine.bots.count
-            ])
-
-        case ("POST", "/reload"):
-            // Reload local config file too so users editing ~/.config/orca-pet-stage/config.json can hot-apply it
-            let diskConfig = configStore.load()
-            ttsClient.updateStatusURL(diskConfig.effectiveTTSStatusURL(), allowNonLoopback: diskConfig.allowNonLoopbackTts)
-            ttsSpeaker.update(
-                speakURLString: diskConfig.effectiveTTSSpeakURL(),
-                speakCommand: diskConfig.effectiveTTSSpeakCommand(),
-                allowNonLoopback: diskConfig.allowNonLoopbackTts
-            )
-            stateMachine.updateConfig(diskConfig, now: now)
-            reloadAssetsAndBots(config: diskConfig, now: now)
-            return .json([
-                "ok": true,
-                "discovered_bots_count": botRegistry.allKnownProfiles(config: stateMachine.config).count,
-                "discovered_pets_count": petResolver.discovery.loadedCount
-            ])
-
-        case ("POST", "/reset-positions"):
-            performMenuAction(.resetPositions, now: now)
-            return .json([
-                "ok": true,
-                "active_count": stateMachine.bots.count,
-                "hidden_bots": Array(stateMachine.hiddenBots).sorted()
-            ])
-
-        case ("POST", "/pet/action"):
-            guard let json = parseJSONObject(req.body) else {
-                return .error("invalid_json")
-            }
-            return handlePetActionJSON(json, now: now)
-
-        case ("POST", "/simulate"):
-            // Strict JSON validation: malformed non-empty JSON MUST return 400 (never silently default to demo)
-            guard let json = parseJSONObject(req.body) else {
-                return .error("invalid_json")
-            }
-            return handleSimulateJSON(json, now: now)
-
-        default:
-            return .error("not_found", statusCode: 404, statusText: "Not Found")
+    private static func runtimeState(for config: StageConfig, now: Double) -> StageRuntimeState {
+        if config.paused {
+            return config.isPaused(at: now) ? .paused : .running
         }
+        return config.enabled ? .running : .disabled
     }
 
-    private func handlePetActionJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
-        let action = (json["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch action {
-        case "click":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            let allowSpeak = JSONTypeHelper.bool(json["speak"])
-            let outcome = triggerPetClick(botId: botId, allowSpeakOverride: allowSpeak, now: now)
-            guard let res = outcome.result else {
-                return .error("bot_not_active", statusCode: 404, statusText: "Not Found")
-            }
-            return .json([
-                "ok": true,
-                "bot": res.botId,
-                "phrase": res.phrase,
-                "visual_triggered": res.visualTriggered,
-                "should_speak": res.shouldSpeak,
-                "speech_dispatched": outcome.speechDispatched
-            ])
-
-        case "anchor":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String),
-                  let x = JSONTypeHelper.double(json["x"]),
-                  let y = JSONTypeHelper.double(json["y"]) else {
-                return .error("invalid_anchor_params")
-            }
-            stateMachine.beginDrag(botId: botId, screenCenterX: x, screenBottomY: y, now: now)
-            stateMachine.endDrag(botId: botId, screenCenterX: x, screenBottomY: y, now: now)
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "bot": botId,
-                "placement": stateMachine.placements[botId]?.jsonObject() as Any? ?? NSNull()
-            ])
-
-        case "free-roam", "freeroam", "unpin":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            performMenuAction(.freeRoam(botId: botId), now: now)
-            return .json(["ok": true, "bot": botId, "anchored": false])
-
-        case "focus":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            let hostHint = stateMachine.bots[botId]?.hostApp ?? botId
-            let result = OrcaWindowTracker.activateHostApp(
-                hostHint: hostHint,
-                hostMode: stateMachine.config.hostMode,
-                customHostApps: stateMachine.config.customHostApps
-            )
-            return .json([
-                "ok": true,
-                "bot": botId,
-                "focused": result.activated,
-                "bundle_id": result.bundleId as Any? ?? NSNull()
-            ])
-
-        case "unpeek":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            performMenuAction(.unpeek(botId: botId), now: now)
-            return .json(["ok": true, "bot": botId, "peek_edge": "none"])
-
-        case "hide":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            performMenuAction(.hideBot(botId: botId), now: now)
-            return .json(["ok": true, "bot": botId, "hidden": true, "hidden_bots": Array(stateMachine.hiddenBots).sorted()])
-
-        case "show", "unhide":
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            stateMachine.unhideBot(botId: botId, now: now)
-            syncRuntimeState()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json(["ok": true, "bot": botId, "hidden": false, "hidden_bots": Array(stateMachine.hiddenBots).sorted()])
-
-        case "show-all", "unhide-all":
-            stateMachine.showAllHiddenBots(now: now)
-            syncRuntimeState()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json(["ok": true, "hidden_bots": Array(stateMachine.hiddenBots).sorted(), "active_count": stateMachine.bots.count])
-
-        case "reset-positions", "reset":
-            performMenuAction(.resetPositions, now: now)
-            return .json(["ok": true, "active_count": stateMachine.bots.count, "hidden_bots": Array(stateMachine.hiddenBots).sorted()])
-
-        case "close":
-            performMenuAction(.closeStage, now: now)
-            return .json(["ok": true, "enabled": stateMachine.config.enabled, "visible": isStageVisible])
-
-        default:
-            return .error("unknown_pet_action")
+    private static func pausedUntilMs(for config: StageConfig) -> Int64? {
+        guard config.paused, let until = config.pauseUntil, until.isFinite else {
+            return nil
         }
+        return Int64((until * 1000.0).rounded())
     }
 
-    private func handleInteractionJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
-        guard let fromBot = BotIdNormalizer.normalize((json["fromBot"] ?? json["from_bot"]) as? String),
-              let toBot = BotIdNormalizer.normalize((json["toBot"] ?? json["to_bot"]) as? String),
-              fromBot != toBot else {
-            return .error("invalid_interaction")
+    private static func statusErrorMessage(_ status: ConfigStoreStatus) -> String? {
+        switch status {
+        case .missing, .valid, .migrated:
+            return nil
+        case .corrupt(let err, _):
+            return "Corrupt configuration retained last valid copy: \(err)"
+        case .futureVersion(let found, let supported, _):
+            return "Future configuration schema v\(found) exceeds supported v\(supported); opened read-only."
+        case .insecure(let err):
+            return "Insecure configuration permissions/symlink rejected: \(err)"
         }
-        let rawKind = json["kind"] as? String
-        let kind: BotInteractionKind
-        if let rawKind, !rawKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let parsed = BotInteractionKind(fuzzy: rawKind) else {
-                return .error("invalid_interaction")
-            }
-            kind = parsed
-        } else {
-            kind = .handoff
-        }
-        let fromDisplayName = (json["fromDisplayName"] ?? json["from_display_name"]) as? String
-        let toDisplayName = (json["toDisplayName"] ?? json["to_display_name"]) as? String
-        let summary = json["summary"] as? String
-        let source = ((json["source"] ?? json["origin"]) as? String) ?? "orca"
-        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"]) ?? StageStateMachine.interactionDefaultDurationSec
-        let summon = JSONTypeHelper.bool(json["summon"]) ?? true
-
-        guard stateMachine.config.interactionEffectsEnabled else {
-            return .json(["ok": true, "interaction_id": NSNull(), "skipped": "disabled"])
-        }
-        guard let ix = stateMachine.handleInteraction(
-            fromBot: fromBot,
-            toBot: toBot,
-            fromDisplayName: fromDisplayName,
-            toDisplayName: toDisplayName,
-            kind: kind,
-            summary: summary,
-            source: source,
-            durationSec: durationSec,
-            summon: summon,
-            now: now
-        ) else {
-            return .error("invalid_interaction")
-        }
-        syncRuntimeState()
-        windowTracker.pollNow()
-        if isStageVisible {
-            ensureRenderTimerRunning(now: now)
-            syncAllPetWindows(now: now)
-        }
-        return .json([
-            "ok": true,
-            "interaction_id": ix.id,
-            "from_bot": ix.fromBot,
-            "to_bot": ix.toBot,
-            "kind": ix.kind.rawValue
-        ])
-    }
-
-    private func handleEventJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
-        let type = (json["type"] as? String ?? "agent.status").lowercased()
-
-        switch type {
-        case "workspace.changed":
-            let rawBot = json["bot"] as? String
-            let displayName = (json["displayName"] ?? json["display_name"]) as? String
-            stateMachine.handleWorkspaceChanged(bot: rawBot, displayName: displayName, now: now)
-            syncRuntimeState()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "focused_bot": stateMachine.focusedBot as Any? ?? NSNull(),
-                "engaged_bots": stateMachine.activeEngagedBotIds(now: now)
-            ])
-
-        case "sync":
-            let focusedBotProvided = json.keys.contains("focused_bot") || json.keys.contains("focusedBot")
-            let focused = (json["focused_bot"] ?? json["focusedBot"]) as? String
-            var engagedBots: [String: Double]? = nil
-            if let rawEngaged = (json["engaged_bots"] ?? json["engagedBots"]) as? [String: Any] {
-                var parsed: [String: Double] = [:]
-                for (k, v) in rawEngaged {
-                    if let num = JSONTypeHelper.double(v) {
-                        parsed[k] = num
-                    }
-                }
-                engagedBots = parsed
-            }
-            var entries: [(bot: String, displayName: String?, state: AgentEventState, message: String?)] = []
-            if let list = json["bots"] as? [[String: Any]] {
-                for item in list {
-                    guard let botId = BotIdNormalizer.normalize(item["bot"] as? String),
-                          let state = AgentEventState(fuzzy: item["state"] as? String) else {
-                        continue
-                    }
-                    let displayName = (item["displayName"] ?? item["display_name"]) as? String
-                    let msg = item["message"] as? String
-                    entries.append((bot: botId, displayName: displayName, state: state, message: msg))
-                }
-            }
-            stateMachine.handleSync(
-                entries: entries,
-                focusedBot: focused,
-                focusedBotProvided: focusedBotProvided,
-                engagedBots: engagedBots,
-                now: now
-            )
-            drainAndPlaySoundAlerts(now: now)
-            syncRuntimeState()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "synced": entries.count,
-                "active_count": stateMachine.bots.count
-            ])
-
-        default:
-            guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-                return .error("invalid_bot")
-            }
-            guard let state = AgentEventState(fuzzy: json["state"] as? String) else {
-                return .error("invalid_state")
-            }
-            let rawSource = (json["source"] ?? json["origin"]) as? String
-            let origin = PetEventOrigin.parse(raw: rawSource, defaultOrigin: .external)
-            let sourceLabel = PetEventOrigin.sanitizeSourceLabel(
-                rawSource,
-                fallback: origin == .orca ? "orca" : "external"
-            )
-            let displayName = (json["displayName"] ?? json["display_name"]) as? String
-            let outcome = json["outcome"] as? String
-            let message = json["message"] as? String
-            let activity = BotActivityKind(fuzzy: json["activity"] as? String)
-            let toolName = (json["tool"] ?? json["tool_name"] ?? json["toolName"]) as? String
-            let toolCount = JSONTypeHelper.int(json["tool_count"] ?? json["toolCount"])
-            let bigTask = JSONTypeHelper.bool(json["big_task"] ?? json["bigTask"])
-            let asyncAskTs = JSONTypeHelper.double(json["async_ask_ts"] ?? json["asyncAskTs"])
-            let hostApp = (json["host_app"] ?? json["hostApp"]) as? String
-            let turnId = (json["turn_id"] ?? json["turnId"]) as? String
-            stateMachine.handleEvent(
-                bot: botId,
-                displayName: displayName,
-                state: state,
-                outcome: outcome,
-                message: message,
-                origin: origin,
-                sourceLabel: sourceLabel,
-                activity: activity,
-                toolName: toolName,
-                toolCount: toolCount,
-                bigTask: bigTask,
-                asyncAskTs: asyncAskTs,
-                hostApp: hostApp,
-                turnId: turnId,
-                now: now
-            )
-            drainAndPlaySoundAlerts(now: now)
-            syncRuntimeState()
-            if isStageVisible {
-                ensureRenderTimerRunning(now: now)
-                syncAllPetWindows(now: now)
-            }
-            if state == .done && ttsClient.isConfigured {
-                ttsClient.boostPolling(forSeconds: 8.0)
-                ttsClient.pollOnce()
-            }
-            return .json([
-                "ok": true,
-                "bot": botId,
-                "state": state.rawValue,
-                "origin": origin.rawValue,
-                "source": sourceLabel,
-                "active_count": stateMachine.bots.count
-            ])
-        }
-    }
-
-    private func handleBubbleJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
-        guard let botId = BotIdNormalizer.normalize(json["bot"] as? String) else {
-            return .error("invalid_bot")
-        }
-        guard let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .error("missing_text")
-        }
-        let displayName = (json["displayName"] ?? json["display_name"]) as? String
-        let source = json["source"] as? String ?? "bubble"
-        let rawOrigin = (json["origin"] ?? json["source"]) as? String
-        let origin = PetEventOrigin.parse(raw: rawOrigin, defaultOrigin: .external)
-        let groupId = (json["groupId"] ?? json["group_id"]) as? String
-        let chunkIndex = JSONTypeHelper.int(json["chunkIndex"] ?? json["chunk_index"])
-        let playing = JSONTypeHelper.bool(json["playing"]) ?? false
-        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"] ?? json["duration_s"])
-        let summonIfAbsent = JSONTypeHelper.bool(json["summon"]) ?? true
-        let forceSummon = JSONTypeHelper.bool(json["force_summon"] ?? json["forceSummon"]) ?? false
-
-        guard let utt = stateMachine.handleExternalBubble(
-            bot: botId,
-            displayName: displayName,
-            text: text,
-            source: source,
-            origin: origin,
-            groupId: groupId,
-            chunkIndex: chunkIndex,
-            playing: playing,
-            durationSec: durationSec,
-            summonIfAbsent: summonIfAbsent,
-            forceSummon: forceSummon,
-            now: now
-        ) else {
-            return .error("invalid_bubble")
-        }
-        syncRuntimeState()
-        windowTracker.pollNow()
-        if isStageVisible {
-            ensureRenderTimerRunning(now: now)
-            syncAllPetWindows(now: now)
-        }
-        return .json([
-            "ok": true,
-            "bot": utt.botId,
-            "text": utt.text,
-            "source": utt.source,
-            "playing": utt.isPlaying,
-            "summoned": stateMachine.bots[utt.botId] != nil,
-            "active_count": stateMachine.bots.count
-        ])
-    }
-
-    private func handleSimulateJSON(_ json: [String: Any], now: Double) -> HTTPResponse {
-        let action = (json["action"] as? String ?? "demo").lowercased()
-
-        switch action {
-        case "demo":
-            // Auto-enable stage when user explicitly triggers Demo while disabled
-            if !stateMachine.config.enabled {
-                var enabledCfg = stateMachine.config
-                enabledCfg.enabled = true
-                configStore.save(enabledCfg)
-                stateMachine.updateConfig(enabledCfg, now: now)
-            }
-            stateMachine.simulateDemo(now: now)
-            syncRuntimeState()
-            windowTracker.pollNow()
-            if isStageVisible {
-                ensureRenderTimerRunning(now: now)
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "action": "demo",
-                "active_bots": activeBotsJSON()
-            ])
-
-        case "clear-bubbles", "clear_bubbles":
-            stateMachine.clearAllBubbles(now: now)
-            syncRuntimeState()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "action": "clear-bubbles",
-                "active_count": stateMachine.bots.count
-            ])
-
-        case "clear":
-            stateMachine.clearAll(now: now)
-            syncRuntimeState()
-            windowTracker.pollNow()
-            if isStageVisible {
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "action": "clear",
-                "active_count": stateMachine.bots.count
-            ])
-
-        case "set":
-            if let items = json["bots"] as? [[String: Any]] {
-                for item in items {
-                    guard let botId = BotIdNormalizer.normalize(item["bot"] as? String),
-                          let state = AgentEventState(fuzzy: item["state"] as? String) else { continue }
-                    let displayName = (item["displayName"] ?? item["display_name"]) as? String
-                    if let ttsText = (item["tts_text"] ?? item["ttsText"] ?? item["bubble"]) as? String, !ttsText.isEmpty {
-                        let playing = JSONTypeHelper.bool(item["playing"]) ?? false
-                        stateMachine.handleExternalBubble(
-                            bot: botId,
-                            displayName: displayName,
-                            text: ttsText,
-                            source: "tts",
-                            playing: playing,
-                            summonIfAbsent: false,
-                            isSimulated: true,
-                            now: now
-                        )
-                    }
-                    let msg = item["message"] as? String
-                    stateMachine.handleAgentStatus(
-                        bot: botId,
-                        displayName: displayName,
-                        state: state,
-                        message: msg,
-                        isSimulated: true,
-                        now: now
-                    )
-                }
-            }
-            syncRuntimeState()
-            windowTracker.pollNow()
-            if isStageVisible {
-                ensureRenderTimerRunning(now: now)
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "action": "set",
-                "active_bots": activeBotsJSON()
-            ])
-
-        default:
-            guard let state = AgentEventState(fuzzy: action) else {
-                return .error("unknown_simulate_action")
-            }
-            let fallbackBot = botRegistry.demoProfiles(config: stateMachine.config).first?.id ?? "atlas"
-            let botId = BotIdNormalizer.normalize(json["bot"] as? String) ?? fallbackBot
-            let displayName = (json["displayName"] ?? json["display_name"]) as? String
-            if let ttsText = (json["tts_text"] ?? json["ttsText"] ?? json["bubble"]) as? String, !ttsText.isEmpty {
-                let playing = JSONTypeHelper.bool(json["playing"]) ?? false
-                stateMachine.handleExternalBubble(
-                    bot: botId,
-                    displayName: displayName,
-                    text: ttsText,
-                    source: "tts",
-                    playing: playing,
-                    summonIfAbsent: false,
-                    isSimulated: true,
-                    now: now
-                )
-            }
-            let msg = json["message"] as? String
-            stateMachine.handleAgentStatus(
-                bot: botId,
-                displayName: displayName,
-                state: state,
-                message: msg,
-                isSimulated: true,
-                now: now
-            )
-            syncRuntimeState()
-            windowTracker.pollNow()
-            if isStageVisible {
-                ensureRenderTimerRunning(now: now)
-                syncAllPetWindows(now: now)
-            }
-            return .json([
-                "ok": true,
-                "action": action,
-                "bot": botId,
-                "active_bots": activeBotsJSON()
-            ])
-        }
-    }
-
-    private func activeBotsJSON() -> [[String: Any]] {
-        let cfg = stateMachine.config
-        let defaultBaselineY = SlotAllocator.freeRoamBaselineY(
-            orcaAppKitFrame: lastOrcaAppKitFrame,
-            spriteHeight: stateMachine.spriteHeight,
-            dockEdge: cfg.dockEdge,
-            bottomSafeInset: cfg.bottomSafeInset
-        )
-        return stateMachine.orderedBots.map { bot in
-            let profile = botRegistry.profile(for: bot.botId, config: cfg)
-            let pack = petResolver.resolvePack(for: profile, config: cfg)
-            let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
-            return bot.jsonObject(petPackId: pack.id, screenPosition: pos)
-        }
-    }
-
-    private func discoveredBotsJSON() -> [[String: Any]] {
-        let cfg = stateMachine.config
-        return botRegistry.allKnownProfiles(config: cfg).map { profile in
-            let pack = petResolver.resolvePack(for: profile, config: cfg)
-            let rawExplicit = cfg.botPets[profile.id]
-            let safeExplicit: Any = {
-                guard let rawExplicit else { return NSNull() }
-                if rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~") {
-                    return PathRedactor.redact(rawExplicit)
-                }
-                return rawExplicit
-            }()
-            return [
-                "id": profile.id,
-                "displayName": profile.displayName,
-                "display_name": profile.displayName,
-                "accentColor": profile.accentColorHex,
-                "source": profile.source,
-                "explicitPetId": safeExplicit,
-                "assignedPetId": pack.id,
-                "assignedPetName": pack.manifest.displayName,
-                "isProcedural": pack.isProcedural,
-                "hidden": stateMachine.hiddenBots.contains(profile.id),
-                "anchored": stateMachine.placements[profile.id] != nil
-            ]
-        }
-    }
-
-    /// Minimal, non-sensitive health summary (no plaintext `config` echo).
-    private func buildHealthJSON(now: Double) -> [String: Any] {
-        let decision = windowTracker.lastDecision
-        let knownBots = botRegistry.allKnownProfiles(config: stateMachine.config)
-        let petsCount = petResolver.discovery.loadedCount
-        let visiblePetPanels = petWindows.values.filter { $0.isPetVisible }.count
-        let visibleBubblePanels = petWindows.values.filter { $0.isBubbleVisible }.count
-        return [
-            "ok": true,
-            "status": "ok",
-            "version": Self.versionString,
-            "pid": ProcessInfo.processInfo.processIdentifier,
-            "port": Int(port),
-            "visible": isStageVisible,
-            "visibility_reason": decision.reason,
-            "orca_frontmost": decision.orcaFrontmost,
-            "host_mode": stateMachine.config.hostMode.rawValue,
-            "hostMode": stateMachine.config.hostMode.rawValue,
-            "active_host": decision.activeHost as Any? ?? NSNull(),
-            "activeHost": decision.activeHost as Any? ?? NSNull(),
-            "active_host_name": decision.activeHostName as Any? ?? NSNull(),
-            "activeHostName": decision.activeHostName as Any? ?? NSNull(),
-            "enabled": stateMachine.config.enabled,
-            "appearance_scope": stateMachine.config.appearanceScope.rawValue,
-            "dock_edge": stateMachine.config.dockEdge.rawValue,
-            "resolved_dock_mode": stateMachine.resolvedDockMode.rawValue,
-            "discovered_bots_count": knownBots.count,
-            "discovered_pets_count": petsCount,
-            "using_procedural_fallback": petsCount == 0,
-            "active_count": stateMachine.bots.count,
-            "hidden_count": stateMachine.hiddenBots.count,
-            "anchored_count": stateMachine.placements.count,
-            "pet_window_count": petWindows.count,
-            "visible_pet_windows": visiblePetPanels,
-            "visible_bubble_windows": visibleBubblePanels,
-            "tts_configured": ttsClient.isConfigured,
-            "tts_online": ttsClient.isConfigured && stateMachine.ttsMatcher.daemonOnline,
-            "tts_speak_configured": ttsSpeaker.isConfigured,
-            "render_sleeping": renderTimer == nil,
-            "render_interval_ms": renderTimer == nil ? 0 : currentRenderIntervalMs,
-            "uptime_s": ((now - startedAt) * 10.0).rounded() / 10.0
-        ]
-    }
-
-    /// Sanitized state snapshot: redacts local filesystem paths, masks `ttsSpeakCommand`,
-    /// and never dumps historical private chat transcripts from `tts_cache`.
-    private func buildStateJSON(now: Double) -> [String: Any] {
-        let decision = windowTracker.lastDecision
-        let rectDict: (CGRect?) -> Any = { rect in
-            guard let r = rect else { return NSNull() }
-            return [
-                "x": Double(r.origin.x),
-                "y": Double(r.origin.y),
-                "width": Double(r.size.width),
-                "height": Double(r.size.height)
-            ]
-        }
-
-        var placementsDict: [String: Any] = [:]
-        for (botId, placement) in stateMachine.placements {
-            placementsDict[botId] = placement.jsonObject()
-        }
-
-        var engagedTimestamps: [String: Double] = [:]
-        for (botId, ts) in stateMachine.engagedAtByBot {
-            engagedTimestamps[botId] = ts
-        }
-
-        let currentPlayingSummary: Any = {
-            guard let cur = stateMachine.ttsMatcher.currentPlaying, cur.isPlaying else {
-                return NSNull()
-            }
-            return [
-                "bot": cur.botId,
-                "source": cur.source,
-                "is_playing": cur.isPlaying,
-                "is_synthesizing": cur.isSynthesizing
-            ]
-        }()
-
-        return [
-            "ok": true,
-            "version": Self.versionString,
-            "visible": isStageVisible,
-            "visibility_reason": decision.reason,
-            "orca_frontmost": decision.orcaFrontmost,
-            "host_mode": stateMachine.config.hostMode.rawValue,
-            "hostMode": stateMachine.config.hostMode.rawValue,
-            "active_host": decision.activeHost as Any? ?? NSNull(),
-            "activeHost": decision.activeHost as Any? ?? NSNull(),
-            "active_host_name": decision.activeHostName as Any? ?? NSNull(),
-            "activeHostName": decision.activeHostName as Any? ?? NSNull(),
-            "orca_frame": rectDict(decision.orcaAppKitFrame),
-            "stage_frame": rectDict(decision.stageAppKitFrame),
-            "focused_bot": stateMachine.focusedBot as Any? ?? NSNull(),
-            "engaged_bots": stateMachine.activeEngagedBotIds(now: now),
-            "engaged_timestamps": engagedTimestamps,
-            "appearance_scope": stateMachine.config.appearanceScope.rawValue,
-            "dock_edge": stateMachine.config.dockEdge.rawValue,
-            "resolved_dock_mode": stateMachine.resolvedDockMode.rawValue,
-            "engaged_window_sec": stateMachine.config.engagedWindowSec,
-            "max_concurrent_pets": stateMachine.config.maxConcurrentPets,
-            "config": stateMachine.config.jsonObject(sanitized: true),
-            "discovered_bots": discoveredBotsJSON(),
-            "discovered_pets": petResolver.discovery.packs.map { $0.jsonSummary(sanitized: true) },
-            "discovered_pets_count": petResolver.discovery.loadedCount,
-            "scanned_pets_dirs": petResolver.discovery.scannedDirectories.map { PathRedactor.redact($0) },
-            "using_procedural_fallback": petResolver.discovery.loadedCount == 0,
-            "active_count": stateMachine.bots.count,
-            "active_bots": activeBotsJSON(),
-            "active_interactions": stateMachine.activeInteractions(now: now).map { $0.jsonObject() },
-            "fullscreen_hidden": isFullscreenHidden,
-            "option_passthrough": isOptionPassthroughActive,
-            "hidden_bots": Array(stateMachine.hiddenBots).sorted(),
-            "placements": placementsDict,
-            "pet_window_count": petWindows.count,
-            "visible_pet_windows": petWindows.values.filter { $0.isPetVisible }.count,
-            "visible_bubble_windows": petWindows.values.filter { $0.isBubbleVisible }.count,
-            "tts_configured": ttsClient.isConfigured,
-            "tts_online": ttsClient.isConfigured && stateMachine.ttsMatcher.daemonOnline,
-            "tts_speak_configured": ttsSpeaker.isConfigured,
-            "tts_playing": stateMachine.ttsMatcher.isPlayingAny,
-            "tts_current": currentPlayingSummary,
-            "tts_cache_count": stateMachine.ttsMatcher.latestByBot.count,
-            "render_sleeping": renderTimer == nil,
-            "render_interval_ms": renderTimer == nil ? 0 : currentRenderIntervalMs,
-            "timestamp": now
-        ]
-    }
-
-    private func parseJSONObject(_ data: Data) -> [String: Any]? {
-        guard !data.isEmpty else { return [:] }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 }

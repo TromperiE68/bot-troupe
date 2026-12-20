@@ -21,6 +21,7 @@ final class PixelBubbleRenderer {
         let text: String
         let kind: BubbleKind
         let displayName: String
+        let cwdBasename: String?
         let language: StageLanguage
         let isDark: Bool
         let isAsking: Bool
@@ -33,6 +34,7 @@ final class PixelBubbleRenderer {
         let tailTipX: CGFloat
         let tailDirection: BubbleTailDirection
         let headerText: String
+        let sanitizedBasename: String?
         let accentColor: BotRGB
         let statusTag: String?
         let bubbleKind: BubbleKind
@@ -49,6 +51,7 @@ final class PixelBubbleRenderer {
             tailTipX: CGFloat,
             tailDirection: BubbleTailDirection,
             headerText: String,
+            cwdBasename: String? = nil,
             accentColor: BotRGB,
             statusTag: String?,
             bubbleKind: BubbleKind,
@@ -63,7 +66,16 @@ final class PixelBubbleRenderer {
             self.panelSize = panelSize
             self.tailTipX = tailTipX
             self.tailDirection = tailDirection
-            self.headerText = headerText
+            self.headerText = BubbleTextSanitizer.sanitizeDisplayText(
+                headerText,
+                maxLength: StageProtocol.maxDisplayNameLength,
+                preserveNewlines: false
+            )
+            // Enforce strict basename-only sanitation so full paths can never reach the renderer.
+            self.sanitizedBasename = BubbleTextSanitizer.sanitizeBasename(
+                cwdBasename,
+                maxLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
+            )
             self.accentColor = accentColor
             self.statusTag = statusTag
             self.bubbleKind = bubbleKind
@@ -211,17 +223,31 @@ final class PixelBubbleRenderer {
         language: StageLanguage,
         isDark: Bool,
         isAsking: Bool = false,
-        isInteraction: Bool = false
+        isInteraction: Bool = false,
+        cwdBasename: String? = nil
     ) -> CachedMetrics? {
         guard let bubble = bot.bubble, bubble.alpha > 0.01, !bubble.text.isEmpty else {
             return nil
         }
 
+        let safeText = BubbleTextSanitizer.sanitizeDisplayText(bubble.text)
+        guard !safeText.isEmpty else { return nil }
+        let safeHeader = BubbleTextSanitizer.sanitizeDisplayText(
+            bot.displayName,
+            maxLength: StageProtocol.maxDisplayNameLength,
+            preserveNewlines: false
+        )
+        let safeBasename = BubbleTextSanitizer.sanitizeBasename(
+            cwdBasename,
+            maxLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
+        )
+
         let flags = resolveFlags(kind: bubble.kind, isAsking: isAsking, isInteraction: isInteraction)
         let key = CacheKey(
-            text: bubble.text,
+            text: safeText,
             kind: bubble.kind,
-            displayName: bot.displayName,
+            displayName: safeHeader,
+            cwdBasename: safeBasename,
             language: language,
             isDark: isDark,
             isAsking: flags.asking,
@@ -249,12 +275,15 @@ final class PixelBubbleRenderer {
         let extraLeftPad: CGFloat = flags.asking ? 4.0 : 0.0
         let iconLeadWidth: CGFloat = flags.asking ? 18.0 : (flags.interaction ? 18.0 : 14.0)
         let maxTextWidth = maxBubbleWidth - horizontalPadding * 2 - px * 2 - extraLeftPad
-        let lines = wrapText(bubble.text, maxWidth: maxTextWidth)
+        let lines = wrapText(safeText, maxWidth: maxTextWidth)
         let bodyLineHeight: CGFloat = 16.5
         let headerHeight: CGFloat = 15.0
 
-        // Account for leading icon badge + header text + full " · <tag>" suffix
-        var contentWidth: CGFloat = measureWidth(bot.displayName, font: headerFont) + iconLeadWidth
+        // Account for leading icon badge + header text + optional safe basename + " · <tag>" suffix
+        var contentWidth: CGFloat = measureWidth(safeHeader, font: headerFont) + iconLeadWidth
+        if let base = safeBasename {
+            contentWidth += measureWidth("· \(base)", font: tagFont) + 6.0
+        }
         if let tag = statusTag {
             contentWidth += measureWidth("· \(tag)", font: tagFont) + 8.0
         }
@@ -293,7 +322,8 @@ final class PixelBubbleRenderer {
         isDark: Bool = PixelBubbleRenderer.isSystemDarkMode(),
         popInProgress: CGFloat = 1.0,
         isAsking: Bool = false,
-        isInteraction: Bool = false
+        isInteraction: Bool = false,
+        cwdBasename: String? = nil
     ) -> SingleBubbleLayout? {
         guard let bubble = bot.bubble, bubble.alpha > 0.01, !bubble.text.isEmpty,
               let metrics = measureMetrics(
@@ -301,7 +331,8 @@ final class PixelBubbleRenderer {
                 language: language,
                 isDark: isDark,
                 isAsking: isAsking,
-                isInteraction: isInteraction
+                isInteraction: isInteraction,
+                cwdBasename: cwdBasename
               ) else {
             return nil
         }
@@ -327,6 +358,7 @@ final class PixelBubbleRenderer {
             tailTipX: tailTipX,
             tailDirection: tailDirection,
             headerText: bot.displayName,
+            cwdBasename: cwdBasename,
             accentColor: accent,
             statusTag: metrics.statusTag,
             bubbleKind: bubble.kind,
@@ -480,11 +512,31 @@ final class PixelBubbleRenderer {
         ]
         let namePoint = NSPoint(x: nameX, y: headerBaselineY)
         let maxHeaderW = max(24.0, r.maxX - horizontalPadding - p - namePoint.x)
-        let headerStr = truncateLine(layout.headerText, font: headerFont, maxWidth: maxHeaderW)
+        let headerReserveForSuffix: CGFloat = (layout.sanitizedBasename != nil || layout.statusTag != nil) ? 56.0 : 0.0
+        let effectiveHeaderMaxW = max(24.0, min(maxHeaderW, max(24.0, maxHeaderW - headerReserveForSuffix)))
+        let headerStr = truncateLine(layout.headerText, font: headerFont, maxWidth: effectiveHeaderMaxW)
         (headerStr as NSString).draw(at: namePoint, withAttributes: nameAttrs)
 
+        var suffixX = namePoint.x + (headerStr as NSString).size(withAttributes: nameAttrs).width + 4.0
+
+        if let base = layout.sanitizedBasename {
+            let baseAttrs: [NSAttributedString.Key: Any] = [
+                .font: tagFont,
+                .foregroundColor: pal.mutedTag
+            ]
+            let reserveForTag: CGFloat = layout.statusTag != nil ? 38.0 : 0.0
+            let remainingBaseW = r.maxX - horizontalPadding - p - suffixX - reserveForTag
+            if remainingBaseW > 20.0 {
+                let baseText = truncateLine("· \(base)", font: tagFont, maxWidth: remainingBaseW)
+                (baseText as NSString).draw(
+                    at: NSPoint(x: suffixX, y: headerBaselineY + 0.5),
+                    withAttributes: baseAttrs
+                )
+                suffixX += (baseText as NSString).size(withAttributes: baseAttrs).width + 4.0
+            }
+        }
+
         if let tag = layout.statusTag {
-            let nameW = (headerStr as NSString).size(withAttributes: nameAttrs).width
             let tagColor: NSColor = {
                 if layout.isAsking || layout.isInteraction {
                     return pal.mutedTag
@@ -499,12 +551,11 @@ final class PixelBubbleRenderer {
                 .font: tagFont,
                 .foregroundColor: tagColor
             ]
-            let tagX = namePoint.x + nameW + 4.0
-            let remainingTagW = r.maxX - horizontalPadding - p - tagX
+            let remainingTagW = r.maxX - horizontalPadding - p - suffixX
             if remainingTagW > 18.0 {
                 let tagText = truncateLine("· \(tag)", font: tagFont, maxWidth: remainingTagW)
                 (tagText as NSString).draw(
-                    at: NSPoint(x: tagX, y: headerBaselineY + 0.5),
+                    at: NSPoint(x: suffixX, y: headerBaselineY + 0.5),
                     withAttributes: tagAttrs
                 )
             }

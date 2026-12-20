@@ -217,4 +217,126 @@ public enum SlotAllocator {
         }
         return result
     }
+
+    /// Maps simplified v0.5.0 `DisplayMode` to an effective dock edge so `.aboveComposer`
+    /// (an Orca-only layout zone) never floats pets mid-screen in `.desktop` mode.
+    public static func effectiveDockEdge(for displayMode: DisplayMode, configured: DockEdge) -> DockEdge {
+        switch displayMode {
+        case .desktop:
+            return (configured == .aboveComposer) ? .auto : configured
+        case .follow:
+            return configured
+        }
+    }
+
+    /// Computes desktop baseline Y (AppKit bottom-left) neatly above the visible screen bottom / Dock.
+    public static func desktopBaselineY(visibleFrame: CGRect, inset: Double = 4.0) -> Double {
+        (Double(visibleFrame.minY) + max(0.0, inset)).rounded()
+    }
+
+    /// Preserves existing non-overlapping slots across Snapshot updates and assigns fresh slots
+    /// deterministically for newly entering entities.
+    public static func stableSlotMap(
+        entityIds: [String],
+        existingSlots: [String: Double],
+        stageWidth: Double,
+        spriteWidth: Double,
+        dockEdge: DockEdge = .auto
+    ) -> [String: Double] {
+        let bounds = horizontalBounds(stageWidth: stageWidth, spriteWidth: spriteWidth)
+        let minSeparation = max(72.0, spriteWidth * 0.82)
+        let mode = resolvedDockMode(dockEdge: dockEdge, stageWidth: stageWidth)
+
+        let uniqueIds = Array(Set(entityIds)).sorted()
+        var result: [String: Double] = [:]
+
+        // First retain valid existing slots in deterministic order, resolving collisions only if needed.
+        let orderedExisting = uniqueIds.filter { existingSlots[$0] != nil }.sorted { lhs, rhs in
+            let lx = existingSlots[lhs] ?? 0.0
+            let rx = existingSlots[rhs] ?? 0.0
+            if mode == .bottomRight {
+                if lx != rx { return lx > rx }
+            } else {
+                if lx != rx { return lx < rx }
+            }
+            return lhs < rhs
+        }
+
+        for id in orderedExisting {
+            guard let raw = existingSlots[id] else { continue }
+            let clamped = min(max(raw.rounded(), bounds.lo), bounds.hi)
+            let overlaps = result.values.contains { abs($0 - clamped) < minSeparation }
+            if !overlaps || bounds.hi <= bounds.lo {
+                result[id] = clamped
+            } else {
+                result[id] = allocateSlot(
+                    for: id,
+                    occupied: result,
+                    stageWidth: stageWidth,
+                    spriteWidth: spriteWidth,
+                    dockEdge: dockEdge
+                )
+            }
+        }
+
+        // Allocate fresh slots for new entities without shifting already-seated pets.
+        for id in uniqueIds where result[id] == nil {
+            result[id] = allocateSlot(
+                for: id,
+                occupied: result,
+                stageWidth: stageWidth,
+                spriteWidth: spriteWidth,
+                dockEdge: dockEdge
+            )
+        }
+        return result
+    }
+
+    /// Computes non-overlapping collaboration pair targets within `bounds` while keeping pair distance
+    /// between `minSpacing` and `maxSpacing`.
+    public static func interactionPairTargets(
+        fromX: Double,
+        toX: Double,
+        bounds: (lo: Double, hi: Double),
+        spriteWidth: Double,
+        maxSpacing: Double
+    ) -> (fromX: Double, toX: Double) {
+        let minSep = max(108.0, spriteWidth * 1.15)
+        let maxSep = max(minSep, maxSpacing)
+        let availableWidth = max(0.0, bounds.hi - bounds.lo)
+        let effectiveMaxSep = min(maxSep, availableWidth)
+        let effectiveMinSep = min(minSep, availableWidth)
+        let dist = abs(fromX - toX)
+
+        if dist <= effectiveMaxSep && dist >= effectiveMinSep {
+            return (
+                fromX: min(max(fromX, bounds.lo), bounds.hi).rounded(),
+                toX: min(max(toX, bounds.lo), bounds.hi).rounded()
+            )
+        }
+
+        let targetSep = min(max(dist, effectiveMinSep), effectiveMaxSep)
+        let rawMid = (fromX + toX) * 0.5
+        let midLo = bounds.lo + targetSep * 0.5
+        let midHi = max(midLo, bounds.hi - targetSep * 0.5)
+        let mid = min(max(rawMid, midLo), midHi)
+        let fromOnLeft = (fromX <= toX)
+        let newFromX = min(max(fromOnLeft ? (mid - targetSep * 0.5) : (mid + targetSep * 0.5), bounds.lo), bounds.hi).rounded()
+        let newToX = min(max(fromOnLeft ? (mid + targetSep * 0.5) : (mid - targetSep * 0.5), bounds.lo), bounds.hi).rounded()
+        return (fromX: newFromX, toX: newToX)
+    }
+
+    public static func offscreenEntryX(targetX: Double, stageWidth: Double, spriteWidth: Double) -> Double {
+        let offscreenMargin = spriteWidth * 0.5 + 14.0
+        let distLeft = targetX
+        let distRight = stageWidth - targetX
+        return (distLeft <= distRight) ? -offscreenMargin : (stageWidth + offscreenMargin)
+    }
+
+    public static func offscreenExitX(currentX: Double, stageWidth: Double, spriteWidth: Double) -> Double {
+        let offscreenMargin = spriteWidth * 0.5 + 16.0
+        let distLeft = currentX
+        let distRight = stageWidth - currentX
+        return (distLeft <= distRight) ? -offscreenMargin : (stageWidth + offscreenMargin)
+    }
 }

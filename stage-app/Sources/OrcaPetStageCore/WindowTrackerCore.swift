@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 public struct CGWindowSnapshot: Equatable, Sendable {
@@ -99,6 +100,316 @@ public struct WindowTrackDecision: Equatable, Sendable {
     }
 }
 
+// MARK: - v0.5.0 Host Verification, Activation & Stage Display Models
+
+public struct HostProcessCandidate: Equatable, Sendable {
+    public let pid: Int32
+    public let uid: UInt32
+    public let bundleId: String?
+    public let infoPlistBundleId: String?
+    public let appName: String
+    public let executablePath: String?
+    public let startedAtMs: Int64?
+    public let isRegularApp: Bool
+    public let isHidden: Bool
+    public let isTerminated: Bool
+
+    public init(
+        pid: Int32,
+        uid: UInt32,
+        bundleId: String? = nil,
+        infoPlistBundleId: String? = nil,
+        appName: String = "",
+        executablePath: String? = nil,
+        startedAtMs: Int64? = nil,
+        isRegularApp: Bool = true,
+        isHidden: Bool = false,
+        isTerminated: Bool = false
+    ) {
+        self.pid = pid
+        self.uid = uid
+        self.bundleId = bundleId
+        self.infoPlistBundleId = infoPlistBundleId
+        self.appName = appName
+        self.executablePath = executablePath
+        self.startedAtMs = startedAtMs
+        self.isRegularApp = isRegularApp
+        self.isHidden = isHidden
+        self.isTerminated = isTerminated
+    }
+}
+
+public enum HostVerificationFailure: String, Codable, Equatable, Hashable, Sendable, Error {
+    case unbound = "unbound"
+    case invalidBundleId = "invalid_bundle_id"
+    case untrustedHost = "untrusted_host"
+    case partialPidPairing = "partial_pid_pairing"
+    case hostNotRunning = "host_not_running"
+    case userMismatch = "user_mismatch"
+    case helperOrNonRegularApp = "helper_or_non_regular_app"
+    case bundleMismatch = "bundle_mismatch"
+    case pidMismatch = "pid_mismatch"
+    case pidReuseDetected = "pid_reuse_detected"
+    case ambiguousMultipleInstances = "ambiguous_multiple_instances"
+    case remoteOrNestedSuppressed = "remote_or_nested_suppressed"
+    case activationFailed = "activation_failed"
+
+    /// Lossless projection onto frozen `StageContracts.HostUnavailableReason`.
+    public var contractReason: HostUnavailableReason {
+        switch self {
+        case .unbound, .invalidBundleId, .untrustedHost, .remoteOrNestedSuppressed:
+            return .unbound
+        case .userMismatch, .helperOrNonRegularApp, .bundleMismatch:
+            return .bundleMismatch
+        case .pidMismatch, .pidReuseDetected, .partialPidPairing:
+            return .pidMismatch
+        case .hostNotRunning, .ambiguousMultipleInstances, .activationFailed:
+            return .hostNotRunning
+        }
+    }
+}
+
+public struct HostActivationOutcome: Equatable, Sendable {
+    public let focused: Bool
+    public let bundleId: String?
+    public let pid: Int32?
+    public let failure: HostVerificationFailure?
+    public let candidateCount: Int
+    public let contractResult: HostFocusResult
+    public let note: String?
+
+    public init(
+        focused: Bool,
+        bundleId: String? = nil,
+        pid: Int32? = nil,
+        failure: HostVerificationFailure? = nil,
+        candidateCount: Int = 0,
+        contractResult: HostFocusResult,
+        note: String? = nil
+    ) {
+        self.focused = focused
+        self.bundleId = bundleId
+        self.pid = pid
+        self.failure = failure
+        self.candidateCount = max(0, candidateCount)
+        self.contractResult = contractResult
+        self.note = note
+    }
+
+    public func localizedMessage(language: StageLanguage) -> String? {
+        if focused {
+            switch language {
+            case .zh:
+                return "已激活应用（不保证切换至具体标签页）"
+            case .en:
+                return "Activated host app (exact tab switching is not guaranteed)"
+            }
+        }
+        guard let failure else { return nil }
+        switch (language, failure) {
+        case (.zh, .unbound), (.zh, .invalidBundleId):
+            return WindowTrackerCore.unrecognizedTerminalHint(language: .zh)
+        case (.en, .unbound), (.en, .invalidBundleId):
+            return WindowTrackerCore.unrecognizedTerminalHint(language: .en)
+        case (.zh, .untrustedHost):
+            return "宿主应用不在受信白名单"
+        case (.en, .untrustedHost):
+            return "Host app is not trusted"
+        case (.zh, .partialPidPairing):
+            return "宿主进程标识不完整"
+        case (.en, .partialPidPairing):
+            return "Incomplete host process identity"
+        case (.zh, .hostNotRunning):
+            return "宿主应用未运行"
+        case (.en, .hostNotRunning):
+            return "Host app is not running"
+        case (.zh, .userMismatch):
+            return "宿主进程不属于当前用户"
+        case (.en, .userMismatch):
+            return "Host process belongs to another user"
+        case (.zh, .helperOrNonRegularApp):
+            return "拒绝激活非主窗口或辅助进程"
+        case (.en, .helperOrNonRegularApp):
+            return "Refused to activate helper or non-regular app"
+        case (.zh, .bundleMismatch):
+            return "宿主应用身份不匹配"
+        case (.en, .bundleMismatch):
+            return "Host app identity mismatch"
+        case (.zh, .pidMismatch):
+            return "原宿主进程已退出或变更"
+        case (.en, .pidMismatch):
+            return "Bound host process exited or changed"
+        case (.zh, .pidReuseDetected):
+            return "检测到 PID 复用，已拒绝跳转"
+        case (.en, .pidReuseDetected):
+            return "PID reuse detected; focus refused"
+        case (.zh, .ambiguousMultipleInstances):
+            return "存在多个同名宿主实例，无法唯一确定"
+        case (.en, .ambiguousMultipleInstances):
+            return "Multiple host instances running; cannot disambiguate"
+        case (.zh, .remoteOrNestedSuppressed):
+            return "远端或嵌套会话未绑定本机宿主"
+        case (.en, .remoteOrNestedSuppressed):
+            return "Remote or nested session has no local host binding"
+        case (.zh, .activationFailed):
+            return "激活宿主应用失败"
+        case (.en, .activationFailed):
+            return "Failed to activate host app"
+        }
+    }
+}
+
+public protocol HostProcessInspecting: Sendable {
+    func currentUserID() -> UInt32
+    func runningCandidates() -> [HostProcessCandidate]
+    func frontmostCandidate() -> HostProcessCandidate?
+}
+
+public protocol HostAppActivating: Sendable {
+    /// Activates an already-verified running application process without launching programs or guessing by name.
+    func activate(pid: Int32, bundleId: String) -> Bool
+}
+
+public struct StageDisplayContext: Equatable, Sendable {
+    public let displayMode: DisplayMode
+    public let enabled: Bool
+    public let frontmost: HostProcessCandidate?
+    public let runningCandidates: [HostProcessCandidate]
+    public let windows: [CGWindowSnapshot]
+    public let ownPID: Int32
+    public let currentUID: UInt32
+    public let primaryScreenHeight: CGFloat
+    public let activeScreenVisibleFrame: CGRect?
+    public let isScreenLocked: Bool
+    public let isFullscreenOccluded: Bool
+    public let customHostApps: [String]
+    public let isInteracting: Bool
+    public let wasHostFrontmost: Bool
+    public let previousActiveHostPID: Int32?
+    public let stageHeight: CGFloat
+    public let bottomInset: CGFloat
+    public let toleranceMs: Int64
+
+    public init(
+        displayMode: DisplayMode = .follow,
+        enabled: Bool = true,
+        frontmost: HostProcessCandidate?,
+        runningCandidates: [HostProcessCandidate],
+        windows: [CGWindowSnapshot] = [],
+        ownPID: Int32,
+        currentUID: UInt32 = Darwin.getuid(),
+        primaryScreenHeight: CGFloat = 900.0,
+        activeScreenVisibleFrame: CGRect? = nil,
+        isScreenLocked: Bool = false,
+        isFullscreenOccluded: Bool = false,
+        customHostApps: [String] = [],
+        isInteracting: Bool = false,
+        wasHostFrontmost: Bool = false,
+        previousActiveHostPID: Int32? = nil,
+        stageHeight: CGFloat = WindowTrackerCore.defaultStageHeight,
+        bottomInset: CGFloat = WindowTrackerCore.defaultBottomInset,
+        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs
+    ) {
+        self.displayMode = displayMode
+        self.enabled = enabled
+        self.frontmost = frontmost
+        self.runningCandidates = runningCandidates
+        self.windows = windows
+        self.ownPID = ownPID
+        self.currentUID = currentUID
+        self.primaryScreenHeight = primaryScreenHeight
+        self.activeScreenVisibleFrame = activeScreenVisibleFrame
+        self.isScreenLocked = isScreenLocked
+        self.isFullscreenOccluded = isFullscreenOccluded
+        self.customHostApps = customHostApps
+        self.isInteracting = isInteracting
+        self.wasHostFrontmost = wasHostFrontmost
+        self.previousActiveHostPID = previousActiveHostPID
+        self.stageHeight = stageHeight
+        self.bottomInset = bottomInset
+        self.toleranceMs = toleranceMs
+    }
+}
+
+public struct EntityDisplayState: Equatable, Sendable {
+    public let entityId: String
+    public let target: PetTarget
+    public let harness: HarnessID
+    public let urgency: UrgencyLevel
+    public let activity: BotActivityKind?
+    public let badgeCount: Int
+    public let winningSessionKey: SessionKey?
+    public let winningHostBinding: HostBinding?
+    public let visible: Bool
+    public let temporarilyVisibleUnbound: Bool
+    public let matchedHostPID: Int32?
+    public let matchedHostBundleId: String?
+    public let hostHintMessage: String?
+    public let reason: String
+
+    public init(
+        entityId: String,
+        target: PetTarget,
+        harness: HarnessID,
+        urgency: UrgencyLevel,
+        activity: BotActivityKind?,
+        badgeCount: Int,
+        winningSessionKey: SessionKey?,
+        winningHostBinding: HostBinding?,
+        visible: Bool,
+        temporarilyVisibleUnbound: Bool,
+        matchedHostPID: Int32?,
+        matchedHostBundleId: String?,
+        hostHintMessage: String?,
+        reason: String
+    ) {
+        self.entityId = entityId
+        self.target = target
+        self.harness = harness
+        self.urgency = urgency
+        self.activity = activity
+        self.badgeCount = badgeCount
+        self.winningSessionKey = winningSessionKey
+        self.winningHostBinding = winningHostBinding
+        self.visible = visible
+        self.temporarilyVisibleUnbound = temporarilyVisibleUnbound
+        self.matchedHostPID = matchedHostPID
+        self.matchedHostBundleId = matchedHostBundleId
+        self.hostHintMessage = hostHintMessage
+        self.reason = reason
+    }
+}
+
+public struct StageDisplayDecision: Equatable, Sendable {
+    public let visible: Bool
+    public let visibleEntityIds: [String]
+    public let entities: [EntityDisplayState]
+    public let windowDecision: WindowTrackDecision
+    public let unrecognizedHostHints: [String: String]
+    public let reason: String
+
+    public init(
+        visible: Bool,
+        visibleEntityIds: [String],
+        entities: [EntityDisplayState],
+        windowDecision: WindowTrackDecision,
+        unrecognizedHostHints: [String: String],
+        reason: String
+    ) {
+        self.visible = visible
+        self.visibleEntityIds = visibleEntityIds
+        self.entities = entities
+        self.windowDecision = windowDecision
+        self.unrecognizedHostHints = unrecognizedHostHints
+        self.reason = reason
+    }
+}
+
+enum HostProcessResolution: Equatable, Sendable {
+    case matched(HostProcessCandidate)
+    case rejected(failure: HostVerificationFailure, candidateCount: Int)
+}
+
 public enum WindowTrackerCore {
     public static let orcaBundleID = "com.stablyai.orca"
     public static let minOrcaWidth: CGFloat = 360.0
@@ -106,13 +417,20 @@ public enum WindowTrackerCore {
     public static let defaultStageHeight: CGFloat = 240.0
     public static let defaultBottomInset: CGFloat = 3.0
 
-    /// Built-in desktop agent hosts verified against real macOS app bundles and official vendor docs:
-    /// - Orca: `com.stablyai.orca` (verified locally)
-    /// - Codex / unified ChatGPT macOS app: `com.openai.codex` (verified locally; standalone Codex merged keeping `com.openai.codex`)
-    /// - Claude Desktop: `com.anthropic.claudefordesktop` (official Anthropic MDM docs)
-    /// - DeepSeek Harness: `com.deepseek.dsh` (verified locally)
-    /// - Cursor: `com.todesktop.230313mzl4w4u92` (official Cursor bundle ID)
-    /// - Antigravity: `com.google.antigravity` (verified locally)
+    /// Built-in desktop agent and terminal/editor host presets.
+    /// Existing GUI presets verified on-host or via vendor documentation:
+    /// - Orca: `com.stablyai.orca` (locally verified via Info.plist)
+    /// - Codex / unified ChatGPT macOS app: `com.openai.codex` (locally verified via Info.plist)
+    /// - Claude Desktop: `com.anthropic.claudefordesktop` (candidate; vendor MDM docs, not installed locally)
+    /// - DeepSeek Harness: `com.deepseek.dsh` (locally verified via Info.plist)
+    /// - Cursor: `com.todesktop.230313mzl4w4u92` (candidate; vendor bundle ID, not installed locally)
+    /// - Antigravity: `com.google.antigravity` (locally verified via Info.plist)
+    /// Core terminal & editor presets:
+    /// - Terminal: `com.apple.Terminal` (locally verified via Info.plist)
+    /// - iTerm2: `com.googlecode.iterm2` (candidate)
+    /// - Ghostty: `com.mitchellh.ghostty` (candidate)
+    /// - Warp: `dev.warp.Warp-Stable`, `dev.warp.Warp-Preview` (candidate)
+    /// - VS Code: `com.microsoft.VSCode`, `com.microsoft.VSCodeInsiders` (candidate)
     public static let defaultHostPresets: [HostAppPreset] = [
         HostAppPreset(
             id: "orca",
@@ -149,7 +467,71 @@ public enum WindowTrackerCore {
             displayName: "Antigravity",
             bundleIds: ["com.google.antigravity"],
             ownerNames: ["Antigravity"]
+        ),
+        HostAppPreset(
+            id: "terminal",
+            displayName: "Terminal",
+            bundleIds: ["com.apple.Terminal"],
+            ownerNames: ["Terminal"]
+        ),
+        HostAppPreset(
+            id: "iterm2",
+            displayName: "iTerm2",
+            bundleIds: ["com.googlecode.iterm2"],
+            ownerNames: ["iTerm2", "iTerm"]
+        ),
+        HostAppPreset(
+            id: "ghostty",
+            displayName: "Ghostty",
+            bundleIds: ["com.mitchellh.ghostty"],
+            ownerNames: ["Ghostty"]
+        ),
+        HostAppPreset(
+            id: "warp",
+            displayName: "Warp",
+            bundleIds: ["dev.warp.Warp-Stable", "dev.warp.Warp-Preview"],
+            ownerNames: ["Warp"]
+        ),
+        HostAppPreset(
+            id: "vscode",
+            displayName: "VS Code",
+            bundleIds: ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"],
+            ownerNames: ["Code", "Visual Studio Code", "Code - Insiders", "Visual Studio Code - Insiders"]
         )
+    ]
+
+    /// Additional candidate terminal/editor bundle IDs aligned with Track 06 (`HookHostMetadataResolver.knownHostBundleIds`).
+    /// Not verified locally on this machine; accepted only after strict reverse-DNS and process-identity checks.
+    public static let candidateHostBundleIds: Set<String> = Set([
+        "org.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.exafunction.windsurf",
+        "dev.zed.Zed",
+        "com.jetbrains.intellij",
+        "com.jetbrains.pycharm",
+        "com.jetbrains.WebStorm",
+        "com.jetbrains.goland",
+        "com.jetbrains.CLion",
+        "com.jetbrains.RustRover"
+    ].map { $0.lowercased() })
+
+    private static let candidateDisplayNamesByLowerBundle: [String: String] = [
+        "org.alacritty": "Alacritty",
+        "net.kovidgoyal.kitty": "Kitty",
+        "com.github.wez.wezterm": "WezTerm",
+        "co.zeit.hyper": "Hyper",
+        "org.tabby": "Tabby",
+        "com.exafunction.windsurf": "Windsurf",
+        "dev.zed.zed": "Zed",
+        "com.jetbrains.intellij": "IntelliJ IDEA",
+        "com.jetbrains.pycharm": "PyCharm",
+        "com.jetbrains.webstorm": "WebStorm",
+        "com.jetbrains.goland": "GoLand",
+        "com.jetbrains.clion": "CLion",
+        "com.jetbrains.rustrover": "RustRover"
     ]
 
     public static let defaultAllowedHostBundleIds: Set<String> = {
@@ -159,6 +541,108 @@ public enum WindowTrackerCore {
         }
         return ids
     }()
+
+    /// Full trusted host allowlist aligned with Track 06 (`defaultAllowedHostBundleIds` + `candidateHostBundleIds`).
+    public static let trustedHostBundleIds: Set<String> = {
+        defaultAllowedHostBundleIds.union(candidateHostBundleIds)
+    }()
+
+    private static let nestedHelperPathMarkers = [
+        "/Contents/Frameworks/",
+        "/Contents/PlugIns/",
+        "/Contents/XPCServices/",
+        "/Contents/Helpers/",
+        "/Contents/Library/"
+    ]
+
+    /// Strict reverse-DNS bundle identifier validation matching Track 06 (`HookTextSanitizer.validateBundleIdentifier`).
+    /// Rejects bare harness slugs (e.g. `codex`, `claude-code`, `orca`), arbitrary app names, paths, and whitespace.
+    public static func validateReverseDNSBundleId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Event.isSafeBundleId(trimmed), trimmed.contains(".") else { return nil }
+        let segments = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2 else { return nil }
+        for seg in segments {
+            guard !seg.isEmpty else { return nil }
+            let valid = seg.unicodeScalars.allSatisfy { scalar in
+                let v = scalar.value
+                return (v >= 0x30 && v <= 0x39)
+                    || (v >= 0x41 && v <= 0x5A)
+                    || (v >= 0x61 && v <= 0x7A)
+                    || v == 0x2D
+                    || v == 0x5F
+            }
+            if !valid { return nil }
+        }
+        return trimmed
+    }
+
+    public static func validatedCustomHostBundleIds(from customHostApps: [String]) -> Set<String> {
+        var out = Set<String>()
+        for raw in StageConfig.cleanHostAppList(customHostApps) {
+            if let valid = validateReverseDNSBundleId(raw) {
+                out.insert(valid.lowercased())
+            }
+        }
+        return out
+    }
+
+    public static func isTrustedHostBundleId(_ raw: String?, customHostApps: [String] = []) -> Bool {
+        guard let valid = validateReverseDNSBundleId(raw) else { return false }
+        let lower = valid.lowercased()
+        if trustedHostBundleIds.contains(lower) {
+            return true
+        }
+        return validatedCustomHostBundleIds(from: customHostApps).contains(lower)
+    }
+
+    public static func presetId(forHostBundleId bundleId: String?) -> String? {
+        guard let valid = validateReverseDNSBundleId(bundleId) else { return nil }
+        let lower = valid.lowercased()
+        for preset in defaultHostPresets where preset.bundleIds.contains(lower) {
+            return preset.id
+        }
+        return BotIdNormalizer.normalize(lower)
+    }
+
+    public static func displayName(forHostBundleId bundleId: String?) -> String? {
+        guard let valid = validateReverseDNSBundleId(bundleId) else { return nil }
+        let lower = valid.lowercased()
+        for preset in defaultHostPresets where preset.bundleIds.contains(lower) {
+            return preset.displayName
+        }
+        return candidateDisplayNamesByLowerBundle[lower]
+    }
+
+    public static func unrecognizedTerminalHint(language: StageLanguage) -> String {
+        switch language {
+        case .zh: return "未识别终端"
+        case .en: return "Unrecognized terminal"
+        }
+    }
+
+    /// Returns the enclosing `.app` URL only when `path` directly belongs to a top-level interactive app bundle
+    /// (skips nested Electron/macOS helpers under Frameworks/PlugIns/XPCServices/Helpers/Library and `/System/Library/`).
+    /// `/System/Applications/` (such as Terminal.app) is allowed.
+    public static func topLevelInteractiveAppURL(forExecutablePath path: String) -> URL? {
+        guard path.hasPrefix("/") else { return nil }
+        guard !path.split(separator: "/").contains("..") else { return nil }
+        let marker = ".app/Contents/MacOS/"
+        guard let range = path.range(of: marker) else { return nil }
+        if nestedHelperPathMarkers.contains(where: { path.contains($0) }) {
+            return nil
+        }
+        if path.hasPrefix("/System/Library/") {
+            return nil
+        }
+        let appPath = String(path[..<range.lowerBound]) + ".app"
+        return URL(fileURLWithPath: appPath, isDirectory: true)
+    }
+
+    public static func isTopLevelInteractiveAppPath(_ path: String) -> Bool {
+        topLevelInteractiveAppURL(forExecutablePath: path) != nil
+    }
 
     /// Determines whether a non-host foreground window occupies the display in fullscreen mode.
     /// Includes notch (`safeAreaTop`) tolerance on MacBook displays so native fullscreen windows sitting
@@ -616,6 +1100,1086 @@ public enum WindowTrackerCore {
             activeHost: activeHost.hostId,
             activeHostName: activeHost.displayName,
             activeHostPID: activeHost.pid
+        )
+    }
+
+    // MARK: - v0.5.0 Pure Host Binding Verification, Focus Resolution & Stage Display
+
+    /// Returns true when a non-Orca session declares `parentSessionId` referencing an active Orca session.
+    public static func isNestedUnderOrca(
+        session: SessionSnapshot,
+        activeOrcaSessionIds: Set<String>
+    ) -> Bool {
+        guard !session.key.harness.isOrca else { return false }
+        guard let parent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !parent.isEmpty else {
+            return false
+        }
+        return activeOrcaSessionIds.contains(parent)
+    }
+
+    /// Collects active Orca session identifiers across both `orca.sessions` and `orca.namedBots[*].sessions`.
+    public static func activeOrcaSessionIds(in snapshot: Snapshot) -> Set<String> {
+        var ids = Set<String>()
+        for harness in snapshot.harnesses where harness.harness.isOrca {
+            for session in harness.sessions where session.urgency.isActive {
+                ids.insert(session.key.sessionId)
+            }
+            for bot in harness.namedBots {
+                for session in bot.sessions where session.urgency.isActive {
+                    ids.insert(session.key.sessionId)
+                }
+            }
+        }
+        return ids
+    }
+
+    /// Picks the highest-priority session using `SessionAggregationPolicy.isHigherPriority`.
+    /// When `excludingOrcaParents` is non-empty, non-Orca child sessions nested under those Orca IDs are skipped.
+    public static func winningSession(
+        in sessions: [SessionSnapshot],
+        excludingOrcaParents: Set<String> = [],
+        activeOnly: Bool = true
+    ) -> SessionSnapshot? {
+        var best: SessionSnapshot?
+        var bestKey: SessionAggregationPolicy.ArbitrationKey?
+        for session in sessions {
+            if activeOnly && !session.urgency.isActive { continue }
+            if !excludingOrcaParents.isEmpty && isNestedUnderOrca(session: session, activeOrcaSessionIds: excludingOrcaParents) {
+                continue
+            }
+            let key = SessionAggregationPolicy.ArbitrationKey(
+                urgency: session.urgency,
+                occurredAtMs: session.occurredAtMs,
+                eventId: session.lastEventId,
+                sessionKey: session.key
+            )
+            if let currentBestKey = bestKey {
+                if SessionAggregationPolicy.isHigherPriority(key, than: currentBestKey) {
+                    best = session
+                    bestKey = key
+                }
+            } else {
+                best = session
+                bestKey = key
+            }
+        }
+        return best
+    }
+
+    /// Validates a `HostBinding` against strict v0.5.0 security invariants before matching or activating.
+    /// Returns `(canonicalBundleId, expectedPid, expectedStartMs)` on success or a specific failure reason.
+    static func validateBindingStructure(
+        _ binding: HostBinding?,
+        customHostApps: [String]
+    ) -> Result<(bundleId: String, pid: Int32?, startedAtMs: Int64?), HostVerificationFailure> {
+        guard let binding else {
+            return .failure(.unbound)
+        }
+        guard binding.confidence != .unbound else {
+            return .failure(.unbound)
+        }
+
+        // Strict reverse-DNS bundle ID is required for allowlist verification (never trust bare PID or harness slugs).
+        guard let validBundle = validateReverseDNSBundleId(binding.bundleId) else {
+            return .failure(.invalidBundleId)
+        }
+        guard isTrustedHostBundleId(validBundle, customHostApps: customHostApps) else {
+            return .failure(.untrustedHost)
+        }
+
+        switch binding.confidence {
+        case .unbound:
+            return .failure(.unbound)
+        case .exactPID:
+            guard binding.verified else {
+                return .failure(.unbound)
+            }
+            guard let pid = binding.pid, pid > 0,
+                  let started = binding.startedAtMs, started > 0 else {
+                return .failure(.partialPidPairing)
+            }
+            return .success((bundleId: validBundle, pid: pid, startedAtMs: started))
+        case .bundleOnly:
+            guard binding.verified else {
+                return .failure(.unbound)
+            }
+            // Partial PID pairing (e.g. pid without started_at) must never degrade to loose bundle match.
+            if binding.pid != nil || binding.startedAtMs != nil {
+                return .failure(.partialPidPairing)
+            }
+            return .success((bundleId: validBundle, pid: nil, startedAtMs: nil))
+        case .terminalHint:
+            // Environment hints must never smuggle unverified PID or start timestamp pairs.
+            if binding.pid != nil || binding.startedAtMs != nil {
+                return .failure(.partialPidPairing)
+            }
+            return .success((bundleId: validBundle, pid: nil, startedAtMs: nil))
+        }
+    }
+
+    private static func validateCandidateIdentity(
+        _ candidate: HostProcessCandidate,
+        expectedBundleLower: String,
+        currentUID: UInt32
+    ) -> HostVerificationFailure? {
+        guard candidate.pid > 0, !candidate.isTerminated else {
+            return .hostNotRunning
+        }
+        guard candidate.uid == currentUID else {
+            return .userMismatch
+        }
+        guard let candidateBundle = validateReverseDNSBundleId(candidate.bundleId),
+              candidateBundle.lowercased() == expectedBundleLower else {
+            return .bundleMismatch
+        }
+        guard candidate.isRegularApp else {
+            return .helperOrNonRegularApp
+        }
+        guard let execPath = candidate.executablePath,
+              isTopLevelInteractiveAppPath(execPath) else {
+            return .helperOrNonRegularApp
+        }
+        guard let plistBundle = validateReverseDNSBundleId(candidate.infoPlistBundleId),
+              plistBundle.lowercased() == expectedBundleLower else {
+            return .bundleMismatch
+        }
+        return nil
+    }
+
+    private static func startTimesMatch(_ lhs: Int64, _ rhs: Int64, toleranceMs: Int64) -> Bool {
+        let diff: UInt64 = lhs >= rhs
+            ? UInt64(bitPattern: lhs) &- UInt64(bitPattern: rhs)
+            : UInt64(bitPattern: rhs) &- UInt64(bitPattern: lhs)
+        return diff <= UInt64(max(0, toleranceMs))
+    }
+
+    /// Re-verifies same user, trusted top-level regular app, Info.plist bundle ID, PID, and start time.
+    /// Never degrades to loose bundle match on PID reuse/conflict or partial pairing, and rejects ambiguous instances.
+    static func resolveVerifiedProcess(
+        binding: HostBinding?,
+        runningCandidates: [HostProcessCandidate],
+        currentUID: UInt32,
+        customHostApps: [String] = [],
+        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs
+    ) -> HostProcessResolution {
+        let validated: (bundleId: String, pid: Int32?, startedAtMs: Int64?)
+        switch validateBindingStructure(binding, customHostApps: customHostApps) {
+        case .success(let value):
+            validated = value
+        case .failure(let failure):
+            return .rejected(failure: failure, candidateCount: 0)
+        }
+
+        let expectedBundleLower = validated.bundleId.lowercased()
+        let liveCandidates = runningCandidates.filter { $0.pid > 0 && !$0.isTerminated }
+
+        // Exact PID + start timestamp mode
+        if let expectedPid = validated.pid, let expectedStartMs = validated.startedAtMs {
+            let pidMatches = liveCandidates.filter { $0.pid == expectedPid }
+            if pidMatches.count > 1 {
+                return .rejected(failure: .ambiguousMultipleInstances, candidateCount: pidMatches.count)
+            }
+            if let candidate = pidMatches.first {
+                if let identityError = validateCandidateIdentity(
+                    candidate,
+                    expectedBundleLower: expectedBundleLower,
+                    currentUID: currentUID
+                ) {
+                    return .rejected(failure: identityError, candidateCount: 1)
+                }
+                guard let candidateStart = candidate.startedAtMs,
+                      startTimesMatch(candidateStart, expectedStartMs, toleranceMs: toleranceMs) else {
+                    return .rejected(failure: .pidReuseDetected, candidateCount: 1)
+                }
+                return .matched(candidate)
+            }
+            // Exact PID exited: never degrade to another running instance sharing the same bundle ID.
+            let sameBundleCount = liveCandidates.filter {
+                $0.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expectedBundleLower
+            }.count
+            if sameBundleCount > 0 {
+                return .rejected(failure: .pidMismatch, candidateCount: sameBundleCount)
+            }
+            return .rejected(failure: .hostNotRunning, candidateCount: 0)
+        }
+
+        // Bundle-only / terminal-hint mode (no PID): require a unique trusted same-user regular instance.
+        let matchingBundleCandidates = liveCandidates.filter {
+            $0.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expectedBundleLower
+        }
+        if matchingBundleCandidates.isEmpty {
+            return .rejected(failure: .hostNotRunning, candidateCount: 0)
+        }
+
+        var trustedMatches: [HostProcessCandidate] = []
+        var firstRejection: HostVerificationFailure?
+        for candidate in matchingBundleCandidates {
+            if let err = validateCandidateIdentity(
+                candidate,
+                expectedBundleLower: expectedBundleLower,
+                currentUID: currentUID
+            ) {
+                if firstRejection == nil {
+                    firstRejection = err
+                }
+            } else {
+                trustedMatches.append(candidate)
+            }
+        }
+
+        if trustedMatches.isEmpty {
+            return .rejected(
+                failure: firstRejection ?? .bundleMismatch,
+                candidateCount: matchingBundleCandidates.count
+            )
+        }
+        // Suspicious conflict: another user's regular app claims the exact same bundle ID.
+        let hasOtherUserRegularConflict = matchingBundleCandidates.contains {
+            $0.uid != currentUID && $0.isRegularApp
+        }
+        if hasOtherUserRegularConflict {
+            return .rejected(failure: .userMismatch, candidateCount: matchingBundleCandidates.count)
+        }
+        if trustedMatches.count > 1 {
+            return .rejected(failure: .ambiguousMultipleInstances, candidateCount: trustedMatches.count)
+        }
+        return .matched(trustedMatches[0])
+    }
+
+    private static let noTabGuaranteeNote = "Exact terminal tab or pane switching is not guaranteed."
+
+    /// Verifies `binding` live against `inspector` and activates the unique trusted running app via `activator`.
+    /// Never falls back to Orca, never matches arbitrary names, never launches programs.
+    public static func focusHost(
+        binding: HostBinding?,
+        customHostApps: [String] = [],
+        inspector: HostProcessInspecting,
+        activator: HostAppActivating,
+        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs
+    ) -> HostActivationOutcome {
+        let resolution = resolveVerifiedProcess(
+            binding: binding,
+            runningCandidates: inspector.runningCandidates(),
+            currentUID: inspector.currentUserID(),
+            customHostApps: customHostApps,
+            toleranceMs: toleranceMs
+        )
+        switch resolution {
+        case .rejected(let failure, let count):
+            return HostActivationOutcome(
+                focused: false,
+                bundleId: nil,
+                pid: nil,
+                failure: failure,
+                candidateCount: count,
+                contractResult: .unavailable(reason: failure.contractReason)
+            )
+        case .matched(let candidate):
+            let canonicalBundle = validateReverseDNSBundleId(candidate.infoPlistBundleId)
+                ?? validateReverseDNSBundleId(candidate.bundleId)
+                ?? ""
+            guard !canonicalBundle.isEmpty else {
+                return HostActivationOutcome(
+                    focused: false,
+                    bundleId: nil,
+                    pid: nil,
+                    failure: .bundleMismatch,
+                    candidateCount: 1,
+                    contractResult: .unavailable(reason: .bundleMismatch)
+                )
+            }
+            guard activator.activate(pid: candidate.pid, bundleId: canonicalBundle) else {
+                return HostActivationOutcome(
+                    focused: false,
+                    bundleId: canonicalBundle,
+                    pid: candidate.pid,
+                    failure: .activationFailed,
+                    candidateCount: 1,
+                    contractResult: .unavailable(reason: .hostNotRunning)
+                )
+            }
+            return HostActivationOutcome(
+                focused: true,
+                bundleId: canonicalBundle,
+                pid: candidate.pid,
+                failure: nil,
+                candidateCount: 1,
+                contractResult: .focused(bundleId: canonicalBundle, pid: candidate.pid),
+                note: noTabGuaranteeNote
+            )
+        }
+    }
+
+    /// Double-click helper: resolves `target` inside `snapshot`, picks its globally winning session,
+    /// and strictly verifies/activates that winner's `HostBinding` (never borrowing a losing session's host or Orca).
+    public static func focusTarget(
+        target: PetTarget,
+        snapshot: Snapshot,
+        customHostApps: [String] = [],
+        inspector: HostProcessInspecting,
+        activator: HostAppActivating,
+        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs
+    ) -> HostActivationOutcome {
+        let orcaParents = activeOrcaSessionIds(in: snapshot)
+        let binding = winningHostBinding(for: target, in: snapshot, activeOrcaSessionIds: orcaParents)
+        return focusHost(
+            binding: binding,
+            customHostApps: customHostApps,
+            inspector: inspector,
+            activator: activator,
+            toleranceMs: toleranceMs
+        )
+    }
+
+    /// Menu helper: looks up the exact `SessionKey` inside `snapshot` and strictly verifies/activates its `HostBinding`.
+    public static func focusSession(
+        key: SessionKey,
+        snapshot: Snapshot,
+        customHostApps: [String] = [],
+        inspector: HostProcessInspecting,
+        activator: HostAppActivating,
+        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs
+    ) -> HostActivationOutcome {
+        guard let found = findSession(key: key, in: snapshot) else {
+            return HostActivationOutcome(
+                focused: false,
+                bundleId: nil,
+                pid: nil,
+                failure: .unbound,
+                candidateCount: 0,
+                contractResult: .unavailable(reason: .unbound)
+            )
+        }
+        let orcaParents = activeOrcaSessionIds(in: snapshot)
+        if isNestedUnderOrca(session: found.session, activeOrcaSessionIds: orcaParents) {
+            return HostActivationOutcome(
+                focused: false,
+                bundleId: nil,
+                pid: nil,
+                failure: .remoteOrNestedSuppressed,
+                candidateCount: 0,
+                contractResult: .unavailable(reason: .unbound)
+            )
+        }
+        let binding = resolvedSessionBinding(
+            session: found.session,
+            parentOrcaBinding: found.parentOrcaBinding
+        )
+        return focusHost(
+            binding: binding,
+            customHostApps: customHostApps,
+            inspector: inspector,
+            activator: activator,
+            toleranceMs: toleranceMs
+        )
+    }
+
+    private static func resolvedSessionBinding(
+        session: SessionSnapshot,
+        parentOrcaBinding: HostBinding?
+    ) -> HostBinding? {
+        if let explicit = session.hostBinding {
+            return explicit
+        }
+        // Only Orca-owned sessions without an explicit binding may inherit a verified com.stablyai.orca parent binding.
+        if session.key.harness.isOrca,
+           let parentOrcaBinding,
+           parentOrcaBinding.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == orcaBundleID,
+           parentOrcaBinding.confidence != .unbound {
+            return parentOrcaBinding
+        }
+        return nil
+    }
+
+    private static func deduplicatedSessions(
+        primary: [SessionSnapshot],
+        secondary: [SessionSnapshot]
+    ) -> [SessionSnapshot] {
+        var seen = Set<String>()
+        var result: [SessionSnapshot] = []
+        for s in primary + secondary {
+            if seen.insert(s.key.canonicalKey).inserted {
+                result.append(s)
+            }
+        }
+        return result
+    }
+
+    private static func findSession(
+        key: SessionKey,
+        in snapshot: Snapshot
+    ) -> (session: SessionSnapshot, parentOrcaBinding: HostBinding?)? {
+        for harness in snapshot.harnesses {
+            let parentOrca = harness.harness.isOrca ? harness.hostBinding : nil
+            if let direct = harness.sessions.first(where: { $0.key.canonicalKey == key.canonicalKey }) {
+                return (direct, parentOrca)
+            }
+            if harness.harness.isOrca {
+                for bot in harness.namedBots {
+                    if let nested = bot.sessions.first(where: { $0.key.canonicalKey == key.canonicalKey }) {
+                        return (nested, parentOrca)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func winningHostBinding(
+        for target: PetTarget,
+        in snapshot: Snapshot,
+        activeOrcaSessionIds: Set<String>
+    ) -> HostBinding? {
+        switch target {
+        case .harness(let harnessId):
+            guard let harness = snapshot.harnesses.first(where: { $0.harness == harnessId }) else {
+                return nil
+            }
+            let allSessions: [SessionSnapshot]
+            if harness.harness.isOrca {
+                let botSessions = harness.namedBots.flatMap { $0.sessions }
+                allSessions = deduplicatedSessions(primary: harness.sessions, secondary: botSessions)
+            } else {
+                allSessions = harness.sessions
+            }
+            if !allSessions.isEmpty {
+                guard let winner = winningSession(
+                    in: allSessions,
+                    excludingOrcaParents: activeOrcaSessionIds,
+                    activeOnly: true
+                ) ?? winningSession(
+                    in: allSessions,
+                    excludingOrcaParents: activeOrcaSessionIds,
+                    activeOnly: false
+                ) else {
+                    return nil
+                }
+                return resolvedSessionBinding(
+                    session: winner,
+                    parentOrcaBinding: harness.harness.isOrca ? harness.hostBinding : nil
+                )
+            }
+            return harness.hostBinding
+
+        case .orcaBot(let rawBotId):
+            let normalizedId = BotIdNormalizer.normalize(rawBotId) ?? rawBotId.lowercased()
+            guard let orca = snapshot.harnesses.first(where: { $0.harness.isOrca }),
+                  let bot = orca.namedBots.first(where: { $0.botId == normalizedId }) else {
+                return nil
+            }
+            if !bot.sessions.isEmpty {
+                guard let winner = winningSession(in: bot.sessions, activeOnly: true)
+                    ?? winningSession(in: bot.sessions, activeOnly: false) else {
+                    return nil
+                }
+                return resolvedSessionBinding(session: winner, parentOrcaBinding: orca.hostBinding)
+            }
+            // No sessions populated: inherit parent Orca binding only when it is explicitly Orca.
+            if let parent = orca.hostBinding,
+               parent.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == orcaBundleID,
+               parent.confidence != .unbound {
+                return parent
+            }
+            return nil
+        }
+    }
+
+    private struct DisplayEntitySpec {
+        let entityId: String
+        let target: PetTarget
+        let harness: HarnessID
+        let urgency: UrgencyLevel
+        let activity: BotActivityKind?
+        let badgeCount: Int
+        let sessions: [SessionSnapshot]
+        let fallbackBinding: HostBinding?
+        let parentOrcaBinding: HostBinding?
+        let hidden: Bool
+        let pinned: Bool
+        let nestedAllSuppressed: Bool
+    }
+
+    /// Pure v0.5.0 stage display evaluator driven by `Snapshot` and `HostBinding`.
+    /// - Default `follow`: shows an entity when any valid associated host is frontmost (or temporarily when active with no reliable binding, returning a concise unrecognized-terminal hint); tracks the frontmost host window while preserving global arbitration on each entity.
+    /// - `desktop`: shows active or pinned non-hidden entities across apps.
+    /// - Both modes enforce `enabled`, `runtimeState`, screen-lock, and fullscreen suppression.
+    public static func evaluateDisplay(
+        snapshot: Snapshot,
+        context: StageDisplayContext
+    ) -> StageDisplayDecision {
+        let safeFallbackFrame = context.activeScreenVisibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let fallbackStageFrame = makeStageFrame(
+            fromAppKitHostFrame: safeFallbackFrame,
+            stageHeight: context.stageHeight,
+            bottomInset: context.bottomInset
+        )
+        let activeOrcaIds = activeOrcaSessionIds(in: snapshot)
+        let hintText = unrecognizedTerminalHint(language: snapshot.language)
+
+        // Expand Snapshot into display entities (Orca split vs merged stays strictly inside Orca).
+        var specs: [DisplayEntitySpec] = []
+        for harness in snapshot.harnesses {
+            if harness.harness.isOrca && snapshot.orcaSplitNamedBots && !harness.namedBots.isEmpty {
+                for bot in harness.namedBots {
+                    specs.append(DisplayEntitySpec(
+                        entityId: "orca:\(bot.botId)",
+                        target: .orcaBot(botId: bot.botId),
+                        harness: .orca,
+                        urgency: bot.urgency,
+                        activity: bot.activity,
+                        badgeCount: bot.badgeCount,
+                        sessions: bot.sessions,
+                        fallbackBinding: bot.sessions.isEmpty ? harness.hostBinding : nil,
+                        parentOrcaBinding: harness.hostBinding,
+                        hidden: bot.hidden,
+                        pinned: harness.pinnedAlwaysVisible,
+                        nestedAllSuppressed: false
+                    ))
+                }
+            } else {
+                let rawSessions = harness.harness.isOrca
+                    ? deduplicatedSessions(primary: harness.sessions, secondary: harness.namedBots.flatMap { $0.sessions })
+                    : harness.sessions
+                let nonNested = rawSessions.filter {
+                    !isNestedUnderOrca(session: $0, activeOrcaSessionIds: activeOrcaIds)
+                }
+                let nestedAllSuppressed = !harness.harness.isOrca
+                    && !rawSessions.isEmpty
+                    && nonNested.isEmpty
+                specs.append(DisplayEntitySpec(
+                    entityId: harness.harness.rawValue,
+                    target: .harness(harness.harness),
+                    harness: harness.harness,
+                    urgency: harness.urgency,
+                    activity: harness.activity,
+                    badgeCount: harness.badgeCount,
+                    sessions: nonNested,
+                    fallbackBinding: nonNested.isEmpty ? (nestedAllSuppressed ? nil : harness.hostBinding) : nil,
+                    parentOrcaBinding: harness.harness.isOrca ? harness.hostBinding : nil,
+                    hidden: harness.hidden,
+                    pinned: harness.pinnedAlwaysVisible,
+                    nestedAllSuppressed: nestedAllSuppressed
+                ))
+            }
+        }
+
+        func makeSuppressedResult(reason: String) -> StageDisplayDecision {
+            let entities = specs.map { spec -> EntityDisplayState in
+                let winner = winningSession(in: spec.sessions, activeOnly: true)
+                    ?? winningSession(in: spec.sessions, activeOnly: false)
+                let winnerBinding = winner.map {
+                    resolvedSessionBinding(session: $0, parentOrcaBinding: spec.parentOrcaBinding)
+                } ?? spec.fallbackBinding
+                return EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: false,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: nil,
+                    reason: spec.hidden ? "hidden" : reason
+                )
+            }
+            return StageDisplayDecision(
+                visible: false,
+                visibleEntityIds: [],
+                entities: entities,
+                windowDecision: WindowTrackDecision(
+                    visible: false,
+                    orcaFrontmost: false,
+                    orcaAppKitFrame: nil,
+                    stageAppKitFrame: nil,
+                    reason: reason,
+                    activeHost: nil,
+                    activeHostName: nil,
+                    activeHostPID: nil
+                ),
+                unrecognizedHostHints: [:],
+                reason: reason
+            )
+        }
+
+        // Global suppression gates apply to both follow and desktop modes.
+        if !context.enabled || snapshot.runtimeState == .disabled {
+            return makeSuppressedResult(reason: "disabled")
+        }
+        if snapshot.runtimeState == .paused {
+            return makeSuppressedResult(reason: "paused")
+        }
+        if context.isScreenLocked {
+            return makeSuppressedResult(reason: "screen_locked")
+        }
+        if context.isFullscreenOccluded {
+            return makeSuppressedResult(reason: "fullscreen_occluded")
+        }
+
+        // Determine effective frontmost candidate while guarding against hover/drag/menu flicker.
+        let ownAppFrontmost = (context.frontmost?.pid == context.ownPID)
+        let keepPrevious = (ownAppFrontmost && (context.isInteracting || context.wasHostFrontmost))
+            || (context.isInteracting && context.wasHostFrontmost)
+        let effectiveFrontmost: HostProcessCandidate? = {
+            if keepPrevious, let prevPID = context.previousActiveHostPID,
+               let prevCandidate = context.runningCandidates.first(where: {
+                   $0.pid == prevPID && !$0.isTerminated && $0.uid == context.currentUID
+               }) {
+                return prevCandidate
+            }
+            return context.frontmost
+        }()
+
+        // Helper: extract bindings associated with active sessions (or fallback when sessions list is empty).
+        func entityBindings(for spec: DisplayEntitySpec) -> [HostBinding] {
+            let activeSessions = spec.sessions.filter { $0.urgency.isActive }
+            if !activeSessions.isEmpty {
+                return activeSessions.compactMap {
+                    resolvedSessionBinding(session: $0, parentOrcaBinding: spec.parentOrcaBinding)
+                }
+            }
+            if !spec.sessions.isEmpty {
+                return spec.sessions.compactMap {
+                    resolvedSessionBinding(session: $0, parentOrcaBinding: spec.parentOrcaBinding)
+                }
+            }
+            if let fallback = spec.fallbackBinding {
+                return [fallback]
+            }
+            return []
+        }
+
+        func hasAnyReliableBinding(_ bindings: [HostBinding]) -> Bool {
+            for binding in bindings {
+                if case .success = validateBindingStructure(binding, customHostApps: context.customHostApps) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func matchedFrontmostCandidate(for bindings: [HostBinding]) -> (candidate: HostProcessCandidate?, failure: HostVerificationFailure?) {
+            guard let front = effectiveFrontmost, front.pid > 0, !front.isTerminated else {
+                return (nil, nil)
+            }
+            var firstFailure: HostVerificationFailure?
+            var anyMatchedInBackground = false
+            for binding in bindings {
+                let resolution = resolveVerifiedProcess(
+                    binding: binding,
+                    runningCandidates: context.runningCandidates,
+                    currentUID: context.currentUID,
+                    customHostApps: context.customHostApps,
+                    toleranceMs: context.toleranceMs
+                )
+                switch resolution {
+                case .matched(let candidate):
+                    if candidate.pid == front.pid {
+                        return (candidate, nil)
+                    }
+                    anyMatchedInBackground = true
+                case .rejected(let failure, _):
+                    if firstFailure == nil {
+                        firstFailure = failure
+                    }
+                }
+            }
+            return (nil, anyMatchedInBackground ? nil : firstFailure)
+        }
+
+        var entities: [EntityDisplayState] = []
+        var visibleEntityIds: [String] = []
+        var unrecognizedHints: [String: String] = [:]
+        var matchedFrontmostHost: HostProcessCandidate?
+        var anyBoundMatch = false
+        var anyUnboundTemp = false
+        var anyPinnedFallback = false
+        var anyActiveOrPinned = false
+
+        // Pre-compute frontmost host window state once when follow mode might track a host window.
+        var hostWindowState: (checked: Bool, frame: CGRect?, stageFrame: CGRect?, failureReason: String?) = (false, nil, nil, nil)
+        func checkFrontmostWindow(for host: HostProcessCandidate) -> (frame: CGRect?, stageFrame: CGRect?, failureReason: String?) {
+            if hostWindowState.checked {
+                return (hostWindowState.frame, hostWindowState.stageFrame, hostWindowState.failureReason)
+            }
+            guard !host.isHidden,
+                  let best = bestWindow(in: context.windows, matchingHostPID: host.pid, fallbackOwnerName: nil) else {
+                hostWindowState = (true, nil, nil, "host_window_not_visible")
+                return (nil, nil, "host_window_not_visible")
+            }
+            let hostAppKit = convertCGToAppKit(cgRect: best.window.cgBounds, primaryScreenHeight: context.primaryScreenHeight)
+            let stageAppKit = makeStageFrame(
+                fromAppKitHostFrame: hostAppKit,
+                stageHeight: context.stageHeight,
+                bottomInset: context.bottomInset
+            )
+            if !context.isInteracting {
+                let bottomStripCG = CGRect(
+                    x: best.window.cgBounds.minX,
+                    y: best.window.cgBounds.maxY - min(120.0, best.window.cgBounds.height),
+                    width: best.window.cgBounds.width,
+                    height: min(120.0, best.window.cgBounds.height)
+                )
+                let stripArea = max(1.0, bottomStripCG.width * bottomStripCG.height)
+                for idx in 0..<best.index {
+                    let other = context.windows[idx]
+                    guard other.layer == 0, other.alpha > 0.05 else { continue }
+                    if other.ownerPID == host.pid || other.ownerPID == context.ownPID { continue }
+                    let overlap = bottomStripCG.intersection(other.cgBounds)
+                    if !overlap.isNull && !overlap.isEmpty {
+                        let ratio = (overlap.width * overlap.height) / stripArea
+                        if ratio >= 0.45 {
+                            let occl = "occluded_by_\(other.ownerName)"
+                            hostWindowState = (true, hostAppKit, stageAppKit, occl)
+                            return (hostAppKit, stageAppKit, occl)
+                        }
+                    }
+                }
+            }
+            hostWindowState = (true, hostAppKit, stageAppKit, nil)
+            return (hostAppKit, stageAppKit, nil)
+        }
+
+        for spec in specs {
+            let winner = winningSession(in: spec.sessions, activeOnly: true)
+                ?? winningSession(in: spec.sessions, activeOnly: false)
+            let winnerBinding = winner.map {
+                resolvedSessionBinding(session: $0, parentOrcaBinding: spec.parentOrcaBinding)
+            } ?? spec.fallbackBinding
+
+            if spec.hidden {
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: false,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: nil,
+                    reason: "hidden"
+                ))
+                continue
+            }
+
+            if spec.nestedAllSuppressed && !spec.pinned {
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: false,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: nil,
+                    reason: "nested_orca_suppressed"
+                ))
+                continue
+            }
+
+            let isActive = spec.urgency.isActive
+            if !isActive && !spec.pinned {
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: false,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: nil,
+                    reason: "idle"
+                ))
+                continue
+            }
+
+            anyActiveOrPinned = true
+            let bindings = entityBindings(for: spec)
+            let reliable = hasAnyReliableBinding(bindings)
+
+            if context.displayMode == .desktop {
+                let entityHint: String? = (isActive && !reliable) ? hintText : nil
+                if let entityHint {
+                    unrecognizedHints[spec.entityId] = entityHint
+                }
+                visibleEntityIds.append(spec.entityId)
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: true,
+                    temporarilyVisibleUnbound: (isActive && !reliable),
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: entityHint,
+                    reason: "desktop"
+                ))
+                continue
+            }
+
+            // Follow mode
+            let match = matchedFrontmostCandidate(for: bindings)
+            if let candidate = match.candidate {
+                let winCheck = checkFrontmostWindow(for: candidate)
+                if winCheck.failureReason == nil {
+                    anyBoundMatch = true
+                    matchedFrontmostHost = candidate
+                    visibleEntityIds.append(spec.entityId)
+                    entities.append(EntityDisplayState(
+                        entityId: spec.entityId,
+                        target: spec.target,
+                        harness: spec.harness,
+                        urgency: spec.urgency,
+                        activity: spec.activity,
+                        badgeCount: spec.badgeCount,
+                        winningSessionKey: winner?.key,
+                        winningHostBinding: winnerBinding,
+                        visible: true,
+                        temporarilyVisibleUnbound: false,
+                        matchedHostPID: candidate.pid,
+                        matchedHostBundleId: candidate.infoPlistBundleId ?? candidate.bundleId,
+                        hostHintMessage: nil,
+                        reason: "host_frontmost"
+                    ))
+                } else if spec.pinned {
+                    anyPinnedFallback = true
+                    visibleEntityIds.append(spec.entityId)
+                    entities.append(EntityDisplayState(
+                        entityId: spec.entityId,
+                        target: spec.target,
+                        harness: spec.harness,
+                        urgency: spec.urgency,
+                        activity: spec.activity,
+                        badgeCount: spec.badgeCount,
+                        winningSessionKey: winner?.key,
+                        winningHostBinding: winnerBinding,
+                        visible: true,
+                        temporarilyVisibleUnbound: false,
+                        matchedHostPID: nil,
+                        matchedHostBundleId: nil,
+                        hostHintMessage: nil,
+                        reason: "pinned_always_visible"
+                    ))
+                } else {
+                    entities.append(EntityDisplayState(
+                        entityId: spec.entityId,
+                        target: spec.target,
+                        harness: spec.harness,
+                        urgency: spec.urgency,
+                        activity: spec.activity,
+                        badgeCount: spec.badgeCount,
+                        winningSessionKey: winner?.key,
+                        winningHostBinding: winnerBinding,
+                        visible: false,
+                        temporarilyVisibleUnbound: false,
+                        matchedHostPID: candidate.pid,
+                        matchedHostBundleId: candidate.infoPlistBundleId ?? candidate.bundleId,
+                        hostHintMessage: nil,
+                        reason: winCheck.failureReason ?? "host_window_not_visible"
+                    ))
+                }
+                continue
+            }
+
+            if isActive && !reliable {
+                anyUnboundTemp = true
+                unrecognizedHints[spec.entityId] = hintText
+                visibleEntityIds.append(spec.entityId)
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: true,
+                    temporarilyVisibleUnbound: true,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: hintText,
+                    reason: "unbound_temporary_visible"
+                ))
+                continue
+            }
+
+            if spec.pinned {
+                anyPinnedFallback = true
+                visibleEntityIds.append(spec.entityId)
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: true,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: nil,
+                    reason: "pinned_always_visible"
+                ))
+                continue
+            }
+
+            let missReason: String
+            switch match.failure {
+            case .pidReuseDetected, .pidMismatch:
+                missReason = "host_pid_mismatch"
+            case .hostNotRunning:
+                missReason = "host_not_running"
+            case .ambiguousMultipleInstances:
+                missReason = "host_ambiguous"
+            default:
+                missReason = "host_not_frontmost"
+            }
+            entities.append(EntityDisplayState(
+                entityId: spec.entityId,
+                target: spec.target,
+                harness: spec.harness,
+                urgency: spec.urgency,
+                activity: spec.activity,
+                badgeCount: spec.badgeCount,
+                winningSessionKey: winner?.key,
+                winningHostBinding: winnerBinding,
+                visible: false,
+                temporarilyVisibleUnbound: false,
+                matchedHostPID: nil,
+                matchedHostBundleId: nil,
+                hostHintMessage: nil,
+                reason: missReason
+            ))
+        }
+
+        // Compose stage window decision
+        if context.displayMode == .desktop {
+            let visible = !visibleEntityIds.isEmpty
+            let reason = visible ? "desktop" : "stage_idle"
+            return StageDisplayDecision(
+                visible: visible,
+                visibleEntityIds: visibleEntityIds,
+                entities: entities,
+                windowDecision: WindowTrackDecision(
+                    visible: visible,
+                    orcaFrontmost: false,
+                    orcaAppKitFrame: safeFallbackFrame,
+                    stageAppKitFrame: fallbackStageFrame,
+                    reason: reason,
+                    activeHost: "standalone",
+                    activeHostName: "Desktop"
+                ),
+                unrecognizedHostHints: unrecognizedHints,
+                reason: reason
+            )
+        }
+
+        if anyBoundMatch, let host = matchedFrontmostHost {
+            let canonicalBundle = host.infoPlistBundleId ?? host.bundleId
+            let hostId = presetId(forHostBundleId: canonicalBundle) ?? "custom"
+            let hostName = displayName(forHostBundleId: canonicalBundle)
+                ?? (host.appName.isEmpty ? hostId : host.appName)
+            let isOrca = canonicalBundle?.lowercased() == orcaBundleID
+            return StageDisplayDecision(
+                visible: true,
+                visibleEntityIds: visibleEntityIds,
+                entities: entities,
+                windowDecision: WindowTrackDecision(
+                    visible: true,
+                    orcaFrontmost: isOrca,
+                    orcaAppKitFrame: hostWindowState.frame,
+                    stageAppKitFrame: hostWindowState.stageFrame,
+                    reason: "ok",
+                    activeHost: hostId,
+                    activeHostName: hostName,
+                    activeHostPID: host.pid
+                ),
+                unrecognizedHostHints: unrecognizedHints,
+                reason: "ok"
+            )
+        }
+
+        if anyUnboundTemp || anyPinnedFallback {
+            let reason = anyUnboundTemp ? "unbound_temporary_visible" : "pinned_always_visible"
+            return StageDisplayDecision(
+                visible: true,
+                visibleEntityIds: visibleEntityIds,
+                entities: entities,
+                windowDecision: WindowTrackDecision(
+                    visible: true,
+                    orcaFrontmost: false,
+                    orcaAppKitFrame: safeFallbackFrame,
+                    stageAppKitFrame: fallbackStageFrame,
+                    reason: reason,
+                    activeHost: anyUnboundTemp ? "unbound" : "pinned",
+                    activeHostName: anyUnboundTemp ? hintText : "Pinned"
+                ),
+                unrecognizedHostHints: unrecognizedHints,
+                reason: reason
+            )
+        }
+
+        let idleReason = anyActiveOrPinned
+            ? (hostWindowState.failureReason ?? "host_not_frontmost")
+            : "stage_idle"
+        return StageDisplayDecision(
+            visible: false,
+            visibleEntityIds: [],
+            entities: entities,
+            windowDecision: WindowTrackDecision(
+                visible: false,
+                orcaFrontmost: false,
+                orcaAppKitFrame: hostWindowState.frame,
+                stageAppKitFrame: hostWindowState.stageFrame,
+                reason: idleReason,
+                activeHost: nil,
+                activeHostName: nil,
+                activeHostPID: nil
+            ),
+            unrecognizedHostHints: unrecognizedHints,
+            reason: idleReason
+        )
+    }
+
+    private static func makeStageFrame(
+        fromAppKitHostFrame hostFrame: CGRect,
+        stageHeight: CGFloat,
+        bottomInset: CGFloat
+    ) -> CGRect {
+        let clampedStageHeight = min(stageHeight, max(120.0, hostFrame.height))
+        return CGRect(
+            x: hostFrame.minX.rounded(),
+            y: (hostFrame.minY + bottomInset).rounded(),
+            width: hostFrame.width.rounded(),
+            height: clampedStageHeight.rounded()
         )
     }
 

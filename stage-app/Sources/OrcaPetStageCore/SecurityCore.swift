@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 import Security
 
@@ -46,23 +47,79 @@ public enum FilePermissions {
 
     @discardableResult
     public static func writePrivateFile(_ data: Data, to fileURL: URL) -> Bool {
-        ensurePrivateDirectory(fileURL.deletingLastPathComponent())
-        do {
-            try data.write(to: fileURL, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: fileURL.path
-            )
-            return true
-        } catch {
+        let dirURL = fileURL.deletingLastPathComponent()
+        ensurePrivateDirectory(dirURL)
+        let dirFD = Darwin.open(dirURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return false }
+        defer { Darwin.close(dirFD) }
+
+        var dirStat = stat()
+        guard Darwin.fstat(dirFD, &dirStat) == 0,
+              dirStat.st_uid == Darwin.getuid(),
+              (dirStat.st_mode & 0o022) == 0 else {
             return false
         }
+
+        let targetName = fileURL.lastPathComponent
+        guard !targetName.isEmpty, targetName != ".", targetName != "..", !targetName.contains("/") else {
+            return false
+        }
+
+        var existingStat = stat()
+        if Darwin.fstatat(dirFD, targetName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFREG,
+                  existingStat.st_nlink == 1,
+                  existingStat.st_uid == Darwin.getuid() else {
+                return false
+            }
+        }
+
+        let tempName = ".\(targetName).tmp.\(Darwin.getpid()).\(AuthTokenManager.generateHexToken(byteCount: 8))"
+        let fd = Darwin.openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+
+        var succeeded = false
+        defer {
+            Darwin.close(fd)
+            if !succeeded {
+                _ = Darwin.unlinkat(dirFD, tempName, 0)
+            }
+        }
+
+        guard Darwin.fchmod(fd, 0o600) == 0 else { return false }
+        let wroteAll: Bool = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return data.isEmpty }
+            var offset = 0
+            while offset < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                offset += n
+            }
+            return true
+        }
+        guard wroteAll, Darwin.fsync(fd) == 0 else { return false }
+        guard Darwin.renameat(dirFD, tempName, dirFD, targetName) == 0 else { return false }
+        _ = Darwin.fsync(dirFD)
+        succeeded = true
+        return true
     }
 
     public static func hardenExistingFile(_ fileURL: URL) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: fileURL.path) else { return }
-        try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: fileURL.path)
+        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_nlink == 1,
+              st.st_uid == Darwin.getuid() else {
+            return
+        }
+        _ = Darwin.fchmod(fd, 0o600)
     }
 }
 
@@ -161,14 +218,80 @@ public final class AuthTokenManager: @unchecked Sendable {
     }
 
     public func loadValidToken() -> String? {
-        guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+        guard case .ok(let token) = inspectTokenFile(requireStrictMode0600: false) else {
             return nil
         }
+        return token
+    }
+
+    public func tokenHealth() -> TokenHealth {
+        switch inspectTokenFile(requireStrictMode0600: true) {
+        case .ok:
+            return .ok
+        case .missing:
+            return .missing
+        case .unreadable:
+            return .unreadable
+        case .invalidFormat:
+            return .invalidFormat
+        }
+    }
+
+    private enum TokenInspection {
+        case ok(String)
+        case missing
+        case unreadable
+        case invalidFormat
+    }
+
+    private func inspectTokenFile(requireStrictMode0600: Bool) -> TokenInspection {
+        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT ? .missing : .unreadable
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_nlink == 1,
+              st.st_uid == Darwin.getuid() else {
+            return .unreadable
+        }
+
+        let forbiddenBits: mode_t = requireStrictMode0600 ? 0o077 : 0o022
+        guard (st.st_mode & forbiddenBits) == 0 else {
+            return .unreadable
+        }
+
+        guard st.st_size > 0, st.st_size <= 512 else {
+            return .invalidFormat
+        }
+
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buffer = [UInt8](repeating: 0, count: 513)
+        while data.count <= 512 {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .unreadable
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buffer[0..<n])
+            if data.count > 512 {
+                return .invalidFormat
+            }
+        }
+
+        guard let raw = String(data: data, encoding: .utf8) else {
+            return .invalidFormat
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 32, trimmed.count <= 256 else { return nil }
+        guard trimmed.count >= 32, trimmed.count <= 256 else { return .invalidFormat }
         let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF-_")
-        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
-        return trimmed
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return .invalidFormat }
+        return .ok(trimmed)
     }
 
     public static func generateHexToken(byteCount: Int = 32) -> String {
@@ -249,13 +372,25 @@ public enum HTTPRequestParser {
         }
 
         let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
-        guard parts.count >= 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+        guard (parts.count == 2 || parts.count == 3), !parts[0].isEmpty, !parts[1].isEmpty else {
+            return .error(statusCode: 400, statusText: "Bad Request", code: "invalid_request_line")
+        }
+        if parts.count == 3 && parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" {
             return .error(statusCode: 400, statusText: "Bad Request", code: "invalid_request_line")
         }
 
-        let method = String(parts[0]).uppercased()
+        let rawMethod = String(parts[0])
+        guard rawMethod.unicodeScalars.allSatisfy({ ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A) }) else {
+            return .error(statusCode: 400, statusText: "Bad Request", code: "invalid_request_line")
+        }
+        let method = rawMethod.uppercased()
         let rawTarget = String(parts[1])
-        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        guard rawTarget.hasPrefix("/"),
+              !rawTarget.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return .error(statusCode: 400, statusText: "Bad Request", code: "invalid_request_line")
+        }
+        let withoutFragment = rawTarget.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTarget
+        let path = withoutFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? withoutFragment
 
         var headers: [String: String] = [:]
         var parsedContentLength: Int? = nil
@@ -267,7 +402,9 @@ public enum HTTPRequestParser {
             }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            guard !key.isEmpty else {
+            guard !key.isEmpty,
+                  !key.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }),
+                  !val.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
                 return .error(statusCode: 400, statusText: "Bad Request", code: "malformed_header")
             }
 
@@ -312,7 +449,7 @@ public enum HTTPRequestParser {
     }
 }
 
-public struct HTTPErrorDetail: Equatable, Sendable {
+public struct HTTPErrorDetail: Error, Equatable, Sendable {
     public let statusCode: Int
     public let statusText: String
     public let code: String
@@ -358,24 +495,34 @@ public enum HTTPSecurityGuard {
             }
         }
 
-        // 4. Write endpoints (POST, PUT, PATCH, DELETE) require application/json and valid auth token
-        if request.method == "POST" || request.method == "PUT" || request.method == "PATCH" || request.method == "DELETE" {
-            guard let rawContentType = request.header("content-type") else {
-                return HTTPErrorDetail(statusCode: 415, statusText: "Unsupported Media Type", code: "unsupported_media_type")
-            }
-            let mediaType = rawContentType
-                .split(separator: ";", maxSplits: 1)
-                .first?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased() ?? ""
-            guard mediaType == "application/json" else {
-                return HTTPErrorDetail(statusCode: 415, statusText: "Unsupported Media Type", code: "unsupported_media_type")
-            }
-
+        // 4. Strong Bearer / X-Orca-Pet-Token auth on EVERY endpoint except minimal public GET /health
+        let isPublicHealth = (request.method == "GET" && request.path == "/health")
+        if !isPublicHealth {
             guard let supplied = extractToken(from: request),
                   !expectedToken.isEmpty,
                   AuthTokenManager.constantTimeEqual(supplied, expectedToken) else {
                 return HTTPErrorDetail(statusCode: 401, statusText: "Unauthorized", code: "unauthorized")
+            }
+        }
+
+        // 5. Write endpoints require application/json (except empty-body POST /ui/open-settings per docs/orca.md)
+        if request.method == "POST" || request.method == "PUT" || request.method == "PATCH" || request.method == "DELETE" {
+            let allowsEmptyWithoutContentType = (
+                request.method == "POST"
+                    && request.path == "/ui/open-settings"
+                    && request.body.isEmpty
+            )
+            if let rawContentType = request.header("content-type") {
+                let mediaType = rawContentType
+                    .split(separator: ";", maxSplits: 1)
+                    .first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() ?? ""
+                guard mediaType == "application/json" else {
+                    return HTTPErrorDetail(statusCode: 415, statusText: "Unsupported Media Type", code: "unsupported_media_type")
+                }
+            } else if !allowsEmptyWithoutContentType {
+                return HTTPErrorDetail(statusCode: 415, statusText: "Unsupported Media Type", code: "unsupported_media_type")
             }
         }
 
@@ -385,30 +532,868 @@ public enum HTTPSecurityGuard {
     public static func isAllowedOrigin(_ rawOrigin: String) -> Bool {
         let lower = rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "null" { return false }
-        if lower.hasPrefix("orca://") || lower.hasPrefix("app://") {
-            return true
-        }
         guard let url = URL(string: lower),
               let scheme = url.scheme,
-              (scheme == "http" || scheme == "https"),
-              let host = url.host else {
+              let host = url.host,
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil else {
+            return false
+        }
+        if scheme == "orca" || scheme == "app" {
+            return true
+        }
+        guard scheme == "http" || scheme == "https" else {
             return false
         }
         return LoopbackURLValidator.isLoopbackHost(host)
     }
 
     public static func extractToken(from request: ParsedHTTPRequest) -> String? {
-        if let headerToken = request.header("x-orca-pet-token")?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !headerToken.isEmpty {
-            return headerToken
-        }
+        let headerTokenRaw = request.header("x-orca-pet-token")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let headerToken = (headerTokenRaw?.isEmpty == false) ? headerTokenRaw : nil
+
+        var bearerToken: String? = nil
         if let auth = request.header("authorization")?.trimmingCharacters(in: .whitespacesAndNewlines) {
             let prefix = "bearer "
             if auth.lowercased().hasPrefix(prefix) {
-                let token = String(auth.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                return token.isEmpty ? nil : token
+                let candidate = String(auth.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                bearerToken = candidate.isEmpty ? nil : candidate
+            }
+        }
+
+        if let h = headerToken, let b = bearerToken {
+            return AuthTokenManager.constantTimeEqual(h, b) ? h : nil
+        }
+        return headerToken ?? bearerToken
+    }
+}
+
+// MARK: - v0.5.0 Route Policy, Strict Body Validators & Redacted Projections
+
+public enum StageRouteAction: Equatable, Sendable {
+    case health
+    case state
+    case event
+    case sync
+    case interaction
+    case bubble
+    case openSettings
+    case orcaPresentation
+    case forbiddenConfig
+    case notFound
+}
+
+public enum StageRouteValidator {
+    public static let maxJSONDepth: Int = 32
+
+    private static let forbiddenConfigKeysLower: Set<String> = [
+        "schemaversion", "schema_version",
+        "displaymode", "display_mode",
+        "hostmode", "host_mode",
+        "enabled", "paused", "pauseuntil", "pause_until",
+        "pinnedbots", "pinned_bots",
+        "dutybot", "duty_bot",
+        "botpets", "bot_pets",
+        "botcolors", "bot_colors",
+        "petsdirs", "pets_dirs",
+        "customhostapps", "custom_host_apps",
+        "ttsstatusurl", "tts_status_url",
+        "ttsspeakurl", "tts_speak_url",
+        "ttsspeakcommand", "tts_speak_command",
+        "allownonloopbacktts", "allow_non_loopback_tts",
+        "ttscommandconfirmedhash", "tts_command_confirmed_hash",
+        "ttscommandpendingconfirmation", "tts_command_pending_confirmation",
+        "voicemode", "voice_mode",
+        "askingsoundenabled", "asking_sound_enabled",
+        "donesoundenabled", "done_sound_enabled",
+        "crosspetbridgeenabled", "crosspet_bridge_enabled",
+        "crosspetstatedir", "crosspet_state_dir",
+        "dockedge", "dock_edge",
+        "appearancescope", "appearance_scope",
+        "languageoverride", "language_override",
+        "hideinfullscreen", "hide_in_fullscreen",
+        "optionpassthroughenabled", "option_passthrough_enabled",
+        "edgepeekenabled", "edge_peek_enabled",
+        "interactioneffectsenabled", "interaction_effects_enabled",
+        "showdiscoveredbots", "show_discovered_bots",
+        "verified", "trusted", "authenticated", "hook_written_at_ms", "hookwrittenatms"
+    ]
+
+    public static func classify(method: String, path: String) -> StageRouteAction {
+        let upper = method.uppercased()
+        if path == "/config" {
+            return .forbiddenConfig
+        }
+        switch (upper, path) {
+        case ("GET", "/health"):
+            return .health
+        case ("GET", "/state"):
+            return .state
+        case ("POST", "/event"):
+            return .event
+        case ("POST", "/sync"):
+            return .sync
+        case ("POST", "/interaction"), ("POST", "/handoff"):
+            return .interaction
+        case ("POST", "/bubble"):
+            return .bubble
+        case ("POST", "/ui/open-settings"):
+            return .openSettings
+        case ("POST", "/orca/presentation"):
+            return .orcaPresentation
+        default:
+            return .notFound
+        }
+    }
+
+    public static func validateOpenSettingsBody(_ body: Data) -> Result<Void, HTTPErrorDetail> {
+        guard body.count <= HTTPRequestParser.maxBodyBytes else {
+            return .failure(HTTPErrorDetail(statusCode: 413, statusText: "Payload Too Large", code: "payload_too_large"))
+        }
+        guard !body.isEmpty else {
+            return .success(())
+        }
+        guard let text = String(data: body, encoding: .utf8) else {
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_open_settings_body"))
+        }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .success(())
+        }
+        guard !HookJSONInspector.exceedsMaxDepth(body, maxDepth: 4),
+              findDuplicateJSONKey(in: body, maxDepth: 4) == nil,
+              let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              obj.isEmpty else {
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_open_settings_body"))
+        }
+        return .success(())
+    }
+
+    public static func validateOrcaPresentationBody(_ body: Data) -> Result<Bool, HTTPErrorDetail> {
+        guard body.count <= HTTPRequestParser.maxBodyBytes else {
+            return .failure(HTTPErrorDetail(statusCode: 413, statusText: "Payload Too Large", code: "payload_too_large"))
+        }
+        guard !body.isEmpty,
+              !HookJSONInspector.exceedsMaxDepth(body, maxDepth: maxJSONDepth),
+              findDuplicateJSONKey(in: body, maxDepth: maxJSONDepth) == nil,
+              let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_json"))
+        }
+        if let forbidden = containsForbiddenConfigKey(in: obj) {
+            return .failure(HTTPErrorDetail(statusCode: 403, statusText: "Forbidden", code: "forbidden_field_\(forbidden)"))
+        }
+        guard obj.count == 1, let rawValue = obj["orca_split_named_bots"] else {
+            let code = obj.keys.contains("orca_split_named_bots") ? "unexpected_fields" : "missing_orca_split_named_bots"
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: code))
+        }
+        guard let split = JSONTypeHelper.bool(rawValue) else {
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_orca_split_named_bots"))
+        }
+        return .success(split)
+    }
+
+    public static func validateSyncBody(_ body: Data) -> Result<[String: Any], HTTPErrorDetail> {
+        guard body.count <= HTTPRequestParser.maxBodyBytes else {
+            return .failure(HTTPErrorDetail(statusCode: 413, statusText: "Payload Too Large", code: "payload_too_large"))
+        }
+        guard !body.isEmpty,
+              !HookJSONInspector.exceedsMaxDepth(body, maxDepth: maxJSONDepth),
+              findDuplicateJSONKey(in: body, maxDepth: maxJSONDepth) == nil,
+              var obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_json"))
+        }
+        if let forbidden = containsForbiddenConfigKey(in: obj) {
+            return .failure(HTTPErrorDetail(statusCode: 403, statusText: "Forbidden", code: "forbidden_field_\(forbidden)"))
+        }
+        if let rawV = obj["v"], !(rawV is NSNull) {
+            guard let version = JSONTypeHelper.int(rawV), version == 1 else {
+                return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "unsupported_sync_version"))
+            }
+        }
+        if let rawType = obj["type"] {
+            guard let typeStr = rawType as? String,
+                  typeStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "sync" else {
+                return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_sync_type"))
+            }
+        }
+        let rawSource = obj["source"] ?? obj["origin"]
+        if let rawSource, !(rawSource is NSNull) {
+            guard let sourceStr = rawSource as? String else {
+                return .failure(HTTPErrorDetail(statusCode: 403, statusText: "Forbidden", code: "forbidden_sync_source"))
+            }
+            let normalized = sourceStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard normalized == "orca" || normalized == "orca-plugin" || normalized == "orca_plugin" else {
+                return .failure(HTTPErrorDetail(statusCode: 403, statusText: "Forbidden", code: "forbidden_sync_source"))
+            }
+        } else {
+            return .failure(HTTPErrorDetail(statusCode: 403, statusText: "Forbidden", code: "forbidden_sync_source"))
+        }
+        obj["type"] = "sync"
+        return .success(obj)
+    }
+
+    public static func validateJSONObjectBody(_ body: Data, maxDepth: Int = StageRouteValidator.maxJSONDepth) -> Result<[String: Any], HTTPErrorDetail> {
+        guard body.count <= HTTPRequestParser.maxBodyBytes else {
+            return .failure(HTTPErrorDetail(statusCode: 413, statusText: "Payload Too Large", code: "payload_too_large"))
+        }
+        guard !body.isEmpty,
+              !HookJSONInspector.exceedsMaxDepth(body, maxDepth: maxDepth),
+              findDuplicateJSONKey(in: body, maxDepth: maxDepth) == nil,
+              let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return .failure(HTTPErrorDetail(statusCode: 400, statusText: "Bad Request", code: "invalid_json"))
+        }
+        if let forbidden = containsForbiddenConfigKey(in: obj) {
+            return .failure(HTTPErrorDetail(statusCode: 403, statusText: "Forbidden", code: "forbidden_field_\(forbidden)"))
+        }
+        return .success(obj)
+    }
+
+    public static func containsForbiddenConfigKey(in object: [String: Any], maxDepth: Int = StageRouteValidator.maxJSONDepth) -> String? {
+        func scan(_ value: Any, depth: Int) -> String? {
+            guard depth <= maxDepth else { return nil }
+            if let dict = value as? [String: Any] {
+                for (k, v) in dict {
+                    let lower = k.lowercased()
+                    if forbiddenConfigKeysLower.contains(lower) {
+                        return lower
+                    }
+                    if let nested = scan(v, depth: depth + 1) {
+                        return nested
+                    }
+                }
+            } else if let arr = value as? [Any] {
+                for item in arr {
+                    if let nested = scan(item, depth: depth + 1) {
+                        return nested
+                    }
+                }
+            }
+            return nil
+        }
+        return scan(object, depth: 0)
+    }
+
+    /// Minimal public `GET /health` payload: never leaks paths, tokens, PID, port, sessions, or config.
+    public static func buildHealthPayload(version: String) -> [String: Any] {
+        [
+            "ok": true,
+            "status": "ok",
+            "schema_version": StageProtocol.snapshotSchemaVersion,
+            "version": version
+        ]
+    }
+
+    /// Slim redacted v2 `GET /state` summary for diagnostics and the Orca status card (`docs/orca.md`).
+    /// Never exposes tokens, raw payloads, session IDs, full paths, internal bot names, or prompts.
+    public static func buildStatePayload(
+        snapshot: Snapshot,
+        orcaConnection: HarnessConnectionSnapshot? = nil
+    ) -> [String: Any] {
+        let resolvedOrcaConn = orcaConnection
+            ?? snapshot.harnesses.first(where: { $0.harness.isOrca })?.connection
+
+        var orcaConnDict: [String: Any] = [
+            "state": (resolvedOrcaConn?.state ?? .notConnected).rawValue,
+            "handshake_verified": resolvedOrcaConn?.isHandshakeVerified ?? false
+        ]
+        if let resolvedOrcaConn,
+           (resolvedOrcaConn.state == .pendingHandshake || resolvedOrcaConn.state == .connected),
+           let connId = resolvedOrcaConn.connectionId,
+           !connId.isEmpty {
+            orcaConnDict["connection_id"] = connId
+        }
+
+        let slimHarnesses: [[String: Any]] = snapshot.harnesses.map { item in
+            [
+                "harness": item.harness.rawValue,
+                "detected": item.detected,
+                "connection": [
+                    "state": item.connection.state.rawValue,
+                    "handshake_verified": item.connection.isHandshakeVerified
+                ],
+                "urgency": item.urgency.rawValue,
+                "active_session_count": item.activeSessionCount,
+                "badge_count": item.badgeCount,
+                "pinned_always_visible": item.pinnedAlwaysVisible,
+                "hidden": item.hidden
+            ]
+        }
+
+        var payload: [String: Any] = [
+            "schema_version": StageProtocol.snapshotSchemaVersion,
+            "ok": true,
+            "runtime_state": snapshot.runtimeState.rawValue,
+            "language": snapshot.language.rawValue,
+            "visible": snapshot.visible,
+            "visibility_reason": snapshot.visibilityReason,
+            "connected_harness_count": snapshot.connectedHarnessCount,
+            "total_active_sessions": snapshot.totalActiveSessions,
+            "total_badge_count": snapshot.totalBadgeCount,
+            "has_any_asking": snapshot.hasAnyAsking,
+            "orca_split_named_bots": snapshot.orcaSplitNamedBots,
+            "first_run_onboarding_needed": snapshot.firstRunOnboardingNeeded,
+            "orca_connection": orcaConnDict,
+            "harnesses": slimHarnesses,
+            "diagnostics": [
+                "token_health": snapshot.diagnostics.tokenHealth.rawValue,
+                "uptime_sec": (snapshot.diagnostics.uptimeSec * 10.0).rounded() / 10.0,
+                "pet_assets_count": snapshot.diagnostics.petAssetsCount,
+                "using_procedural_fallback": snapshot.diagnostics.usingProceduralFallback
+            ]
+        ]
+        if let pausedUntilMs = snapshot.pausedUntilMs {
+            payload["paused_until_ms"] = pausedUntilMs
+        }
+        return payload
+    }
+
+    public static func findDuplicateJSONKey(in data: Data, maxDepth: Int = StageRouteValidator.maxJSONDepth) -> String? {
+        enum ContainerKind {
+            case object(seen: Set<String>, expectingKey: Bool)
+            case array
+        }
+        var stack: [ContainerKind] = []
+        let bytes = Array(data)
+        var i = 0
+        let count = bytes.count
+
+        func skipWhitespace() {
+            while i < count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        func parseJSONString() -> String? {
+            guard i < count, bytes[i] == 0x22 else { return nil }
+            let start = i
+            i += 1
+            while i < count {
+                let b = bytes[i]
+                if b == 0x5C {
+                    i += 2
+                } else if b == 0x22 {
+                    i += 1
+                    let slice = Data(bytes[start..<i])
+                    return try? JSONDecoder().decode(String.self, from: slice)
+                } else {
+                    i += 1
+                }
+            }
+            return nil
+        }
+
+        while i < count {
+            skipWhitespace()
+            guard i < count else { break }
+            let b = bytes[i]
+            switch b {
+            case 0x7B: // '{'
+                if stack.count >= maxDepth { return nil }
+                if case .object(let seen, false)? = stack.last {
+                    stack[stack.count - 1] = .object(seen: seen, expectingKey: true)
+                }
+                stack.append(.object(seen: [], expectingKey: true))
+                i += 1
+            case 0x7D: // '}'
+                if !stack.isEmpty { stack.removeLast() }
+                i += 1
+            case 0x5B: // '['
+                if stack.count >= maxDepth { return nil }
+                if case .object(let seen, false)? = stack.last {
+                    stack[stack.count - 1] = .object(seen: seen, expectingKey: true)
+                }
+                stack.append(.array)
+                i += 1
+            case 0x5D: // ']'
+                if !stack.isEmpty { stack.removeLast() }
+                i += 1
+            case 0x3A: // ':'
+                if case .object(let seen, true)? = stack.last {
+                    stack[stack.count - 1] = .object(seen: seen, expectingKey: false)
+                }
+                i += 1
+            case 0x2C: // ','
+                if case .object(let seen, _)? = stack.last {
+                    stack[stack.count - 1] = .object(seen: seen, expectingKey: true)
+                }
+                i += 1
+            case 0x22: // '"'
+                if case .object(var seen, true)? = stack.last {
+                    guard let key = parseJSONString() else { return nil }
+                    if !seen.insert(key).inserted {
+                        return key
+                    }
+                    stack[stack.count - 1] = .object(seen: seen, expectingKey: true)
+                } else {
+                    _ = parseJSONString()
+                }
+            default:
+                i += 1
             }
         }
         return nil
+    }
+}
+
+// MARK: - Reversible Entity Key Bridge (Never calls PetTarget.fromLegacyBotId on "orca:<slug>")
+
+public enum EntityKeyBridge {
+    public static func petTarget(from raw: String) -> PetTarget? {
+        guard let key = PersistedEntityKey(raw: raw) else { return nil }
+        switch key {
+        case .orcaBot(let slug):
+            return .orcaBot(botId: slug)
+        case .flat(let id):
+            if let harness = HarnessIdNormalizer.normalize(id) {
+                return .harness(harness)
+            }
+            return .orcaBot(botId: id)
+        }
+    }
+
+    public static func pinnedHarnesses(from pinnedBots: [String]) -> Set<HarnessID> {
+        var result = Set<HarnessID>()
+        for raw in pinnedBots {
+            guard let key = PersistedEntityKey(raw: raw) else { continue }
+            if case .flat(let id) = key, let harness = HarnessIdNormalizer.normalize(id) {
+                result.insert(harness)
+            }
+        }
+        return result
+    }
+
+    /// Always returns a non-nil set containing only canonical `"orca:<slug>"` keys and unambiguous legacy non-harness flat slugs.
+    /// First-class harness IDs/aliases (e.g. `"codex"`, `"orca"`) are never included.
+    public static func pinnedOrcaBots(from pinnedBots: [String]) -> Set<String> {
+        var result = Set<String>()
+        for raw in pinnedBots {
+            guard let key = PersistedEntityKey(raw: raw) else { continue }
+            switch key {
+            case .orcaBot:
+                result.insert(key.storageKey)
+            case .flat(let id):
+                if !HarnessIdNormalizer.isHarnessOrAlias(id) {
+                    result.insert(id)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Keeps `.harness(.orca)` and `.orcaBot(botId:)` strictly separate so `countHiddenPets` never double-counts.
+    public static func hiddenTargets(from hiddenBots: [String]) -> Set<PetTarget> {
+        var result = Set<PetTarget>()
+        for raw in hiddenBots {
+            if let target = petTarget(from: raw) {
+                result.insert(target)
+            }
+        }
+        return result
+    }
+
+    public static func anchoredTargets<S: Sequence>(fromKeys keys: S) -> Set<PetTarget> where S.Element == String {
+        var result = Set<PetTarget>()
+        for raw in keys {
+            if let target = petTarget(from: raw) {
+                result.insert(target)
+            }
+        }
+        return result
+    }
+
+    public static func peekEdges(from persisted: [String: PeekEdge]) -> [PetTarget: PeekEdge] {
+        var result: [PetTarget: PeekEdge] = [:]
+        for (raw, edge) in persisted {
+            if let target = petTarget(from: raw) {
+                result[target] = edge
+            }
+        }
+        return result
+    }
+
+    public static func sanitizePersistedState(_ state: PersistedStageState) -> PersistedStageState {
+        let guideId = BotRegistry.onboardingGuideProfileId
+        return PersistedStageState(
+            schemaVersion: state.schemaVersion,
+            placements: state.placements.filter { $0.key != guideId },
+            hiddenBots: state.hiddenBots.filter { $0 != guideId },
+            peekEdges: state.peekEdges.filter { $0.key != guideId },
+            unknownFields: state.unknownFields
+        )
+    }
+}
+
+// MARK: - Shared Pure HTTP Route Dispatcher (Reused verbatim by StageController & RouteTests)
+
+public struct StageRouteResponse: Equatable, Sendable {
+    public let statusCode: Int
+    public let statusText: String
+    public let body: Data
+
+    public init(statusCode: Int, statusText: String, body: Data) {
+        self.statusCode = statusCode
+        self.statusText = statusText
+        self.body = body
+    }
+
+    public static func json(_ object: Any, statusCode: Int = 200, statusText: String = "OK") -> StageRouteResponse {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return StageRouteResponse(statusCode: statusCode, statusText: statusText, body: data)
+    }
+
+    public static func error(
+        _ code: String,
+        statusCode: Int = 400,
+        statusText: String = "Bad Request",
+        extra: [String: Any] = [:]
+    ) -> StageRouteResponse {
+        var payload: [String: Any] = ["ok": false, "error": code]
+        for (k, v) in extra {
+            payload[k] = v
+        }
+        return json(payload, statusCode: statusCode, statusText: statusText)
+    }
+}
+
+public final class StageRouteDispatcher {
+    public let port: UInt16
+    public let authToken: String
+    public let version: String
+    public let sessionStore: SessionStore
+    public let snapshotContextProvider: () -> SnapshotContext
+    public let onVerifiedHandshake: (HarnessID, String, Int64) -> Void
+    public let onOpenSettings: () -> Bool
+    public let onSetOrcaPresentation: (Bool) -> Result<Bool, HTTPErrorDetail>
+    public let onSnapshotUpdated: (Snapshot, Double) -> Void
+    public let nowProvider: () -> Double
+    public let allowInteractionsProvider: () -> Bool
+
+    public init(
+        port: UInt16,
+        authToken: String,
+        version: String = "0.5.0",
+        sessionStore: SessionStore,
+        snapshotContextProvider: @escaping () -> SnapshotContext,
+        onVerifiedHandshake: @escaping (HarnessID, String, Int64) -> Void,
+        onOpenSettings: @escaping () -> Bool,
+        onSetOrcaPresentation: @escaping (Bool) -> Result<Bool, HTTPErrorDetail>,
+        onSnapshotUpdated: @escaping (Snapshot, Double) -> Void,
+        nowProvider: @escaping () -> Double = { Date().timeIntervalSince1970 },
+        allowInteractionsProvider: @escaping () -> Bool = { true }
+    ) {
+        self.port = port
+        self.authToken = authToken
+        self.version = version
+        self.sessionStore = sessionStore
+        self.snapshotContextProvider = snapshotContextProvider
+        self.onVerifiedHandshake = onVerifiedHandshake
+        self.onOpenSettings = onOpenSettings
+        self.onSetOrcaPresentation = onSetOrcaPresentation
+        self.onSnapshotUpdated = onSnapshotUpdated
+        self.nowProvider = nowProvider
+        self.allowInteractionsProvider = allowInteractionsProvider
+    }
+
+    public func handle(_ request: ParsedHTTPRequest, skipSecurityGuard: Bool = false) -> StageRouteResponse {
+        if !skipSecurityGuard,
+           let secErr = HTTPSecurityGuard.validate(request: request, port: port, expectedToken: authToken) {
+            return .error(secErr.code, statusCode: secErr.statusCode, statusText: secErr.statusText)
+        }
+
+        let now = nowProvider()
+        let nowMs = Int64((now * 1000.0).rounded())
+        let provenance = EventProvenance(
+            isAuthenticated: true,
+            transport: .loopbackHTTP,
+            receivedAtMs: nowMs
+        )
+
+        switch StageRouteValidator.classify(method: request.method, path: request.path) {
+        case .health:
+            return .json(StageRouteValidator.buildHealthPayload(version: version))
+
+        case .state:
+            let ctx = snapshotContextProvider()
+            let snap = sessionStore.snapshot(context: ctx)
+            let orcaConn = sessionStore.connectionSnapshot(for: .orca)
+            return .json(StageRouteValidator.buildStatePayload(snapshot: snap, orcaConnection: orcaConn))
+
+        case .forbiddenConfig:
+            return .error("config_write_forbidden", statusCode: 403, statusText: "Forbidden")
+
+        case .openSettings:
+            if case .failure(let err) = StageRouteValidator.validateOpenSettingsBody(request.body) {
+                return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+            }
+            let opened = onOpenSettings()
+            return opened
+                ? .json(["ok": true])
+                : .error("settings_unavailable", statusCode: 503, statusText: "Service Unavailable")
+
+        case .orcaPresentation:
+            switch StageRouteValidator.validateOrcaPresentationBody(request.body) {
+            case .failure(let err):
+                return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+            case .success(let split):
+                switch onSetOrcaPresentation(split) {
+                case .success(let appliedSplit):
+                    return .json([
+                        "ok": true,
+                        "orca_split_named_bots": appliedSplit
+                    ])
+                case .failure(let err):
+                    return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+                }
+            }
+
+        case .event:
+            return handleEvent(body: request.body, provenance: provenance, now: now, nowMs: nowMs)
+
+        case .sync:
+            return handleSync(body: request.body, provenance: provenance, now: now, nowMs: nowMs)
+
+        case .interaction:
+            return handleInteraction(body: request.body, now: now)
+
+        case .bubble:
+            return handleBubble(body: request.body, now: now)
+
+        case .notFound:
+            return .error("not_found", statusCode: 404, statusText: "Not Found")
+        }
+    }
+
+    private func handleEvent(body: Data, provenance: EventProvenance, now: Double, nowMs: Int64) -> StageRouteResponse {
+        let decodeResult = EventDecoder.decode(
+            body,
+            provenance: provenance,
+            nowMs: nil,
+            fallbackTimestampMs: nowMs
+        )
+        let ctx = snapshotContextProvider()
+        switch decodeResult {
+        case .failure(let error):
+            let status: Int
+            let text: String
+            switch error {
+            case .payloadTooLarge:
+                status = 413
+                text = "Payload Too Large"
+            case .forbiddenConfigField:
+                status = 403
+                text = "Forbidden"
+            default:
+                status = 400
+                text = "Bad Request"
+            }
+            return .error(error.description, statusCode: status, statusText: text)
+
+        case .success(let payload):
+            switch payload {
+            case .agentStatus(let decoded):
+                let result = sessionStore.ingest(decoded, context: ctx)
+                // Strictly only call HookInstaller.recordVerifiedHandshake when an authenticated real event returns `.verified`.
+                if result.isAccepted,
+                   result.handshake == .verified,
+                   HarnessID.sevenTools.contains(decoded.event.harness),
+                   let connId = decoded.event.connectionId,
+                   !connId.isEmpty {
+                    onVerifiedHandshake(decoded.event.harness, connId, decoded.event.occurredAtMs)
+                }
+                onSnapshotUpdated(result.snapshot, now)
+                if case .rejected(let reason) = result.outcome {
+                    return .json([
+                        "ok": false,
+                        "accepted": false,
+                        "error": Self.rejectCode(for: reason),
+                        "handshake_verified": false
+                    ], statusCode: Self.rejectHTTPStatus(for: reason), statusText: Self.rejectHTTPStatusText(for: reason))
+                }
+                return .json([
+                    "ok": true,
+                    "accepted": true,
+                    "handshake_verified": result.handshake == .verified || result.handshake == .refreshed,
+                    "harness": decoded.event.harness.rawValue,
+                    "state": decoded.event.state.rawValue
+                ])
+
+            case .legacySync(let sync):
+                let snap = sessionStore.applySync(sync, context: ctx)
+                onSnapshotUpdated(snap, now)
+                return .json([
+                    "ok": true,
+                    "synced": sync.entries.count,
+                    "handshake_verified": false
+                ])
+
+            case .legacyWorkspaceChanged(let ws):
+                let snap = sessionStore.applyWorkspaceChanged(ws, context: ctx)
+                onSnapshotUpdated(snap, now)
+                return .json([
+                    "ok": true,
+                    "handshake_verified": false
+                ])
+            }
+        }
+    }
+
+    private func handleSync(body: Data, provenance: EventProvenance, now: Double, nowMs: Int64) -> StageRouteResponse {
+        let obj: [String: Any]
+        switch StageRouteValidator.validateSyncBody(body) {
+        case .success(let validated):
+            obj = validated
+        case .failure(let err):
+            return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+        }
+        let decodeResult = EventDecoder.decodeObject(
+            obj,
+            provenance: provenance,
+            nowMs: nil,
+            fallbackTimestampMs: nowMs
+        )
+        guard case .success(.legacySync(let sync)) = decodeResult else {
+            return .error("invalid_sync_payload", statusCode: 400, statusText: "Bad Request")
+        }
+        guard sync.source == .orca, !sync.isSimulated else {
+            return .error("forbidden_sync_source", statusCode: 403, statusText: "Forbidden")
+        }
+        let ctx = snapshotContextProvider()
+        let snap = sessionStore.applySync(sync, context: ctx)
+        onSnapshotUpdated(snap, now)
+        return .json([
+            "ok": true,
+            "synced": sync.entries.count,
+            "handshake_verified": false
+        ])
+    }
+
+    private func handleInteraction(body: Data, now: Double) -> StageRouteResponse {
+        let json: [String: Any]
+        switch StageRouteValidator.validateJSONObjectBody(body) {
+        case .success(let obj):
+            json = obj
+        case .failure(let err):
+            return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+        }
+        guard allowInteractionsProvider() else {
+            return .json(["ok": true, "skipped": "disabled", "handshake_verified": false])
+        }
+        guard let fromBot = BotIdNormalizer.normalize((json["fromBot"] ?? json["from_bot"]) as? String),
+              let toBot = BotIdNormalizer.normalize((json["toBot"] ?? json["to_bot"]) as? String),
+              fromBot != toBot else {
+            return .error("invalid_interaction")
+        }
+        let rawKind = json["kind"] as? String
+        let kind: BotInteractionKind
+        if let rawKind, !rawKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = BotInteractionKind(fuzzy: rawKind) else {
+                return .error("invalid_interaction")
+            }
+            kind = parsed
+        } else {
+            kind = .handoff
+        }
+        let summary = (json["summary"] as? String) ?? ""
+        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"]) ?? 6.0
+        let ctx = snapshotContextProvider()
+        let snap = sessionStore.applyHandoff(
+            fromBot: fromBot,
+            toBot: toBot,
+            kind: kind,
+            summary: summary,
+            durationSec: durationSec,
+            context: ctx
+        )
+        onSnapshotUpdated(snap, now)
+        return .json([
+            "ok": true,
+            "kind": kind.rawValue,
+            "handshake_verified": false
+        ])
+    }
+
+    private func handleBubble(body: Data, now: Double) -> StageRouteResponse {
+        let json: [String: Any]
+        switch StageRouteValidator.validateJSONObjectBody(body) {
+        case .success(let obj):
+            json = obj
+        case .failure(let err):
+            return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+        }
+        guard let rawBot = json["bot"] as? String,
+              let target = EntityKeyBridge.petTarget(from: rawBot) else {
+            return .error("invalid_bot")
+        }
+        guard let text = json["text"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .error("missing_text")
+        }
+        let playing = JSONTypeHelper.bool(json["playing"]) ?? false
+        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"] ?? json["duration_s"])
+        let durationMs = durationSec.map { Int64((max(0.5, min(60.0, $0)) * 1000.0).rounded()) }
+        let utteranceId = (json["groupId"] ?? json["group_id"]) as? String
+        let ctx = snapshotContextProvider()
+        // Speech overlay only: never stores transcript text, never executes local TTS commands, never overrides asking.
+        let snap = sessionStore.applySpeechOverlay(
+            target: target,
+            isSpeaking: playing,
+            utteranceId: utteranceId,
+            durationMs: durationMs,
+            context: ctx
+        )
+        onSnapshotUpdated(snap, now)
+        return .json([
+            "ok": true,
+            "playing": playing,
+            "handshake_verified": false
+        ])
+    }
+
+    private static func rejectCode(for reason: SessionRejectReason) -> String {
+        switch reason {
+        case .decodeError(let e): return e.description
+        case .validationError: return "validation_failed"
+        case .duplicateEventId: return "duplicate_event_id"
+        case .duplicateFingerprint: return "duplicate_fingerprint"
+        case .futureTimestamp: return "future_timestamp"
+        case .expiredOnIngest: return "expired_on_ingest"
+        case .outOfOrderSeq: return "out_of_order_seq"
+        case .lateEvent: return "late_event"
+        case .oldTurnEnded: return "old_turn_ended"
+        case .terminalResurrection: return "terminal_resurrection"
+        case .capacityExceeded: return "capacity_exceeded"
+        case .disconnected: return "disconnected"
+        case .missingConnectionId: return "missing_connection_id"
+        case .mismatchedConnectionId: return "mismatched_connection_id"
+        case .supersededConnectionId: return "superseded_connection_id"
+        case .preHookTimestamp: return "pre_hook_timestamp"
+        case .unverifiedEvent: return "unverified_event"
+        }
+    }
+
+    private static func rejectHTTPStatus(for reason: SessionRejectReason) -> Int {
+        switch reason {
+        case .capacityExceeded: return 429
+        case .disconnected, .missingConnectionId, .mismatchedConnectionId, .supersededConnectionId, .preHookTimestamp, .unverifiedEvent:
+            return 409
+        case .duplicateEventId, .duplicateFingerprint, .outOfOrderSeq, .lateEvent, .oldTurnEnded, .terminalResurrection:
+            return 200
+        case .decodeError, .validationError, .futureTimestamp, .expiredOnIngest:
+            return 400
+        }
+    }
+
+    private static func rejectHTTPStatusText(for reason: SessionRejectReason) -> String {
+        switch rejectHTTPStatus(for: reason) {
+        case 200: return "OK"
+        case 409: return "Conflict"
+        case 429: return "Too Many Requests"
+        default: return "Bad Request"
+        }
     }
 }

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import OrcaPetStageCore
 
 /// 16-bit pixel activity badge kinds matching `BotActivityKind` raw values.
 public enum ActivityBadgeKind: String, CaseIterable, Sendable {
@@ -83,13 +84,74 @@ public final class ActivityBadgeRenderer {
         }
     }
 
+    private struct SessionCountCacheKey: Hashable {
+        let label: String
+        let hasAsking: Bool
+        let darkMode: Bool
+    }
+
     private static let lock = NSLock()
     private static var cache: [CacheKey: CGImage] = [:]
+    private static var sessionCountCache: [SessionCountCacheKey: CGImage] = [:]
+    private static let maxSessionCountCacheEntries: Int = 128
 
     public static func clearCache() {
         lock.lock()
         cache.removeAll(keepingCapacity: false)
+        sessionCountCache.removeAll(keepingCapacity: false)
         lock.unlock()
+    }
+
+    public static func shouldShowSessionCountBadge(count: Int) -> Bool {
+        SessionBadgeSpec.shouldShow(count: count)
+    }
+
+    public static func sessionBadgeLabel(count: Int) -> String? {
+        SessionBadgeSpec.label(for: count)
+    }
+
+    /// Renders a minimal crisp pixel `×N` concurrent-session badge strictly when `count >= 2`.
+    /// Returns `nil` for `count < 2`. Amber styling highlights when any active session is `asking`.
+    public static func renderSessionCountBadge(
+        count: Int,
+        hasAsking: Bool = false,
+        darkMode: Bool
+    ) -> CGImage? {
+        guard let spec = SessionBadgeSpec.from(count: count, hasAsking: hasAsking) else {
+            return nil
+        }
+        let key = SessionCountCacheKey(label: spec.label, hasAsking: spec.isAmber, darkMode: darkMode)
+
+        lock.lock()
+        if let cached = sessionCountCache[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let image = makeSessionCountBadgeImage(label: spec.label, hasAsking: spec.isAmber, darkMode: darkMode) else {
+            return nil
+        }
+
+        lock.lock()
+        if sessionCountCache.count >= maxSessionCountCacheEntries {
+            sessionCountCache.removeAll(keepingCapacity: true)
+        }
+        sessionCountCache[key] = image
+        lock.unlock()
+        return image
+    }
+
+    /// Snapshot convenience overload: reads `badgeCount` (`asking` + `working` only) and `urgency == .asking`.
+    public static func renderSessionCountBadge(for snapshot: HarnessSnapshot, darkMode: Bool) -> CGImage? {
+        guard let spec = SessionBadgeSpec.from(snapshot: snapshot) else { return nil }
+        return renderSessionCountBadge(count: spec.count, hasAsking: spec.isAmber, darkMode: darkMode)
+    }
+
+    /// Snapshot convenience overload for split Orca named Bots.
+    public static func renderSessionCountBadge(for snapshot: NamedBotSnapshot, darkMode: Bool) -> CGImage? {
+        guard let spec = SessionBadgeSpec.from(snapshot: snapshot) else { return nil }
+        return renderSessionCountBadge(count: spec.count, hasAsking: spec.isAmber, darkMode: darkMode)
     }
 
     public static func renderBadge(
@@ -528,5 +590,140 @@ public final class ActivityBadgeRenderer {
         c.px(cx + 1, cy, color, alpha: 0.65)
         c.px(cx, cy - 1, color, alpha: 0.65)
         c.px(cx, cy + 1, color, alpha: 0.65)
+    }
+
+    // MARK: - Concurrent Session `×N` Pixel Badge
+
+    // 3x5 bitmap glyphs rendered top-to-bottom (`1` = ink pixel).
+    private static func glyphRows(for ch: Character) -> [String] {
+        switch ch {
+        case "×", "x", "X":
+            return ["000", "101", "010", "101", "000"]
+        case "0":
+            return ["111", "101", "101", "101", "111"]
+        case "1":
+            return ["010", "110", "010", "010", "111"]
+        case "2":
+            return ["111", "001", "111", "100", "111"]
+        case "3":
+            return ["111", "001", "111", "001", "111"]
+        case "4":
+            return ["101", "101", "111", "001", "001"]
+        case "5":
+            return ["111", "100", "111", "001", "111"]
+        case "6":
+            return ["111", "100", "111", "101", "111"]
+        case "7":
+            return ["111", "001", "001", "010", "010"]
+        case "8":
+            return ["111", "101", "111", "101", "111"]
+        case "9":
+            return ["111", "101", "111", "001", "111"]
+        case "+":
+            return ["000", "010", "111", "010", "000"]
+        default:
+            return ["000", "000", "000", "000", "000"]
+        }
+    }
+
+    private static func makeSessionCountBadgeImage(
+        label: String,
+        hasAsking: Bool,
+        darkMode: Bool
+    ) -> CGImage? {
+        let glyphs = label.map { glyphRows(for: $0) }
+        guard !glyphs.isEmpty else { return nil }
+
+        let glyphW = 3
+        let glyphH = 5
+        let spacing = 1
+        let contentW = glyphs.count * glyphW + (glyphs.count - 1) * spacing
+        let logicalW = contentW + 4 // 1px border + 1px padding each side
+        let logicalH = glyphH + 4   // 1px border + 1px padding top/bottom
+        let scale = pixelScale
+        let widthPx = logicalW * scale
+        let heightPx = logicalH * scale
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: widthPx,
+            height: heightPx,
+            bitsPerComponent: 8,
+            bytesPerRow: widthPx * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: widthPx, height: heightPx))
+        ctx.interpolationQuality = .none
+        ctx.setShouldAntialias(false)
+
+        let border: RGB
+        let bg: RGB
+        let highlight: RGB
+        let shadow: RGB
+        let ink: RGB
+
+        if hasAsking {
+            if darkMode {
+                border = RGB(0xF6B442)
+                bg = RGB(0x4A310E)
+                highlight = RGB(0x734E18)
+                shadow = RGB(0x311F07)
+                ink = RGB(0xFFF3C4)
+            } else {
+                border = RGB(0xC26D06)
+                bg = RGB(0xFFF1C2)
+                highlight = RGB(0xFFFBEA)
+                shadow = RGB(0xE8C872)
+                ink = RGB(0x4A2B05)
+            }
+        } else {
+            if darkMode {
+                border = RGB(0x6D638F)
+                bg = RGB(0x2B273A)
+                highlight = RGB(0x443E5C)
+                shadow = RGB(0x1E1B29)
+                ink = RGB(0xF2ECDF)
+            } else {
+                border = RGB(0x2D273E)
+                bg = RGB(0xFFFDF5)
+                highlight = RGB(0xFFFFFF)
+                shadow = RGB(0xE5DCC8)
+                ink = RGB(0x262135)
+            }
+        }
+
+        func fillLogical(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ color: RGB) {
+            ctx.setFillColor(color.cgColor())
+            ctx.fill(CGRect(x: x * scale, y: y * scale, width: w * scale, height: h * scale))
+        }
+
+        // Stepped rounded pixel pill (cuts 1 logical pixel from each corner).
+        fillLogical(1, 0, logicalW - 2, 1, border)
+        fillLogical(1, logicalH - 1, logicalW - 2, 1, border)
+        fillLogical(0, 1, 1, logicalH - 2, border)
+        fillLogical(logicalW - 1, 1, 1, logicalH - 2, border)
+
+        fillLogical(1, 1, logicalW - 2, logicalH - 2, bg)
+        fillLogical(1, logicalH - 2, logicalW - 2, 1, highlight)
+        fillLogical(1, 1, logicalW - 2, 1, shadow)
+
+        var cursorX = 2
+        let topY = logicalH - 3
+        for rows in glyphs {
+            for (rowIdx, rowBits) in rows.enumerated() {
+                let y = topY - rowIdx
+                for (colIdx, bit) in rowBits.enumerated() where bit == "1" {
+                    fillLogical(cursorX + colIdx, y, 1, 1, ink)
+                }
+            }
+            cursorX += glyphW + spacing
+        }
+
+        return ctx.makeImage()
     }
 }
