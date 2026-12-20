@@ -63,7 +63,7 @@ MISSING_NOTIFY_SCRIPT="${MISSING_BIN_DIR}/notify-stage.sh"
 MOCK_SERVER_PY="${WORK_DIR}/mock_servers.py"
 MOCK_STDERR="${WORK_DIR}/mock_servers.stderr"
 cat > "${MOCK_SERVER_PY}" <<'PY'
-import http.server, json, os, threading, sys
+import http.server, json, os, socketserver, threading, sys
 
 port_file, redirect_port_file, log_file = sys.argv[1:4]
 log_lock = threading.Lock()
@@ -110,8 +110,15 @@ class RedirectHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
-ok_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
-rd_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+class LoopbackThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid socket.getfqdn("127.0.0.1") reverse-DNS stalls on CI runners.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+ok_server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
+rd_server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
 
 for path, port in ((port_file, ok_server.server_address[1]), (redirect_port_file, rd_server.server_address[1])):
     tmp = path + ".tmp"

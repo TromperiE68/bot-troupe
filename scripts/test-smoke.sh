@@ -152,7 +152,7 @@ chmod 600 "${LOCK_FILE}"
 MOCK_SERVER_PY="${WORK_DIR}/mock_smoke_server.py"
 MOCK_STDERR="${WORK_DIR}/mock_smoke_server.stderr"
 cat > "${MOCK_SERVER_PY}" <<'PY'
-import http.server, json, os, sys
+import http.server, json, os, socketserver, sys
 
 port_file, log_file, mode_file, token, fake_home = sys.argv[1:6]
 
@@ -287,7 +287,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class LoopbackThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid socket.getfqdn("127.0.0.1") reverse-DNS stalls on CI runners.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+srv = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
 port = srv.server_address[1]
 assert port != 19882
 tmp = port_file + ".tmp"
