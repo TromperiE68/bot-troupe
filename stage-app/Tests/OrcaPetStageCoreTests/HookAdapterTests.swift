@@ -127,14 +127,24 @@ private final class EphemeralLoopbackServer {
         }
         self.port = UInt16(bigEndian: bound.sin_port)
 
-        DispatchQueue.global().async { [weak self] in
+        // Use a dedicated thread (like ManagedPipeWriter) so heavy parallel Swift Testing
+        // workloads on low-core runners cannot starve libdispatch's global queue before accept().
+        let thread = Thread { [weak self] in
             self?.acceptOnce()
         }
+        thread.name = "orca-pet-stage.test.loopback-server"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        let startDeadline = Date(timeIntervalSinceNow: 2.0)
+        doneCondition.lock()
+        while !_hasStarted && doneCondition.wait(until: startDeadline) {}
+        doneCondition.unlock()
     }
 
     private func markStarted() {
         doneCondition.lock()
         _hasStarted = true
+        doneCondition.broadcast()
         doneCondition.unlock()
     }
 

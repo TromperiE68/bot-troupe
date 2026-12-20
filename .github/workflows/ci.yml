@@ -17,21 +17,60 @@ jobs:
   swift-macos:
     name: Swift Test & Release Build (macOS)
     runs-on: macos-15-intel
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: stage-app
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Show Swift version
+        working-directory: stage-app
         run: swift --version
 
       - name: Run unit tests
+        working-directory: stage-app
         run: swift test
 
       - name: Build release binary
+        working-directory: stage-app
         run: swift build -c release
+
+      - name: Run multi-tool hook script tests (test-tools.sh)
+        run: |
+          CI_ISO="$(mktemp -d)"
+          trap 'rm -rf "$CI_ISO"' EXIT
+          mkdir -p "$CI_ISO/home" "$CI_ISO/tmp"
+          env HOME="$CI_ISO/home" TMPDIR="$CI_ISO/tmp/" bash scripts/test-tools.sh
+
+      - name: Run tool installer tests (test-install-tools.sh)
+        run: |
+          CI_ISO="$(mktemp -d)"
+          trap 'rm -rf "$CI_ISO"' EXIT
+          mkdir -p "$CI_ISO/home" "$CI_ISO/tmp"
+          env HOME="$CI_ISO/home" TMPDIR="$CI_ISO/tmp/" bash scripts/test-install-tools.sh
+
+      - name: Run packaging & install/uninstall tests (test-package.sh)
+        run: |
+          CI_ISO="$(mktemp -d)"
+          trap 'rm -rf "$CI_ISO"' EXIT
+          mkdir -p "$CI_ISO/home" "$CI_ISO/tmp"
+          env HOME="$CI_ISO/home" TMPDIR="$CI_ISO/tmp/" bash scripts/test-package.sh
+
+      - name: Run read-only smoke check tests (test-smoke.sh)
+        run: |
+          CI_ISO="$(mktemp -d)"
+          trap 'rm -rf "$CI_ISO"' EXIT
+          mkdir -p "$CI_ISO/home" "$CI_ISO/tmp"
+          env HOME="$CI_ISO/home" TMPDIR="$CI_ISO/tmp/" bash scripts/test-smoke.sh
+
+      - name: Run docs consistency checks (test-docs.sh)
+        run: |
+          CI_ISO="$(mktemp -d)"
+          trap 'rm -rf "$CI_ISO"' EXIT
+          mkdir -p "$CI_ISO/home" "$CI_ISO/tmp"
+          env HOME="$CI_ISO/home" TMPDIR="$CI_ISO/tmp/" bash scripts/test-docs.sh
 
   manifest-and-scripts:
     name: Plugin Manifest, ShellCheck & TypeScript Sanity
@@ -56,12 +95,12 @@ jobs:
           shellcheck -S warning scripts/*.sh
           python3 -m py_compile scripts/integrate-tools.py
 
+      - name: Run docs consistency checks (test-docs.sh)
+        run: bash scripts/test-docs.sh
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      - name: Run multi-tool hook script tests
-        run: bash scripts/test-tools.sh
 
       - name: TypeScript syntax & interface check (plugin/src)
         run: |
@@ -74,13 +113,18 @@ jobs:
           declare function setTimeout(cb: (...args: any[]) => void, ms?: number): { unref?: () => void }
           declare function clearTimeout(id: any): void
 
+          declare module 'node:crypto' {
+            export function randomBytes(size: number): { toString(encoding?: string): string }
+          }
           declare module 'node:fs' {
             export function existsSync(p: string): boolean
-            export function readFileSync(p: string, enc?: any): any
+            export function lstatSync(p: string): { isFile(): boolean; isSymbolicLink(): boolean; size: number; mode: number }
+            export function readFileSync(p: string | URL, enc?: any): any
             export function writeFileSync(p: string, data: any, opts?: any): void
             export function mkdirSync(p: string, opts?: any): any
             export function mkdtempSync(prefix: string): string
             export function rmSync(p: string, opts?: any): void
+            export function symlinkSync(target: string, path: string): void
           }
           declare module 'node:os' {
             export function homedir(): string
@@ -111,6 +155,7 @@ jobs:
             export const Switch: any
             export const Text: any
             export type PanelContext = any
+            export type Tone = any
           }
           declare module 'orca/worker' {
             export type OrcaWorkerApi = any
@@ -118,6 +163,7 @@ jobs:
           declare module 'orca/testing' {
             export const defineCheck: any
             export const afterEach: any
+            export const beforeEach: any
             export const assert: any
             export const mockHost: any
             export const mount: any
