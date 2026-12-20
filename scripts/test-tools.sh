@@ -60,7 +60,9 @@ NOTIFY_SCRIPT="${BIN_DIR}/notify-stage.sh"
 MISSING_NOTIFY_SCRIPT="${MISSING_BIN_DIR}/notify-stage.sh"
 
 # Start local mock HTTP server + 302 redirect trap on ephemeral loopback ports.
-python3 - "${PORT_FILE}" "${REDIRECT_PORT_FILE}" "${REQUEST_LOG}" <<'PY' &
+MOCK_SERVER_PY="${WORK_DIR}/mock_servers.py"
+MOCK_STDERR="${WORK_DIR}/mock_servers.stderr"
+cat > "${MOCK_SERVER_PY}" <<'PY'
 import http.server, json, os, threading, sys
 
 port_file, redirect_port_file, log_file = sys.argv[1:4]
@@ -121,16 +123,23 @@ t = threading.Thread(target=rd_server.serve_forever, daemon=True)
 t.start()
 ok_server.serve_forever()
 PY
+python3 "${MOCK_SERVER_PY}" "${PORT_FILE}" "${REDIRECT_PORT_FILE}" "${REQUEST_LOG}" </dev/null >/dev/null 2>"${MOCK_STDERR}" &
 MOCK_PID=$!
 
-for _ in $(seq 1 50); do
+for _ in $(seq 1 200); do
   if [[ -s "${PORT_FILE}" && -s "${REDIRECT_PORT_FILE}" ]]; then
+    break
+  fi
+  if ! kill -0 "${MOCK_PID}" 2>/dev/null; then
     break
   fi
   sleep 0.05
 done
 if [[ ! -s "${PORT_FILE}" || ! -s "${REDIRECT_PORT_FILE}" ]]; then
-  echo "ERROR: mock servers failed to start" >&2
+  echo "ERROR: mock servers failed to start (pid=${MOCK_PID})" >&2
+  if [[ -s "${MOCK_STDERR}" ]]; then
+    cat "${MOCK_STDERR}" >&2
+  fi
   exit 1
 fi
 MOCK_PORT="$(cat "${PORT_FILE}")"

@@ -149,7 +149,9 @@ JSON
 chmod 600 "${LOCK_FILE}"
 
 # Loopback mock HTTP server (supports dynamic modes via MOCK_MODE_FILE)
-python3 - "${PORT_FILE}" "${MOCK_LOG}" "${MOCK_MODE_FILE}" "${AUTH_TOKEN}" "${FAKE_HOME}" <<'PY' &
+MOCK_SERVER_PY="${WORK_DIR}/mock_smoke_server.py"
+MOCK_STDERR="${WORK_DIR}/mock_smoke_server.stderr"
+cat > "${MOCK_SERVER_PY}" <<'PY'
 import http.server, json, os, sys
 
 port_file, log_file, mode_file, token, fake_home = sys.argv[1:6]
@@ -294,13 +296,23 @@ with open(tmp, "w", encoding="utf-8") as fh:
 os.replace(tmp, port_file)
 srv.serve_forever()
 PY
+python3 "${MOCK_SERVER_PY}" "${PORT_FILE}" "${MOCK_LOG}" "${MOCK_MODE_FILE}" "${AUTH_TOKEN}" "${FAKE_HOME}" </dev/null >/dev/null 2>"${MOCK_STDERR}" &
 MOCK_PID=$!
 
-for _ in $(seq 1 50); do
+for _ in $(seq 1 200); do
   [[ -s "${PORT_FILE}" ]] && break
+  if ! kill -0 "${MOCK_PID}" 2>/dev/null; then
+    break
+  fi
   sleep 0.05
 done
-[[ -s "${PORT_FILE}" ]] || { echo "ERROR: mock HTTP server failed to start" >&2; exit 1; }
+if [[ ! -s "${PORT_FILE}" ]]; then
+  echo "ERROR: mock HTTP server failed to start (pid=${MOCK_PID})" >&2
+  if [[ -s "${MOCK_STDERR}" ]]; then
+    cat "${MOCK_STDERR}" >&2
+  fi
+  exit 1
+fi
 TEST_PORT="$(cat "${PORT_FILE}")"
 
 run_smoke() {
