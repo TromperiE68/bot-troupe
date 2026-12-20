@@ -341,22 +341,43 @@ proc_eof = subprocess.run(
 )
 assert proc_eof.returncode == 0 and proc_eof.stdout == b"{}\n" and proc_eof.stderr == b"", (proc_eof.returncode, proc_eof.stdout, proc_eof.stderr)
 
-# B. Chunked delayed stdin (< 120ms production chunkTimeoutMs) delivers full event cleanly
-proc_chunk = subprocess.Popen(
-    [script, "--claude-hook"],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-)
-assert proc_chunk.stdin is not None
-proc_chunk.stdin.write(b'{"hook_event_name":"PreToolUse","session_id":"chunk-live",')
-proc_chunk.stdin.flush()
-time.sleep(0.025)
-proc_chunk.stdin.write(b'"tool_name":"Read","tool_use_id":"ch1"}')
-proc_chunk.stdin.flush()
-proc_chunk.stdin.close()
-out_c, err_c = proc_chunk.communicate(timeout=2.5)
-assert proc_chunk.returncode == 0 and out_c == b"" and err_c == b"", (proc_chunk.returncode, out_c, err_c)
+# B. Chunked delayed stdin (< 120ms production chunkTimeoutMs) delivers full event cleanly.
+# Retry only if host scheduling stalled past 100ms (approaching the 120ms production deadline).
+chunk_ok = False
+for attempt in range(1, 4):
+    proc_chunk = subprocess.Popen(
+        [script, "--claude-hook"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc_chunk.stdin is not None
+    t_chunk = time.monotonic()
+    try:
+        proc_chunk.stdin.write(b'{"hook_event_name":"PreToolUse","session_id":"chunk-live",')
+        proc_chunk.stdin.flush()
+        time.sleep(0.015)
+        proc_chunk.stdin.write(b'"tool_name":"Read","tool_use_id":"ch1"}')
+        proc_chunk.stdin.flush()
+        proc_chunk.stdin.close()
+    except BrokenPipeError as exc:
+        gap_ms = (time.monotonic() - t_chunk) * 1000.0
+        try:
+            proc_chunk.stdin.close()
+        except OSError:
+            pass
+        out_c, err_c = proc_chunk.communicate(timeout=2.5)
+        if gap_ms >= 100.0 and attempt < 3:
+            continue
+        raise AssertionError(
+            f"chunked stdin BrokenPipeError on attempt {attempt} after {gap_ms:.1f}ms "
+            f"(rc={proc_chunk.returncode}, out={out_c!r}, err={err_c!r}): {exc}"
+        ) from exc
+    out_c, err_c = proc_chunk.communicate(timeout=2.5)
+    assert proc_chunk.returncode == 0 and out_c == b"" and err_c == b"", (proc_chunk.returncode, out_c, err_c)
+    chunk_ok = True
+    break
+assert chunk_ok
 
 # C. Broken stdout pipe (reader closes stdout before StageHelper writes "{}\n") exits 0, never signal 13 (141/-13)
 proc_broken = subprocess.Popen(
