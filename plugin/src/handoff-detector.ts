@@ -8,6 +8,10 @@ export const DEFAULT_INTERACTION_DEDUPE_MS = 3000
 const MAX_PROMPT_HEADER_CHARS = 1024
 const MAX_PROMPT_JSON_PARSE_CHARS = 16384
 const MAX_PROMPT_HEADER_LINES = 12
+const MAX_PROMPT_PAYLOAD_BLOCK_CHARS = 4096
+const MAX_PROMPT_PAYLOAD_MARKER_GAP = 32
+const MAX_PROMPT_FOOTER_BLOCK_CHARS = 4096
+const MAX_PROMPT_FOOTER_LINES = 24
 const MAX_DEDUPE_ENTRIES = 256
 
 export interface DetectedInteraction {
@@ -261,9 +265,63 @@ function splitShellSegments(command: string): string[][] {
   return segments.filter((seg) => seg.length > 0 && !SHELL_OPERATORS.has(seg[0]))
 }
 
+// Orca's own prompts and harness wrappers invoke the CLI through an environment
+// override with an inline default (`"${ORCA_CLI_COMMAND:-orca}"`). Resolve those
+// expansions conservatively so the real send side is recognized.
+const BRACED_EXPANSION_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[-=])?([^{}]*)\}$/
+const SIMPLE_EXPANSION_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/
+const ASSIGNMENT_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
+const COMMAND_WRAPPER_WORDS = new Set(['command', 'sudo', 'env', 'nohup', 'time'])
+
+function isOrcaCommandEnvName(name: string): boolean {
+  return /(^|_)ORCA(_|$)/i.test(name)
+}
+
+/** Returns the literal command name a shell token resolves to, or '' when unknown. */
+function resolveCommandToken(token: string): string {
+  const trimmed = token.trim()
+  if (!trimmed) return ''
+  const braced = BRACED_EXPANSION_RE.exec(trimmed)
+  if (braced) {
+    const inline = braced[2]?.trim() ?? ''
+    if (inline) return inline
+    return isOrcaCommandEnvName(braced[1]) ? 'orca' : ''
+  }
+  const simple = SIMPLE_EXPANSION_RE.exec(trimmed)
+  if (simple) return isOrcaCommandEnvName(simple[1]) ? 'orca' : ''
+  return trimmed
+}
+
 function isOrcaBinary(token: string): boolean {
-  const base = token.split(/[\\/]/).pop() ?? token
-  return base === 'orca'
+  const resolved = resolveCommandToken(token)
+  if (!resolved) return false
+  const base = resolved.split(/[\\/]/).pop() ?? resolved
+  return base.toLowerCase() === 'orca'
+}
+
+/**
+ * Index of the token that actually executes the segment. Leading `NAME=value`
+ * assignments and a couple of wrapper words (`sudo`, `env`, ...) are skipped, so
+ * `echo "${ORCA_CLI_COMMAND:-orca}" orchestration send ...` never matches.
+ */
+function findCommandTokenIndex(tokens: readonly string[]): number {
+  let index = 0
+  const skipAssignments = () => {
+    while (index < tokens.length && ASSIGNMENT_TOKEN_RE.test(tokens[index])) index += 1
+  }
+  skipAssignments()
+  let wrappers = 0
+  while (
+    index < tokens.length &&
+    wrappers < 2 &&
+    !isOrcaBinary(tokens[index]) &&
+    COMMAND_WRAPPER_WORDS.has(tokens[index].toLowerCase())
+  ) {
+    index += 1
+    wrappers += 1
+    skipAssignments()
+  }
+  return index
 }
 
 export function detectInteractionFromCommand(params: {
@@ -277,20 +335,18 @@ export function detectInteractionFromCommand(params: {
 
   const segments = splitShellSegments(command)
   for (const tokens of segments) {
-    let cmdIdx = -1
-    for (let i = 0; i < tokens.length - 2; i += 1) {
-      if (
-        isOrcaBinary(tokens[i]) &&
-        tokens[i + 1] === 'orchestration' &&
-        (tokens[i + 2] === 'send' || tokens[i + 2] === 'reply' || tokens[i + 2] === 'worker-start')
-      ) {
-        cmdIdx = i
-        break
-      }
+    const cmdIdx = findCommandTokenIndex(tokens)
+    if (
+      cmdIdx < 0 ||
+      cmdIdx + 2 >= tokens.length ||
+      !isOrcaBinary(tokens[cmdIdx]) ||
+      tokens[cmdIdx + 1] !== 'orchestration'
+    ) {
+      continue
     }
-    if (cmdIdx < 0) continue
 
     const subcommand = tokens[cmdIdx + 2]
+    if (subcommand !== 'send' && subcommand !== 'reply' && subcommand !== 'worker-start') continue
     let rawTo: string | null = null
     let rawFrom: string | null = null
     let rawType: string | null = null
@@ -387,14 +443,44 @@ function parseFromHeaderValue(rawValue: string): string | null {
   return sanitizeBotToken(firstToken)
 }
 
+/**
+ * Orca renders the mail header as
+ * `──── FROM_HANDLE (from_handle) [urgency] (type) ────`, where `from_handle` may be
+ * an opaque `orca_session_id:<uuid>` instead of a bot name. Surface that reference
+ * separately so the caller can resolve it, instead of guessing.
+ */
+const SESSION_HANDLE_RE = /^(?:ORCA[_-])?(?:SESSION[_-]?ID|AGENT[_-]?SESSION[_-]?ID)\s*[:=]\s*([A-Za-z0-9_-]{8,64})$/i
+
+function parseSessionHandle(rawValue: string): string | null {
+  const firstToken = rawValue.trim().split(/\s+/)[0] ?? ''
+  const match = SESSION_HANDLE_RE.exec(firstToken)
+  if (!match) return null
+  const candidate = match[1].trim()
+  return /^[A-Za-z0-9_-]{8,64}$/.test(candidate) ? candidate : null
+}
+
+/**
+ * Strips the `──── ... ────` decoration Orca wraps mail header lines in. Only long
+ * runs of box-drawing / rule characters are removed, so real `From:`/`Subject:`
+ * content keeps its own leading dashes.
+ */
+const HEADER_DECORATION_PREFIX_RE = /^(?:[\u2500\u2501\u254b\u254c]\s*|(?:=|\*|-|~){3,}\s*)+/
+const HEADER_DECORATION_SUFFIX_RE = /(?:\s(?:=|\*|-|~){3,}|\s[\u2500\u2501\u254b\u254c]+)+$/
+
+function stripHeaderDecoration(line: string): string {
+  return line.replace(HEADER_DECORATION_PREFIX_RE, '').replace(HEADER_DECORATION_SUFFIX_RE, '').trim()
+}
+
 function extractHeaderMetadata(prompt: string): {
   rawFrom: string | null
+  rawSessionRef: string | null
   rawKind: string | null
   rawSubject: string | null
 } {
   const slice = prompt.slice(0, MAX_PROMPT_HEADER_CHARS)
   const trimmedSlice = slice.trimStart()
   let rawFrom: string | null = null
+  let rawSessionRef: string | null = null
   let rawKind: string | null = null
   let rawSubject: string | null = null
 
@@ -413,7 +499,7 @@ function extractHeaderMetadata(prompt: string): {
         if (!rawKind && typeof parsed.type === 'string') rawKind = parsed.type
         if (!rawSubject && typeof parsed.subject === 'string') rawSubject = parsed.subject
         if (rawFrom) {
-          return { rawFrom, rawKind, rawSubject }
+          return { rawFrom, rawSessionRef: null, rawKind, rawSubject }
         }
       }
     } catch {
@@ -423,16 +509,26 @@ function extractHeaderMetadata(prompt: string): {
 
   const lines = slice.split(/\r?\n/).slice(0, MAX_PROMPT_HEADER_LINES)
   for (const line of lines) {
-    const trimmedLine = line.trim().replace(/^\[|\]$/g, '').trim()
+    const trimmedLine = stripHeaderDecoration(line.trim().replace(/^\[|\]$/g, ''))
     if (!trimmedLine) continue
 
-    if (!rawFrom) {
+    if (!rawFrom && !rawSessionRef) {
       const fromLineMatch = /^from\s*:\s*(.+)$/i.exec(trimmedLine)
       if (fromLineMatch) {
-        rawFrom = fromLineMatch[1]
+        const value = fromLineMatch[1]
+        const sessionRef = parseSessionHandle(value)
+        if (sessionRef) rawSessionRef = sessionRef
+        else rawFrom = value
+        // Orca closes the header with a trailing `(<type>)` marker.
+        if (!rawKind) {
+          const kindMatch = /\(([a-z][a-z0-9_-]{1,23})\)\s*$/i.exec(value)
+          if (kindMatch && normalizeInteractionKind(kindMatch[1]) !== null) {
+            rawKind = kindMatch[1]
+          }
+        }
       }
     }
-    if (!rawFrom) {
+    if (!rawFrom && !rawSessionRef) {
       const dotMatch = /(?:^|[\s,{])"?botRequest\.from"?\s*[:=]\s*"?([^\s",}]+)"?/i.exec(trimmedLine)
       if (dotMatch) {
         rawFrom = dotMatch[1]
@@ -452,20 +548,131 @@ function extractHeaderMetadata(prompt: string): {
     }
   }
 
-  if (!rawFrom) {
+  if (!rawFrom && !rawSessionRef) {
     const jsonBlockMatch = /"botRequest"\s*:\s*\{[^{}]{0,400}?"from"\s*:\s*"([^"]+)"/i.exec(slice)
     if (jsonBlockMatch) {
       rawFrom = jsonBlockMatch[1]
     }
   }
 
-  return { rawFrom, rawKind, rawSubject }
+  return { rawFrom, rawSessionRef, rawKind, rawSubject }
+}
+
+/**
+ * Orca writes mail footer notes after the payload block. Anything else after the last
+ * `[Payload: ...]` means that block is body text quoting an example, not the real footer.
+ */
+const FOOTER_LINE_RES: readonly RegExp[] = [
+  /^\[Reply: /,
+  /^\[To give this worker more work: /,
+  /^\[To start more work on [^:]{0,200}: /,
+  /^\[To start a new worker: /,
+  /^\[To answer its sender: /,
+  /^\[Its follow-up [^;]{0,200} is running; to message it: /,
+  /^\[This worker was started for item /,
+  /^\[Inspection only: reply and acknowledgment are unavailable\.]$/,
+  /^\[Use only the supported legacy action shown below\.]$/,
+  /^\[This bounded recovery replay may already have been seen\. Use only the action shown below\.]$/,
+  /^\[For your information: there is nothing to answer\]$/,
+  /^\[Supported action: /,
+  /^Done means: /,
+  /^If this result changes the item, update it with /,
+  /^Its work started in /
+]
+const DECORATION_ONLY_LINE_RE = /^[\u2500\u2501\u254b\u254c\s]+$/
+
+/** True when every line of `tail` is blank, a decoration rule, or a known Orca footer note. */
+function isFooterOnlyTail(tail: string): boolean {
+  if (tail.length > MAX_PROMPT_FOOTER_BLOCK_CHARS) return false
+  const lines = tail.split('\n')
+  if (lines.length > MAX_PROMPT_FOOTER_LINES) return false
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!line || DECORATION_ONLY_LINE_RE.test(line)) continue
+    if (FOOTER_LINE_RES.some((re) => re.test(line))) continue
+    return false
+  }
+  return true
+}
+
+/**
+ * Orca appends `[Payload: {...}]` after the body, so it can sit far beyond the header
+ * window. Only the last block in the mail footer may name the sender: if anything follows it
+ * besides footer notes, the marker is body text and we return null rather than backtracking
+ * into the body (where a quoted `[Payload: {"botRequest": ...}]` example would win).
+ */
+function extractPayloadSender(
+  prompt: string
+): { rawFrom: string; rawKind: string | null; rawSubject: string | null } | null {
+  const marker = '[Payload:'
+  const index = prompt.lastIndexOf(marker)
+  if (index < 0) return null
+  const braceStart = prompt.indexOf('{', index)
+  if (braceStart < 0 || braceStart - index > MAX_PROMPT_PAYLOAD_MARKER_GAP) return null
+  const json = readBoundedJson(prompt, braceStart)
+  if (!json) return null
+
+  // Require a footer-only tail so a body-quoted payload block is never read as the sender.
+  let cursor = braceStart + json.length
+  while (cursor < prompt.length && /\s/.test(prompt[cursor] as string)) cursor += 1
+  if (prompt[cursor] === ']') cursor += 1
+  if (!isFooterOnlyTail(prompt.slice(cursor))) return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(json)
+  } catch {
+    return null
+  }
+  if (!isPlainRecord(parsed)) return null
+
+  for (const key of ['botRequest', 'botAnswer']) {
+    const record = parsed[key]
+    if (!isPlainRecord(record)) continue
+    const rawFrom =
+      typeof record.from === 'string' && record.from.trim()
+        ? record.from
+        : typeof record.fromBotName === 'string' && record.fromBotName.trim()
+          ? record.fromBotName
+          : null
+    if (!rawFrom) continue
+    const rawKind =
+      typeof record.type === 'string' ? record.type : typeof record.kind === 'string' ? record.kind : null
+    const rawSubject = typeof record.subject === 'string' ? record.subject : null
+    return { rawFrom, rawKind, rawSubject }
+  }
+  return null
+}
+
+/** Returns the balanced `{...}` substring starting at `start`, bounded in length. */
+function readBoundedJson(prompt: string, start: number): string | null {
+  const limit = Math.min(prompt.length, start + MAX_PROMPT_PAYLOAD_BLOCK_CHARS)
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < limit; i += 1) {
+    const ch = prompt[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return prompt.slice(start, i + 1)
+    }
+  }
+  return null
 }
 
 export function detectInteractionFromPrompt(params: {
   prompt: string | null | undefined
   inputKind: string | null | undefined
   recipientBot: string | null | undefined
+  resolveSessionBot?: ((sessionId: string) => string | null) | null
 }): DetectedInteraction | null {
   if (params.inputKind !== 'orchestration') return null
   const prompt = params.prompt
@@ -474,14 +681,34 @@ export function detectInteractionFromPrompt(params: {
   const toBot = sanitizeBotToken(params.recipientBot)
   if (!toBot) return null
 
-  const { rawFrom, rawKind, rawSubject } = extractHeaderMetadata(prompt)
-  if (!rawFrom) return null
+  const { rawFrom, rawSessionRef, rawKind, rawSubject } = extractHeaderMetadata(prompt)
 
-  const fromBot = parseFromHeaderValue(rawFrom)
-  if (!fromBot || fromBot === toBot) return null
+  let resolvedFrom = rawFrom ? parseFromHeaderValue(rawFrom) : null
+  let kindSource = rawKind
+  let subjectSource = rawSubject
 
-  const kind = normalizeInteractionKind(rawKind, 'handoff') ?? 'handoff'
-  const summary = sanitizeInteractionSummary(rawSubject, MAX_INTERACTION_SUMMARY_LEN)
+  if (!resolvedFrom) {
+    // No trustworthy mail header sender: only accept Orca's own `[Payload: ...]` block.
+    const payloadSender = extractPayloadSender(prompt)
+    if (payloadSender) {
+      resolvedFrom = parseFromHeaderValue(payloadSender.rawFrom)
+      kindSource = kindSource ?? payloadSender.rawKind
+      subjectSource = subjectSource ?? payloadSender.rawSubject
+    }
+  }
+
+  if (!resolvedFrom && rawSessionRef) {
+    const sessionBot = params.resolveSessionBot?.(rawSessionRef)
+    resolvedFrom = sanitizeBotToken(sessionBot)
+  }
+
+  if (!resolvedFrom) return null
+
+  const fromBot = resolvedFrom
+  if (fromBot === toBot) return null
+
+  const kind = normalizeInteractionKind(kindSource, 'handoff') ?? 'handoff'
+  const summary = sanitizeInteractionSummary(subjectSource, MAX_INTERACTION_SUMMARY_LEN)
   return summary ? { fromBot, toBot, kind, summary } : { fromBot, toBot, kind }
 }
 

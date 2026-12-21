@@ -106,6 +106,17 @@ export function sanitizeSessionId(raw: string | null | undefined): string | null
   return trimmed
 }
 
+const SESSION_ID_PREFIX_RE = /^orca_session_id\s*:\s*/i
+
+/**
+ * Compares session handles case-insensitively and tolerates an `orca_session_id:` prefix on
+ * either side, so a handle that arrives already prefixed still matches a bare `sessionTurns` key.
+ */
+export function normalizeSessionIdForCompare(raw: string): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(SESSION_ID_PREFIX_RE, '').trim().toLowerCase()
+}
+
 export function sanitizeDisplayName(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null
   const collapsed = raw
@@ -827,6 +838,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           displayName: botDisplayNames.get(mapped.botId) ?? mapped.displayName
         }
       }
+    }
+    return null
+  }
+
+  /**
+   * Orca mail headers may name the sender only as `ORCA_SESSION_ID:<uuid>`. `sessionTurns`
+   * already pairs botId with sessionId (bounded to MAX_SESSION_TURNS), so resolve the
+   * sender through it instead of guessing from the raw handle.
+   */
+  function resolveBotForSessionId(sessionId: string): string | null {
+    const needle = normalizeSessionIdForCompare(sessionId)
+    if (!needle) return null
+    for (const record of sessionTurns.values()) {
+      if (normalizeSessionIdForCompare(record.sessionId) === needle) return record.botId
     }
     return null
   }
@@ -1696,7 +1721,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             const interaction = detectInteractionFromPrompt({
               prompt: event.prompt,
               inputKind: event.inputKind,
-              recipientBot: identity.botId
+              recipientBot: identity.botId,
+              resolveSessionBot: resolveBotForSessionId
             })
             if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
               emitInteractionBounded(interaction)
@@ -1733,7 +1759,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             const interaction = detectInteractionFromPrompt({
               prompt: event.text,
               inputKind: event.inputKind,
-              recipientBot: identity.botId
+              recipientBot: identity.botId,
+              resolveSessionBot: resolveBotForSessionId
             })
             if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
               emitInteractionBounded(interaction)

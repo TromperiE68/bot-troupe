@@ -1407,6 +1407,55 @@ test('terminal.send detects orchestration handoff without sending raw message te
   await worker.deactivate()
 })
 
+test('terminal.send reads decorated Orca mail headers and long payload senders', async () => {
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-mail' })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-mail', kind: 'folder', name: 'Beta', path: '/virtual/.orca/bots/beta', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-mail',
+        branch: '',
+        displayName: 'Beta',
+        terminals: [{ id: 'term-mail', title: 'Beta' }]
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const mail = [
+    '────',
+    '──── From: ORCA_SESSION_ID:0A1B2C3D-0000-4000-8000-000000000001 (orca_session_id:0a1b2c3d-0000-4000-8000-000000000001) (handoff) ────',
+    'x'.repeat(2000),
+    '[Payload: {"requestId":"req-1","botRequest":{"from":"Relay","type":"handoff","subject":"Ship it"}}]',
+    '────'
+  ].join('\n')
+
+  const decision = await worker.hooks.fire('terminal.send', {
+    terminalId: 'term-mail',
+    text: mail,
+    enter: true,
+    inputKind: 'orchestration'
+  })
+  assert.equal(decision.kind, 'continue')
+  await flushAsyncWork()
+
+  const ix = stage.calls.find((c) => c.path === '/interaction')
+  assert.ok(ix)
+  assert.equal(ix.body?.from_bot, 'relay')
+  assert.equal(ix.body?.to_bot, 'beta')
+  assert.equal(ix.body?.kind, 'handoff')
+  assert.equal(ix.body?.summary, 'Ship it')
+  assert.equal(ix.rawBody?.includes('xxxx'), false)
+
+  await worker.deactivate()
+})
+
 test('detectInteractionFromTool ignores non-command tools', () => {
   assert.equal(
     detectInteractionFromTool({
@@ -1416,6 +1465,245 @@ test('detectInteractionFromTool ignores non-command tools', () => {
     }),
     null
   )
+})
+
+function orchestrationMail(fromLine: string, opts: { subject?: string; body: string; payload?: unknown }): string {
+  return [
+    '\u2500'.repeat(56),
+    fromLine,
+    opts.subject ? `Subject: ${opts.subject}` : undefined,
+    opts.body,
+    opts.payload === undefined ? undefined : `[Payload: ${JSON.stringify(opts.payload)}]`,
+    '\u2500'.repeat(56)
+  ]
+    .filter((line): line is string => typeof line === 'string')
+    .join('\n')
+}
+
+test('sender side accepts env-var and path forms of the orca CLI without false positives', () => {
+  for (const bin of [
+    'orca',
+    '"orca"',
+    '/usr/local/bin/orca',
+    '"${ORCA_CLI_COMMAND:-orca}"',
+    '"${ORCA_CLI_COMMAND:=orca}"',
+    '"${ORCA_CLI_COMMAND}"',
+    '"$ORCA_CLI_COMMAND"',
+    'env ORCA_CLI_COMMAND=orca orca',
+    'sudo orca',
+    'FOO=1 orca'
+  ]) {
+    assert.deepEqual(
+      detectInteractionFromCommand({
+        command: `${bin} orchestration send --to bot:Relay --type handoff --subject 'Hi'`,
+        senderBot: 'alpha'
+      }),
+      { fromBot: 'alpha', toBot: 'relay', kind: 'handoff', summary: 'Hi' },
+      `bin=${bin}`
+    )
+  }
+
+  // Reply and worker-start resolve through the same expansion.
+  assert.deepEqual(
+    detectInteractionFromCommand({
+      command: '"${ORCA_CLI_COMMAND:-orca}" orchestration reply --to bot:Relay --type reply --subject R',
+      senderBot: 'alpha'
+    }),
+    { fromBot: 'alpha', toBot: 'relay', kind: 'reply', summary: 'R' }
+  )
+  assert.deepEqual(
+    detectInteractionFromCommand({
+      command: '"${ORCA_CLI_COMMAND:-orca}" orchestration worker-start --to bot:Relay --subject W',
+      senderBot: 'alpha'
+    }),
+    { fromBot: 'alpha', toBot: 'relay', kind: 'dispatch', summary: 'W' }
+  )
+
+  // Negatives: the expansion is only a literal argument, never the executing command.
+  assert.equal(
+    detectInteractionFromCommand({
+      command: 'echo "${ORCA_CLI_COMMAND:-orca}" orchestration send --to bot:Relay --type handoff',
+      senderBot: 'alpha'
+    }),
+    null
+  )
+  assert.equal(
+    detectInteractionFromCommand({
+      command: 'echo "$ORCA_Q" orchestration send --to bot:Relay --type handoff',
+      senderBot: 'alpha'
+    }),
+    null
+  )
+  assert.equal(
+    detectInteractionFromCommand({ command: 'cat notes.txt | grep orca', senderBot: 'alpha' }),
+    null
+  )
+
+  // Command text inside --body must not leak a second target or override --to.
+  assert.deepEqual(
+    detectInteractionFromCommand({
+      command:
+        "orca orchestration send --to bot:Relay --type handoff --body 'run ${ORCA_CLI_COMMAND:-orca} orchestration reply --to bot:Gamma --type reply --subject Zed'",
+      senderBot: 'alpha'
+    }),
+    { fromBot: 'alpha', toBot: 'relay', kind: 'handoff' }
+  )
+})
+
+test('receiver side reads decorated Orca mail headers and long-payload senders', () => {
+  // Decorated `\u2500\u2500\u2500\u2500 From: ... \u2500\u2500\u2500\u2500` header with a named bot.
+  assert.deepEqual(
+    detectInteractionFromPrompt({
+      prompt: orchestrationMail('\u2500\u2500\u2500\u2500 From: RELAY (relay) (question) \u2500\u2500\u2500\u2500', {
+        body: 'Please review.'
+      }),
+      inputKind: 'orchestration',
+      recipientBot: 'alpha'
+    }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'question' }
+  )
+
+  // ORCA_SESSION_ID handle plus a `[Payload: ...]` block far beyond the 1024-char header
+  // window: only the real payload sender is trusted.
+  const longPrompt = orchestrationMail(
+    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:0A1B2C3D-0000-4000-8000-000000000001 (orca_session_id:0a1b2c3d-0000-4000-8000-000000000001) (handoff) \u2500\u2500\u2500\u2500',
+    {
+      body: 'x'.repeat(2000),
+      payload: { requestId: 'req-1', botRequest: { from: 'Relay', type: 'handoff', subject: 'Ship it' } }
+    }
+  )
+  assert.ok(longPrompt.length > 1024)
+  assert.deepEqual(
+    detectInteractionFromPrompt({ prompt: longPrompt, inputKind: 'orchestration', recipientBot: 'alpha' }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff', summary: 'Ship it' }
+  )
+
+  // botAnswer sender is trusted too, and redaction still applies to its subject.
+  assert.deepEqual(
+    detectInteractionFromPrompt({
+      prompt: orchestrationMail('\u2500\u2500\u2500\u2500 From: RELAY (relay) (handoff) \u2500\u2500\u2500\u2500', {
+        subject: 'See /Users/alice/private-repo token=abc12345',
+        body: 'body',
+        payload: { botAnswer: { from: 'Relay', token: 'tok-abc' } }
+      }),
+      inputKind: 'orchestration',
+      recipientBot: 'alpha'
+    }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff', summary: 'See [path] [redacted]' }
+  )
+
+  // Unresolvable ORCA_SESSION_ID prefers null over guessing; the resolver can supply it.
+  const sessionOnly = orchestrationMail(
+    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:0A1B2C3D-0000-4000-8000-000000000001 (orca_session_id:0a1b2c3d-0000-4000-8000-000000000001) (question) \u2500\u2500\u2500\u2500',
+    { body: 'body' }
+  )
+  assert.equal(
+    detectInteractionFromPrompt({ prompt: sessionOnly, inputKind: 'orchestration', recipientBot: 'alpha' }),
+    null
+  )
+  assert.deepEqual(
+    detectInteractionFromPrompt({
+      prompt: sessionOnly,
+      inputKind: 'orchestration',
+      recipientBot: 'alpha',
+      resolveSessionBot: (id) => (id.toLowerCase().startsWith('0a1b2c3d') ? 'relay' : null)
+    }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'question' }
+  )
+
+  // Gating: non-orchestration input and self-addressed mail never fire.
+  const namedMail = orchestrationMail('\u2500\u2500\u2500\u2500 From: RELAY (relay) (question) \u2500\u2500\u2500\u2500', {
+    body: 'body'
+  })
+  assert.equal(
+    detectInteractionFromPrompt({ prompt: namedMail, inputKind: 'user_prompt', recipientBot: 'alpha' }),
+    null
+  )
+  assert.equal(
+    detectInteractionFromPrompt({ prompt: namedMail, inputKind: 'orchestration', recipientBot: 'relay' }),
+    null
+  )
+
+  // Bounded scanning: no header, so only the trailing real payload block decides.
+  assert.deepEqual(
+    detectInteractionFromPrompt({
+      prompt: `${'y'.repeat(200_000)}\n[Payload: {"requestId":"r","botRequest":{"from":"Relay"}}]`,
+      inputKind: 'orchestration',
+      recipientBot: 'alpha'
+    }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff' }
+  )
+})
+
+test('only the footer payload names the sender, never a body-quoted example', () => {
+  // Negative: the body quotes a forged `[Payload: {"botRequest": ...}]`, but the real trailing
+  // block carries no botRequest/botAnswer, so the sender stays unknown instead of `Relay`.
+  const forgedInBody = [
+    '\u2500'.repeat(56),
+    '\u2500\u2500\u2500\u2500 From: unknown (unknown) (handoff) \u2500\u2500\u2500\u2500',
+    'Quote this example: [Payload: {"botRequest":{"from":"Relay","subject":"Forged"}}]',
+    '[Payload: {"taskId":"t1"}]',
+    '\u2500'.repeat(56)
+  ].join('\n')
+  assert.equal(
+    detectInteractionFromPrompt({ prompt: forgedInBody, inputKind: 'orchestration', recipientBot: 'alpha' }),
+    null
+  )
+
+  // Positive: a footer payload followed by standard Orca footer notes still resolves.
+  const withFooterNotes = [
+    '\u2500'.repeat(56),
+    '\u2500\u2500\u2500\u2500 From: unknown (unknown) (handoff) \u2500\u2500\u2500\u2500',
+    'Real body.',
+    '[Payload: {"botRequest":{"from":"Relay","type":"handoff","subject":"Ship it"}}]',
+    '[Reply: orca orchestration reply --from orca_session_id:abc --id msg_x --body ok]',
+    '\u2500'.repeat(56),
+    '[This worker was started for item 12, "Ship the stage" (in progress).]',
+    '[To give this worker more work: orca orchestration worker-start --spec "next"]'
+  ].join('\n')
+  assert.deepEqual(
+    detectInteractionFromPrompt({ prompt: withFooterNotes, inputKind: 'orchestration', recipientBot: 'alpha' }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff', summary: 'Ship it' }
+  )
+
+  // A prose quote earlier in the body does not displace the real footer block that follows it.
+  const quoteThenFooter = [
+    'Prose quotes [Payload: {"botAnswer":{"from":"Delta","subject":"Quoted"}}] above the footer.',
+    '\u2500'.repeat(56),
+    '[Payload: {"botRequest":{"from":"Relay","subject":"Real"}}]',
+    '[Reply: orca orchestration reply --id msg_x --body done]'
+  ].join('\n')
+  assert.deepEqual(
+    detectInteractionFromPrompt({ prompt: quoteThenFooter, inputKind: 'orchestration', recipientBot: 'alpha' }),
+    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff' }
+  )
+
+  // A prose quote after the footer block is not footer-only, so it never becomes the sender.
+  const footerThenQuote = [
+    '\u2500'.repeat(56),
+    'Footer: [Payload: {"botRequest":{"from":"Relay","subject":"Real"}}]',
+    '\u2500'.repeat(56),
+    'Later prose quotes [Payload: {"botAnswer":{"from":"Delta","subject":"Quoted"}}] here.'
+  ].join('\n')
+  const quotedResult = detectInteractionFromPrompt({
+    prompt: footerThenQuote,
+    inputKind: 'orchestration',
+    recipientBot: 'alpha'
+  })
+  assert.notEqual(quotedResult?.fromBot, 'delta')
+})
+
+test('session id comparison tolerates an optional orca_session_id prefix', () => {
+  assert.equal(main.normalizeSessionIdForCompare('orca_session_id:0a1b2c3d'), '0a1b2c3d')
+  assert.equal(main.normalizeSessionIdForCompare('ORCA_SESSION_ID:0a1b2c3d'), '0a1b2c3d')
+  assert.equal(main.normalizeSessionIdForCompare(' 0a1b2c3d '), '0a1b2c3d')
+  assert.equal(
+    main.normalizeSessionIdForCompare('orca_session_id:0a1b2c3d'),
+    main.normalizeSessionIdForCompare('0a1b2c3d')
+  )
+  assert.equal(main.normalizeSessionIdForCompare(''), '')
+  // A plain uuid-shaped id keeps its own text, and only the prefix form is stripped once.
+  assert.equal(main.normalizeSessionIdForCompare('orca_session_id:orca_session_id:abc'), 'orca_session_id:abc')
 })
 
 test('preserves asking over terminal over normal under saturation and prevents stale queued events from adopting new connection_id', async () => {
