@@ -193,6 +193,23 @@ echo "==> [2/5] Testing co-located notify-stage.sh legacy CLI, security guards, 
 "${NOTIFY_SCRIPT}" agent-beta "done" "Should be dropped from v2" >/dev/null
 "${NOTIFY_SCRIPT}" --bot agent-beta --bubble "Ping" --duration 5 >/dev/null
 
+# Built-in persona bubble CLI: notify-stage.sh --say maps onto `StageHelper say --text ...`
+"${NOTIFY_SCRIPT}" --say "主人，全部收工了" --bot deepseek-harness --session "say-sess" --turn "say-turn" >/dev/null
+
+# Built-in zero-dependency MCP stdio server: initialize + tools/list answer offline with stage_say.
+MCP_OUT="$(printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | "${BIN_DIR}/StageHelper" mcp)"
+if ! grep -q '"stage_say"' <<< "${MCP_OUT}"; then
+  echo "ERROR: StageHelper mcp tools/list must expose stage_say" >&2
+  exit 1
+fi
+if [[ "$(printf '%s\n' "${MCP_OUT}" | grep -c '"jsonrpc"')" -ne 2 ]]; then
+  echo "ERROR: StageHelper mcp must answer both initialize and tools/list" >&2
+  exit 1
+fi
+
 # --handoff with newlines and >80 char summary
 LONG_SUMMARY=$'Pass baseline\nwith extra context and a very long explanation that should be truncated cleanly past eighty characters total'
 "${NOTIFY_SCRIPT}" --handoff agent-alpha agent-beta handoff "${LONG_SUMMARY}" >/dev/null
@@ -488,6 +505,11 @@ assert orca_ev[0]["occurred_at_ms"] == 1766179010123 and orca_ev[0]["seq"] == 7
 
 ext_ev = events(harness="external")
 assert len(ext_ev) == 1 and "bot" not in ext_ev[0] and ext_ev[0]["state"] == "done"
+
+say_ev = events(harness="deepseek-harness", session_id="say-sess", bubble_source="agent_say")
+assert len(say_ev) == 1, say_ev
+assert say_ev[0]["summary"] == "主人，全部收工了" and say_ev[0]["state"] == "working", say_ev
+assert say_ev[0]["turn_id"] == "say-turn", say_ev
 
 assert any(r["path"] == "/bubble" and r["body"].get("bot") == "agent-beta" and r["body"].get("text") == "Ping" and r["body"].get("durationSec") == 5.0 for r in rows)
 handoffs = [r["body"] for r in rows if r["path"] == "/interaction"]

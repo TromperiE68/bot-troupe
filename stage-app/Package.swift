@@ -20,7 +20,10 @@ let package = Package(
     targets: [
         .target(
             name: "OrcaPetStageCore",
-            path: "Sources/OrcaPetStageCore"
+            path: "Sources/OrcaPetStageCore",
+            resources: [
+                .copy("Resources/VFX")
+            ]
         ),
         .executableTarget(
             name: "OrcaPetStage",

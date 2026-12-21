@@ -1284,4 +1284,15 @@ struct CatalogTests {
         #expect(dashProfile.accentColorHex == "#DD3311")
         #expect(resolver.resolvePack(for: dashProfile, config: cfg).id == "dash-skin")
     }
+
+    @Test("PetAssetLoader.isValidModelAssetId enforces lowercase ^[a-z0-9][a-z0-9_-]{0,63}$")
+    func testModelAssetIdLowercaseValidation() {
+        #expect(PetAssetLoader.isValidModelAssetId("my-pet_01") == true)
+        #expect(PetAssetLoader.isValidModelAssetId("a") == true)
+        #expect(PetAssetLoader.isValidModelAssetId("MyPet") == false)
+        #expect(PetAssetLoader.isValidModelAssetId("my_Pet") == false)
+        #expect(PetAssetLoader.isValidModelAssetId("-bad") == false)
+        #expect(PetAssetLoader.isValidModelAssetId("") == false)
+        #expect(PetAssetLoader.isValidModelAssetId(String(repeating: "a", count: 65)) == false)
+    }
 }

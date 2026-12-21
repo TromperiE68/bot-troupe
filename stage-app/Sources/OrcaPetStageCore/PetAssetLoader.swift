@@ -717,7 +717,8 @@ public enum PetAssetLoader {
     public static let preinstalledManifestFilename: String = "pet.json"
     public static let preinstalledSpritesheetFilename: String = "spritesheet.webp"
 
-    /// Exact 19-row / 113-frame specification aligned with `docs/harness-pets.md`.
+    /// Exact 19-row / 113-frame primary spritesheet specification aligned with `docs/pets.md`
+    /// (v0.6 dual-sheet packs add 12 rows / 54 frames in `spritesheet_extra.webp` for 31 rows / 167 frames total).
     public static let native19RowLayout: [PetNativeRowSpec] = [
         PetNativeRowSpec(row: 0, key: "idle", frameCount: 6, isExtended: false),
         PetNativeRowSpec(row: 1, key: "running-right", frameCount: 8, isExtended: false),
@@ -796,13 +797,11 @@ public enum PetAssetLoader {
         let scalars = Array(trimmed.unicodeScalars)
         guard let first = scalars.first else { return false }
         let firstOK = (first.value >= 0x30 && first.value <= 0x39)
-            || (first.value >= 0x41 && first.value <= 0x5A)
             || (first.value >= 0x61 && first.value <= 0x7A)
         guard firstOK else { return false }
         return scalars.allSatisfy { s in
             let v = s.value
             return (v >= 0x30 && v <= 0x39)
-                || (v >= 0x41 && v <= 0x5A)
                 || (v >= 0x61 && v <= 0x7A)
                 || v == 0x2D
                 || v == 0x5F

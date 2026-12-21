@@ -73,7 +73,7 @@ Malformed color strings are ignored safely. `metadata.outlineColor` is validated
 
 `BotRegistry.onboardingGuideProfile(language:)` (`id = "stage-guide"`, `source = "guide"`) is strictly non-persistent (`isEphemeral == true`, `shouldPersist == false`, excluded from `registerRuntimeBot`, `allKnownProfiles`, and `orcaNamedBotProfiles`, always rendered procedurally).
 
-## 3. Native 19-Row / 113-Frame Contract & Locomotion Separation
+## 3. Native 19-Row / 113-Frame Primary Contract & Stage v1.1 31-Row Action Spec
 
 Both `model-pets/<asset-id>/` and `harness-pets/<integrationKey>/` strictly enforce `PetAssetLoader.native19RowLayout`:
 
@@ -83,7 +83,20 @@ Both `model-pets/<asset-id>/` and `harness-pets/<integrationKey>/` strictly enfo
 - `spritesheetPath` must equal `"spritesheet.webp"` verbatim
 - Base rows `0...8` (`57` frames) + extended rows `9...18` (`56` frames) = **`113` frames**
 - Legacy `loadPack(bundleURL:)` continues supporting custom/9-row PNG or WebP bundles with optional extended rows
-- `PetAnimationName.runningRight` / `.runningLeft` (`isLocomotion == true`) never get overridden by static office extended rows (`coding`, `thinking`, `reading`, etc.); `running` (`isStaticOfficePose == true`) stays separate. Extended aliases fall back cleanly: `running_cmd -> running`, `question -> waiting`, `reply -> waving`, `collab -> handoff` (or `waving`).
+- `PetAnimationName.runningRight` / `.runningLeft` (`isLocomotion == true`) never get overridden by static office extended rows (`coding`, `thinking`, `reading`, etc.); `running` (`isStaticOfficePose == true`, Row 7) stays separate from locomotion. Extended aliases fall back cleanly: `running_cmd -> running`, `question -> waiting`, `reply -> waving`, `collab -> handoff` (or `waving`).
+
+### Stage v1.1 31-Row Dual-Sheet Extension (Optional)
+
+- The primary sheet keeps rows `0...18`. A pack may add up to **12 optional extra rows** in a second sheet (`pet.json` animation entry with `spritesheetPath: "spritesheet_extra.webp"`), forming the full **31-row / 167-frame** action contract (the reference v0.6 pack uses 54 extra frames): `running_cmd`, `question`, `reply`, `collab`, `walking_right`, `walking_left`, `dozing`, `sleeping`, `transition_work_in`, `transition_work_out`, `transition_sleep_in`, `transition_wake_up`.
+- Supported extended keys are enumerated in `PetAssetLoader.supportedExtendedAnimationKeys`. Rows are optional for custom packs: when a key or extra sheet is absent, `frames(for:preferredExtendedKey:)` and `durations(for:preferredExtendedKey:)` resolve through alias fallbacks (`running_cmd -> running`, `question -> waiting`, `reply -> waving`, `collab -> handoff`, then the base animation) without failing the pack.
+- Extra sheets pass the same path safety checks as the primary sheet: pure single filename, no symlink, canonical containment inside the pack directory, size limits, and lossless WebP screening; invalid extra sheets are skipped with non-fatal diagnostics.
+- `walking_right` / `walking_left` are the only extended rows allowed to override horizontal locomotion. All other static office rows stay isolated from Rows 1–2.
+
+### Real Frame Durations
+
+- Each `pet.json` animation may declare `frameDurationsMs` (one positive millisecond value per frame). `LoadedPetPack` maps them to seconds clamped to `0.02s...10.0s`; absent or non-positive values fall back to `1 / clamp(fps, 1...60)`.
+- `StageStateMachine` drives each row from `LoadedPetPack.durationsByAnimation` / `extendedDurationsByAnimation` via `frameDurationsProvider` and `setExtendedFrameDurationsProvider`. One-shot transition rows sum their real frame durations (clamped `0.12s...3.0s`), and click hop/wave reactions derive their timing from the real `.jumping` / `.waving` frame sums (clamped `0.20s...2.0s`).
+- `pet.json` `loop` flags control whether a row loops or clamps at its last frame (`shouldLoop(for:preferredExtendedKey:)`). `AnimationActivity` scales stationary frame durations through `frameDurationScale`, while actual locomotion keeps `1.0×` cadence.
 
 ## 4. Security Hardening
 

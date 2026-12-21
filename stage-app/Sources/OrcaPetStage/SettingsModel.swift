@@ -498,6 +498,40 @@ public final class SettingsModel: ObservableObject {
         state.lingerSeconds
     }
 
+    /// Global Stage Effects toggle (`pixelParticlesEnabled`, default `true`, respects system Reduce Motion).
+    public var pixelParticlesEnabled: Bool {
+        state.pixelParticlesEnabled
+    }
+
+    /// Global animation & VFX activity tier (`off` = static in place, `low`, `medium` default, `high`).
+    public var animationActivity: AnimationActivityLevel {
+        state.animationActivity
+    }
+
+    /// Updates and persists `pixelParticlesEnabled` (Stage Effects).
+    @discardableResult
+    public func setPixelParticlesEnabled(_ enabled: Bool) -> Bool {
+        let ok = writeConfigUpdate { cfg in
+            cfg.pixelParticlesEnabled = enabled
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Updates and persists `animationActivity` (Animation Activity tier including Off/Static).
+    @discardableResult
+    public func setAnimationActivity(_ level: AnimationActivityLevel) -> Bool {
+        let ok = writeConfigUpdate { cfg in
+            cfg.animationActivity = level
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
     /// Updates and persists the global maximum visible pet count (clamped to `maxVisiblePetsRange`).
     @discardableResult
     public func setMaxVisiblePets(_ value: Int) -> Bool {
@@ -1476,6 +1510,12 @@ public final class SettingsModel: ObservableObject {
                 dispatch(.resetAllStateFinished(errorMessage: nil))
                 refresh()
             }
+
+        case .setPixelParticlesEnabled(let enabled):
+            _ = setPixelParticlesEnabled(enabled)
+
+        case .setAnimationActivity(let level):
+            _ = setAnimationActivity(level)
 
         case .previewSkin(let target, let packId):
             dependencies.onPreviewSkin?(target, packId)

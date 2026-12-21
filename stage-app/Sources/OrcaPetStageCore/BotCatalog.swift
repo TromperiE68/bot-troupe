@@ -69,6 +69,31 @@ public enum BotIdNormalizer {
         return normalize(trimmed)
     }
 
+    /// Normalizes a cross-bot interaction endpoint (`"orca:alpha"`, `"alpha"`, `"codex"`).
+    /// Preserves valid `"orca:<slug>"` namespace prefixes instead of flattening `:` into `-`.
+    public static func normalizeInteractionEndpoint(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix) {
+            guard let slug = canonicalOrcaBotSlug(from: trimmed) else { return nil }
+            return "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        }
+        return normalize(trimmed)
+    }
+
+    /// Returns `true` when two normalized interaction endpoints refer to the exact same participant
+    /// (including `"orca:alpha"` vs bare `"alpha"`).
+    public static func areEquivalentInteractionEndpoints(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let lhsIsOrca = lhs.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix)
+        let rhsIsOrca = rhs.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix)
+        guard lhsIsOrca != rhsIsOrca else { return false }
+        let bare = lhsIsOrca ? rhs : lhs
+        guard !HarnessIdNormalizer.isHarnessOrAlias(bare) else { return false }
+        return canonicalOrcaBotSlug(from: lhs) == canonicalOrcaBotSlug(from: rhs)
+    }
+
     /// True for group workspace identifiers that must never be treated as individual Orca bots.
     public static func isGroupBotSlug(_ slug: String) -> Bool {
         slug.lowercased().hasPrefix("group-")

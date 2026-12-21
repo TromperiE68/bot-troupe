@@ -18,6 +18,7 @@ export type BotActivityKind =
   | 'reading'
   | 'coding'
   | 'running_cmd'
+  | 'running'
   | 'searching'
   | 'compacting'
   | 'asking'
@@ -53,6 +54,7 @@ export interface StageEventV2 {
   outcome?: EventOutcome
   tool_count?: number
   big_task?: boolean
+  summary?: string
 }
 
 /** Minimal redacted snapshot exposed to the single Orca status card (never includes paths, prompts, or tokens). */

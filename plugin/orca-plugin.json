@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "orca-pet-stage",
   "name": "AI Pet Stage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lightweight Orca bridge plugin for AI Pet Stage: forwards non-blocking session lifecycle and cross-bot handoff events and shows a minimal status card.",
   "engines": {
     "orca": ">=1.4.300"

@@ -8,6 +8,23 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPER="${SCRIPT_DIR}/StageHelper"
 
+# Convenience wrapper: `notify-stage.sh --say '<persona line>' [--bot <id>] [--session <id>] ...`
+# maps directly onto the built-in `StageHelper say` entry (bubble_source=agent_say).
+if [[ $# -gt 0 && "$1" == "--say" ]]; then
+  shift 1
+  if [[ $# -lt 1 ]]; then
+    echo "ERROR: --say requires a persona text argument" >&2
+    exit 2
+  fi
+  SAY_TEXT="$1"
+  shift 1
+  if [[ -x "${HELPER}" && ! -d "${HELPER}" ]]; then
+    exec "${HELPER}" say --text "${SAY_TEXT}" "$@"
+  fi
+  echo "ERROR: StageHelper binary not found alongside notify-stage.sh" >&2
+  exit 1
+fi
+
 if [[ -x "${HELPER}" && ! -d "${HELPER}" ]]; then
   exec "${HELPER}" "$@"
 fi
@@ -49,7 +66,7 @@ while [[ $# -gt 0 ]]; do
         fi
         continue
         ;;
-      --bot|--display-name|--source|--state|--activity|--tool|--tool-count|--host-app|--host-bundle|--cwd|--cwd-basename|--connection-id|--parent-session-id|--call-id|--event-id|--occurred-at-ms|--seq|--session-id|--turn-id|--async-ask-ts|--outcome|--message|--bubble|--duration)
+      --bot|--display-name|--source|--state|--activity|--tool|--tool-count|--host-app|--host-bundle|--cwd|--cwd-basename|--connection-id|--parent-session-id|--call-id|--event-id|--occurred-at-ms|--seq|--session-id|--turn-id|--async-ask-ts|--outcome|--summary|--line|--message|--bubble|--duration)
         shift 1
         if [[ $# -ge 1 ]]; then
           shift 1

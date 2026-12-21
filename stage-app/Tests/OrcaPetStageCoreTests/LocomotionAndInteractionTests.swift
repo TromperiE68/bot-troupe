@@ -255,14 +255,27 @@ struct LocomotionAndInteractionTests {
             #expect(sel.preferredExtendedKey == tx)
         }
 
-        // All 6 BotInteractionKind sender/receiver cues & legacy pack fallback
+        // All 6 BotInteractionKind sender/receiver two-stage cues (v1.1 §1.3) & legacy pack fallback
         for kind in BotInteractionKind.allCases {
             let sender = StageInteractionChoreographyCue.resolve(kind: kind, role: .sender, progress: 0.30)
-            let receiver = StageInteractionChoreographyCue.resolve(kind: kind, role: .receiver, progress: 0.78)
+            let senderSettle = StageInteractionChoreographyCue.resolve(kind: kind, role: .sender, progress: 0.78)
+            let receiverStage1 = StageInteractionChoreographyCue.resolve(kind: kind, role: .receiver, progress: 0.30)
+            let receiverStage2 = StageInteractionChoreographyCue.resolve(kind: kind, role: .receiver, progress: 0.78)
             #expect(sender.preferredExtendedKey == kind.rawValue)
-            #expect(receiver.preferredExtendedKey == kind.rawValue)
             #expect(sender.phase == .send)
-            #expect(receiver.phase == .receive)
+            #expect(receiverStage2.phase == .receive)
+            if kind == .collab {
+                #expect(senderSettle.preferredExtendedKey == "collab")
+                #expect(receiverStage1.preferredExtendedKey == "collab")
+                #expect(receiverStage2.preferredExtendedKey == "collab")
+            } else {
+                #expect(senderSettle.baseAnimation == .idle)
+                #expect(senderSettle.preferredExtendedKey == nil)
+                #expect(receiverStage1.baseAnimation == .waving)
+                #expect(receiverStage1.preferredExtendedKey == nil)
+                #expect(receiverStage2.baseAnimation == .waving)
+                #expect(receiverStage2.preferredExtendedKey == "reply")
+            }
         }
         // Specific legacy fallbacks
         let qCue = StageInteractionChoreographyCue.resolve(kind: .question, role: .sender, progress: 0.30)
@@ -452,8 +465,8 @@ struct LocomotionAndInteractionTests {
         #expect(walkSel.preferredExtendedKey == "walking-right")
     }
 
-    @Test("7) Stroll target separation enforces >= 132pt clearance outside 128pt collision threshold")
-    func testStrollSeparationClearsCollisionThreshold() throws {
+    @Test("7) Stroll targets stay within roamRadius without bot-to-bot avoidance")
+    func testStrollStaysWithinRoamRadiusWithoutAvoidance() throws {
         let dir = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: URL(fileURLWithPath: NSTemporaryDirectory()), create: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         var cfg = StageConfig.default
@@ -474,15 +487,21 @@ struct LocomotionAndInteractionTests {
         sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
         sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: .reading, now: t)
 
-        // Advance through multiple stroll choices and confirm alpha never targets within 132pt of beta.
-        for _ in 0..<240 {
+        // Advance through multiple stroll choices and confirm both bots stroll within their roamRadius
+        // without repelling or enforcing >= 132pt separation from each other.
+        var sawCloseTargets = false
+        for _ in 0..<600 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
             if let s = sm.bots["alpha"], let y = sm.bots["beta"] {
-                let targetDist = abs(s.anchoredTargetX - y.anchoredTargetX)
-                #expect(targetDist >= 132.0)
+                #expect(abs(s.anchoredTargetX - 300.0) <= 160.5)
+                #expect(abs(y.anchoredTargetX - 460.0) <= 160.5)
+                if abs(s.anchoredTargetX - y.anchoredTargetX) < 132.0 {
+                    sawCloseTargets = true
+                }
             }
         }
+        #expect(sawCloseTargets)
     }
 
     @Test("8) Short dt=0.001 ticks during walking never flash back to idle frame 0")
@@ -741,5 +760,170 @@ struct LocomotionAndInteractionTests {
         t += 0.2
         sm.applySnapshot(makeSnapshot(harness: .codex, sessionId: "s-a4", urgency: .working, activity: nil, nowMs: Int64(t * 1000.0)), now: t)
         #expect(sm.displayActivity(for: "codex", now: t) == nil)
+    }
+
+    @Test("v1.1 WP-1: 31-row policy, 19 particles, dot-namespace tools, transitions, doze no-stroll, offscreenEntryX, failed exemption, and receiver protection")
+    func testV11CoreStateMachineAndPolicy() {
+        // P1-12 & P0-2: Tool classification with dot-namespace stripping and Row 7 `running`
+        #expect(BotActivityKind.classify(toolName: "functions.exec_command") == .running_cmd)
+        #expect(BotActivityKind.classify(toolName: "functions.shell_command") == .running_cmd)
+        #expect(BotActivityKind.classify(toolName: "functions.apply_patch") == .coding)
+        #expect(BotActivityKind.classify(toolName: "functions.request_user_input") == .asking)
+        #expect(BotActivityKind.classify(toolName: "find") == .reading)
+        #expect(BotActivityKind.classify(toolName: "codebase_search") == .reading)
+        #expect(BotActivityKind.classify(toolName: "search_files") == .reading)
+        #expect(BotActivityKind.classify(toolName: "code_search") == .reading)
+        #expect(BotActivityKind.classify(toolName: "codemode") == .running)
+        #expect(BotActivityKind.classify(toolName: "batch") == .running)
+        #expect(BotActivityKind.classify(toolName: "generate_image") == .coding)
+        #expect(BotActivityKind.classify(toolName: "question") == .asking)
+        #expect(BotActivityKind.classify(toolName: "permission") == .asking)
+        #expect(BotActivityKind.classify(toolName: "notify_user") == .asking)
+
+        let runningSel = StageAnimationPolicy.resolve(
+            phase: .working,
+            activity: .running,
+            deltaX: 0,
+            isDragging: false,
+            inClickReaction: false,
+            clickElapsed: 0,
+            clickHopDurationSec: 0.77,
+            inDutyWave: false,
+            activeInteractionKind: nil,
+            interactionRole: nil,
+            interactionPhase: nil
+        )
+        #expect(runningSel.baseAnimation == .running)
+        #expect(runningSel.preferredExtendedKey == nil)
+
+        // P0-1: Waiting-only vs Asking stationary selection & particle kind
+        let waitingSel = StageAnimationPolicy.resolve(
+            phase: .waiting,
+            activity: nil,
+            deltaX: 0,
+            isDragging: false,
+            inClickReaction: false,
+            clickElapsed: 0,
+            clickHopDurationSec: 0.77,
+            inDutyWave: false,
+            activeInteractionKind: nil,
+            interactionRole: nil,
+            interactionPhase: nil
+        )
+        #expect(waitingSel.baseAnimation == .waiting)
+        #expect(waitingSel.preferredExtendedKey == nil)
+        let askingSel = StageAnimationPolicy.resolve(
+            phase: .waiting,
+            activity: .asking,
+            deltaX: 0,
+            isDragging: false,
+            inClickReaction: false,
+            clickElapsed: 0,
+            clickHopDurationSec: 0.77,
+            inDutyWave: false,
+            activeInteractionKind: nil,
+            interactionRole: nil,
+            interactionPhase: nil
+        )
+        #expect(askingSel.baseAnimation == .waiting)
+        #expect(askingSel.preferredExtendedKey == "asking")
+
+        #expect(StageParticleKind.allCases.count == 19)
+        let waitParticle = StageSecondaryMotionProfile.resolve(
+            phase: .waiting,
+            activity: nil,
+            gait: .stationary,
+            idleDurationSec: 0.0,
+            interactionRole: nil,
+            interactionPhase: nil,
+            reduceMotion: false,
+            now: 10.0,
+            isWaitingOnly: true
+        )
+        #expect(waitParticle.particleKind == StageParticleKind.waiting)
+        let runParticle = StageSecondaryMotionProfile.resolve(
+            phase: .working,
+            activity: .running,
+            gait: .stationary,
+            idleDurationSec: 0.0,
+            interactionRole: nil,
+            interactionPhase: nil,
+            reduceMotion: false,
+            now: 10.0
+        )
+        #expect(runParticle.particleKind == StageParticleKind.busy)
+
+        // P1-10: offscreenEntryX > 120pt for bottomLeft slot 0 & failed exempt from interaction override
+        let entryX = SlotAllocator.offscreenEntryX(targetX: 106.0, stageWidth: 1600.0, spriteWidth: 72.0)
+        #expect(abs(106.0 - entryX) > 120.0)
+        let failedSel = StageAnimationPolicy.resolve(
+            phase: .failed,
+            activity: nil,
+            deltaX: 0,
+            isDragging: false,
+            inClickReaction: false,
+            clickElapsed: 0,
+            clickHopDurationSec: 0.77,
+            inDutyWave: false,
+            activeInteractionKind: .handoff,
+            interactionRole: .receiver,
+            interactionPhase: .send
+        )
+        #expect(failedSel.baseAnimation == .failed)
+
+        // P1-1 ~ P1-6 & P1-8: Extended transition durations, needsHighRefreshRate, dozing no-stroll, click hop sync
+        let sm = StageStateMachine(
+            config: .default,
+            stageWidth: 1600.0,
+            frameDurationsProvider: { _, anim in
+                switch anim {
+                case .jumping: return Array(repeating: 0.154, count: 5) // 0.77s
+                case .waving: return Array(repeating: 0.21, count: 4) // 0.84s
+                default: return Array(repeating: 0.15, count: 6)
+                }
+            }
+        )
+        sm.setExtendedFrameDurationsProvider { _, key in
+            switch key {
+            case "transition_sleep_in": return Array(repeating: 0.225, count: 4) // 0.90s
+            case "transition_work_out": return Array(repeating: 0.15, count: 4) // 0.60s
+            case "transition_work_in": return Array(repeating: 0.12, count: 3) // 0.36s
+            case "transition_wake_up": return Array(repeating: 0.156, count: 3) // 0.468s
+            default: return nil
+            }
+        }
+        sm.updateScreenFrames([CGRect(x: 0, y: 0, width: 1600, height: 900)])
+        var t: Double = 70_000.0
+        _ = sm.applySnapshot(makeSnapshot(harness: .codex, sessionId: "s-v11", urgency: .working, activity: .coding, nowMs: Int64(t * 1000.0)), now: t)
+        sm.setPinned(target: .harness(.codex), pinned: true, now: t)
+        for _ in 0..<40 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+        _ = sm.applySnapshot(makeSnapshot(harness: .codex, sessionId: "s-v11", urgency: .idle, activity: nil, nowMs: Int64(t * 1000.0)), now: t)
+        for _ in 0..<10 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+
+        // Click reaction sets effectiveClickHopDurationSec == 0.77
+        _ = sm.handlePetClicked(botId: "codex", now: t)
+        #expect(abs((sm.bots["codex"]?.effectiveClickHopDurationSec ?? 0) - 0.77) < 0.01)
+
+        // Advance past click reaction into dozing (>= 45s): triggers transition_sleep_in once and disables stroll
+        t += 46.0
+        sm.tick(dt: 0.1, now: t)
+        #expect(sm.bots["codex"]?.sleepInTransitionPlayed == true)
+        #expect(sm.bots["codex"]?.preferredExtendedKey == "transition_sleep_in")
+        #expect(sm.needsHighRefreshRate(now: t + 0.5) == true)
+
+        t += 1.0
+        sm.tick(dt: 0.1, now: t)
+        let dozeX = sm.bots["codex"]?.x ?? 0.0
+        for _ in 0..<60 {
+            t += 0.5
+            sm.tick(dt: 0.5, now: t)
+        }
+        #expect(abs((sm.bots["codex"]?.x ?? 0.0) - dozeX) < 0.01)
     }
 }

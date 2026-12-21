@@ -378,7 +378,8 @@ public struct SessionKey: Codable, Equatable, Hashable, Sendable {
 
     public init(harness: HarnessID, sessionId: String?, botNamespace: String? = nil) {
         self.harness = harness
-        if let sanitized = Self.sanitizeIdentifier(sessionId, maxLength: StageProtocol.maxIdentifierLength) {
+        let normalizedInput = harness.isOrca ? Self.normalizeOrcaSessionHandle(sessionId) : sessionId
+        if let sanitized = Self.sanitizeIdentifier(normalizedInput, maxLength: StageProtocol.maxIdentifierLength) {
             self.sessionId = sanitized
         } else {
             self.sessionId = Self.defaultAnonymousSessionId
@@ -388,6 +389,27 @@ public struct SessionKey: Codable, Equatable, Hashable, Sendable {
         } else {
             self.botNamespace = nil
         }
+    }
+
+    /// Strips a single leading `orca_session_id:` prefix (case-insensitive) and lowercases UUIDs
+    /// so Orca plugin events, `OrcaStructuredWorkerReader`, and nested `parent_session_id` hooks align.
+    public static func normalizeOrcaSessionHandle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let prefix = "orca_session_id:"
+        let stripped: String
+        if trimmed.lowercased().hasPrefix(prefix) {
+            let tail = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tail.isEmpty else { return nil }
+            stripped = tail
+        } else {
+            stripped = trimmed
+        }
+        if UUID(uuidString: stripped) != nil {
+            return stripped.lowercased()
+        }
+        return stripped
     }
 
     public init(from decoder: Decoder) throws {
@@ -483,6 +505,14 @@ public enum ContractValidationError: Equatable, Sendable {
 
 // MARK: - v2 Wire Event
 
+/// Optional origin tag for `Event.summary` bubble lines.
+/// `agent_say` marks an agent-authored persona bubble produced by `stage.say` / the built-in MCP `stage_say` tool.
+public enum BubbleSource: String, Codable, Equatable, Hashable, Sendable {
+    case agentSay = "agent_say"
+    case auto = "auto"
+    case summary = "summary"
+}
+
 /// Typed v2 `POST /event` payload using strict snake_case JSON keys.
 /// Excludes free-form prompts, messages, transcripts, tool arguments, full paths, and credentials by design.
 public struct Event: Codable, Equatable, Sendable {
@@ -510,6 +540,8 @@ public struct Event: Codable, Equatable, Sendable {
     public let outcome: EventOutcome?
     public let toolCount: Int?
     public let bigTask: Bool?
+    public let summary: String?
+    public let bubbleSource: BubbleSource?
 
     enum CodingKeys: String, CodingKey {
         case v
@@ -535,6 +567,8 @@ public struct Event: Codable, Equatable, Sendable {
         case outcome
         case toolCount = "tool_count"
         case bigTask = "big_task"
+        case summary
+        case bubbleSource = "bubble_source"
     }
 
     public init(
@@ -560,7 +594,9 @@ public struct Event: Codable, Equatable, Sendable {
         displayName: String? = nil,
         outcome: EventOutcome? = nil,
         toolCount: Int? = nil,
-        bigTask: Bool? = nil
+        bigTask: Bool? = nil,
+        summary: String? = nil,
+        bubbleSource: BubbleSource? = nil
     ) {
         self.v = v
         self.type = type
@@ -585,6 +621,11 @@ public struct Event: Codable, Equatable, Sendable {
         self.outcome = outcome
         self.toolCount = toolCount
         self.bigTask = bigTask
+        self.bubbleSource = bubbleSource
+        let summaryLimit = bubbleSource == .agentSay
+            ? BubbleLineSanitizer.agentSayMaxLength
+            : BubbleLineSanitizer.defaultMaxLength
+        self.summary = BubbleLineSanitizer.sanitize(summary, maxLength: summaryLimit)
     }
 
     public var urgency: UrgencyLevel {
@@ -1033,6 +1074,13 @@ public struct SessionSnapshot: Codable, Equatable, Sendable {
     public let expiresAtMs: Int64?
     public let parentSessionId: String?
     public let hostBinding: HostBinding?
+    public let summary: String?
+    /// Optional origin tag for `summary` (e.g. `agent_say` persona bubble latched across the working turn).
+    public let bubbleSource: BubbleSource?
+    /// Event id that produced the current `summary` (change detection for `agent_say` bubbles).
+    public let summaryEventId: String?
+    /// `true` when an `agent_say` summary must stay pinned until the turn reaches `done`/`failed`.
+    public let agentSayHoldUntilDone: Bool?
 
     enum CodingKeys: String, CodingKey {
         case key
@@ -1047,6 +1095,10 @@ public struct SessionSnapshot: Codable, Equatable, Sendable {
         case expiresAtMs = "expires_at_ms"
         case parentSessionId = "parent_session_id"
         case hostBinding = "host_binding"
+        case summary
+        case bubbleSource = "bubble_source"
+        case summaryEventId = "summary_event_id"
+        case agentSayHoldUntilDone = "agent_say_hold_until_done"
     }
 
     public init(
@@ -1061,7 +1113,11 @@ public struct SessionSnapshot: Codable, Equatable, Sendable {
         occurredAtMs: Int64,
         expiresAtMs: Int64? = nil,
         parentSessionId: String? = nil,
-        hostBinding: HostBinding? = nil
+        hostBinding: HostBinding? = nil,
+        summary: String? = nil,
+        bubbleSource: BubbleSource? = nil,
+        summaryEventId: String? = nil,
+        agentSayHoldUntilDone: Bool? = nil
     ) {
         let resolvedUrgency = urgency ?? UrgencyLevel.from(state: state)
         self.key = key
@@ -1079,6 +1135,13 @@ public struct SessionSnapshot: Codable, Equatable, Sendable {
         )
         self.parentSessionId = parentSessionId
         self.hostBinding = hostBinding
+        self.bubbleSource = bubbleSource
+        self.summaryEventId = summaryEventId
+        self.agentSayHoldUntilDone = agentSayHoldUntilDone
+        let summaryLimit = bubbleSource == .agentSay
+            ? BubbleLineSanitizer.agentSayMaxLength
+            : BubbleLineSanitizer.defaultMaxLength
+        self.summary = BubbleLineSanitizer.sanitize(summary, maxLength: summaryLimit)
     }
 
     public var isAnonymous: Bool { key.isAnonymous }
@@ -1272,6 +1335,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
     public let toBot: String
     public let kind: BotInteractionKind
     public let summary: String
+    public let replySummary: String
     public let startedAtMs: Int64
     public let expiresAtMs: Int64
 
@@ -1281,6 +1345,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
         case toBot = "to_bot"
         case kind
         case summary
+        case replySummary = "reply_summary"
         case startedAtMs = "started_at_ms"
         case expiresAtMs = "expires_at_ms"
     }
@@ -1291,6 +1356,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
         toBot: String,
         kind: BotInteractionKind,
         summary: String = "",
+        replySummary: String = "",
         startedAtMs: Int64,
         expiresAtMs: Int64
     ) {
@@ -1299,8 +1365,38 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
         self.toBot = toBot
         self.kind = kind
         self.summary = StageInteraction.sanitizeSummary(summary)
+        self.replySummary = BubbleLineSanitizer.sanitize(replySummary, maxLength: StageInteraction.maxReplySummaryLength) ?? ""
         self.startedAtMs = startedAtMs
         self.expiresAtMs = expiresAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let fromBot = try c.decode(String.self, forKey: .fromBot)
+        let toBot = try c.decode(String.self, forKey: .toBot)
+        let kind = try c.decode(BotInteractionKind.self, forKey: .kind)
+        let summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        var replySummary = try c.decodeIfPresent(String.self, forKey: .replySummary) ?? ""
+        if replySummary.isEmpty {
+            let dyn = try decoder.container(keyedBy: DynamicCodingKey.self)
+            if let key = DynamicCodingKey(stringValue: "replySummary"),
+               let camel = try dyn.decodeIfPresent(String.self, forKey: key) {
+                replySummary = camel
+            }
+        }
+        let startedAtMs = try c.decode(Int64.self, forKey: .startedAtMs)
+        let expiresAtMs = try c.decode(Int64.self, forKey: .expiresAtMs)
+        self.init(
+            id: id,
+            fromBot: fromBot,
+            toBot: toBot,
+            kind: kind,
+            summary: summary,
+            replySummary: replySummary,
+            startedAtMs: startedAtMs,
+            expiresAtMs: expiresAtMs
+        )
     }
 
     public init(from interaction: StageInteraction) {
@@ -1310,6 +1406,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
             toBot: interaction.toBot,
             kind: interaction.kind,
             summary: interaction.summary,
+            replySummary: interaction.replySummary,
             startedAtMs: Int64((interaction.startedAt * 1000.0).rounded()),
             expiresAtMs: Int64((interaction.expiresAt * 1000.0).rounded())
         )

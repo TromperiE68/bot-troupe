@@ -1083,7 +1083,7 @@ public final class StageRouteDispatcher {
     public init(
         port: UInt16,
         authToken: String,
-        version: String = "1.0.0",
+        version: String = "1.1.0",
         sessionStore: SessionStore,
         snapshotContextProvider: @escaping () -> SnapshotContext,
         onVerifiedHandshake: @escaping (HarnessID, String, Int64) -> Void,
@@ -1290,9 +1290,9 @@ public final class StageRouteDispatcher {
         guard allowInteractionsProvider() else {
             return .json(["ok": true, "skipped": "disabled", "handshake_verified": false])
         }
-        guard let fromBot = BotIdNormalizer.normalize((json["fromBot"] ?? json["from_bot"]) as? String),
-              let toBot = BotIdNormalizer.normalize((json["toBot"] ?? json["to_bot"]) as? String),
-              fromBot != toBot else {
+        guard let fromBot = BotIdNormalizer.normalizeInteractionEndpoint((json["fromBot"] ?? json["from_bot"]) as? String),
+              let toBot = BotIdNormalizer.normalizeInteractionEndpoint((json["toBot"] ?? json["to_bot"]) as? String),
+              !BotIdNormalizer.areEquivalentInteractionEndpoints(fromBot, toBot) else {
             return .error("invalid_interaction")
         }
         let rawKind = json["kind"] as? String
@@ -1306,6 +1306,8 @@ public final class StageRouteDispatcher {
             kind = .handoff
         }
         let summary = (json["summary"] as? String) ?? ""
+        let rawReplySummary = (json["reply_summary"] ?? json["replySummary"]) as? String
+        let replySummary = BubbleLineSanitizer.sanitize(rawReplySummary, maxLength: StageInteraction.maxReplySummaryLength) ?? ""
         let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"]) ?? 6.0
         let ctx = snapshotContextProvider()
         let snap = sessionStore.applyHandoff(
@@ -1313,6 +1315,7 @@ public final class StageRouteDispatcher {
             toBot: toBot,
             kind: kind,
             summary: summary,
+            replySummary: replySummary,
             durationSec: durationSec,
             context: ctx
         )

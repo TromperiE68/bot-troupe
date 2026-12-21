@@ -18,6 +18,8 @@ Both files use `schemaVersion: 2`, `0700` parent directories, and `0600` atomic 
 | `pinnedBots` | `[String]` | `[]` | Sorted, normalized bot/harness IDs marked "always show". |
 | `ttsCommandConfirmedHash` | `String \| null` | `null` | Local-only SHA-256 hex digest of the user-confirmed `ttsSpeakCommand`. |
 | `ttsCommandPendingConfirmation` | `Bool` | `false` | `true` when `ttsSpeakCommand` was migrated from v1 or modified without explicit confirmation. |
+| `pixelParticlesEnabled` | `Bool` | `true` | Global **Stage Effects** toggle (Stardew-style state emotes, work props, and collaboration VFX). Always gated by macOS Reduce Motion and paused while `animationActivity` is `off`. |
+| `animationActivity` | `"off" \| "low" \| "medium" \| "high"` | `"medium"` | **Animation Activity** tier. `off` freezes pets in place and disables roaming, hopping, frame animation, and stage effects; `low`/`medium`/`high` scale stroll pauses (`1.85×`/`1.25×`/`0.85×`), micro-motion amplitude (`0.50`/`0.72`/`1.0`), and VFX cadence (`0.55`/`0.75`/`1.0`). Fuzzy aliases such as `static`, `default`, `calm`, and `lively` are normalized on load. |
 
 Legacy v1 fields (such as `enabled`, `hostMode`, `showDiscoveredBots`, `dockEdge`, `appearanceScope`, `botPets`, `botColors`, `customHostApps`, `ttsStatusUrl`, `ttsSpeakUrl`, `ttsSpeakCommand`, `allowNonLoopbackTts`, `petsDirs`, `crosspetBridgeEnabled`, `crosspetStateDir`, and desktop polish flags) remain readable for compatibility. Unknown top-level JSON keys are preserved verbatim across loads, migrations, and saves, and are never exposed over sanitized HTTP responses.
 

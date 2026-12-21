@@ -7,6 +7,7 @@ public enum ActivityBadgeKind: String, CaseIterable, Sendable {
     case thinking
     case reading
     case coding
+    case running
     case running_cmd
     case searching
     case compacting
@@ -17,7 +18,7 @@ public enum ActivityBadgeKind: String, CaseIterable, Sendable {
         switch self {
         case .running_cmd:
             return 2
-        case .thinking, .reading, .coding, .searching, .compacting, .asking, .proud:
+        case .thinking, .reading, .coding, .running, .searching, .compacting, .asking, .proud:
             return 3
         }
     }
@@ -190,6 +191,10 @@ public final class ActivityBadgeRenderer {
             return darkMode
                 ? PlateColors(border: RGB(0xF6C945), bg: RGB(0x352547), highlight: RGB(0x523B6B), shadow: RGB(0x21152E))
                 : PlateColors(border: RGB(0xC98808), bg: RGB(0xFFF8DF), highlight: RGB(0xFFFFFF), shadow: RGB(0xE8D296))
+        case .running:
+            return darkMode
+                ? PlateColors(border: RGB(0xE8B24A), bg: RGB(0x2B2418), highlight: RGB(0x4A3C24), shadow: RGB(0x1C170F))
+                : PlateColors(border: RGB(0x8C5618), bg: RGB(0xFFF6E0), highlight: RGB(0xFFFFFF), shadow: RGB(0xE8D2A4))
         case .running_cmd:
             return darkMode
                 ? PlateColors(border: RGB(0x587D6F), bg: RGB(0x16201D), highlight: RGB(0x2A3D36), shadow: RGB(0x0D1412))
@@ -265,6 +270,8 @@ public final class ActivityBadgeRenderer {
             drawReading(frame: frame, darkMode: darkMode, on: canvas)
         case .coding:
             drawCoding(frame: frame, darkMode: darkMode, on: canvas)
+        case .running:
+            drawRunning(frame: frame, darkMode: darkMode, on: canvas)
         case .running_cmd:
             drawRunningCmd(frame: frame, on: canvas)
         case .searching:
@@ -384,6 +391,48 @@ public final class ActivityBadgeRenderer {
             c.px(2, 3, slashBright, alpha: 0.9)
         } else if frame == 0 {
             c.px(6, 7, spark, alpha: 0.85)
+        }
+    }
+
+    private static func drawRunning(frame: Int, darkMode: Bool, on c: PixelCanvas) {
+        let rim = darkMode ? RGB(0xF6C945) : RGB(0xB86F14)
+        let body = darkMode ? RGB(0xD99626) : RGB(0xE6A12E)
+        let hi = darkMode ? RGB(0xFFF3B0) : RGB(0xFFE88A)
+        let hub = darkMode ? RGB(0x5CE1E6) : RGB(0x168CA8)
+        let hole = darkMode ? RGB(0x2B2418) : RGB(0xFFF6E0)
+
+        // Core octagonal gear body centered at (6..7, 6..7)
+        c.rect(5, 4, 4, 6, rim)
+        c.rect(4, 5, 6, 4, rim)
+        c.rect(5, 5, 4, 4, body)
+        c.rect(6, 6, 2, 2, hole)
+
+        // Rotating 3-frame gear teeth clearly distinct from `.running_cmd`'s terminal `>_`
+        switch frame {
+        case 0:
+            c.rect(6, 10, 2, 2, rim)
+            c.rect(6, 2, 2, 2, rim)
+            c.rect(2, 6, 2, 2, rim)
+            c.rect(10, 6, 2, 2, rim)
+            c.px(6, 11, hi)
+            c.px(6, 7, hub)
+            c.px(7, 6, hi)
+        case 1:
+            c.px(7, 10, rim); c.px(8, 10, rim)
+            c.px(5, 3, rim); c.px(6, 3, rim)
+            c.px(3, 7, rim); c.px(3, 8, rim)
+            c.px(10, 5, rim); c.px(10, 6, rim)
+            c.px(10, 9, hi)
+            c.px(7, 7, hub)
+            c.px(6, 6, hi)
+        default:
+            c.rect(9, 9, 2, 2, rim)
+            c.rect(3, 9, 2, 2, rim)
+            c.rect(9, 3, 2, 2, rim)
+            c.rect(3, 3, 2, 2, rim)
+            c.px(10, 10, hi)
+            c.px(6, 6, hub)
+            c.px(7, 7, hi)
         }
     }
 

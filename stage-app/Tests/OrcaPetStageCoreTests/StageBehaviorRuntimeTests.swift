@@ -720,7 +720,7 @@ struct StageBehaviorRuntimeTests {
         _ = store.beginPendingHandshake(harness: .orca, connectionId: "orca-cap", hookWrittenAtMs: baseWall - 1000)
 
         let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("stage-mixed-placements-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("pet050-mixed-placements-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
@@ -804,8 +804,8 @@ struct StageBehaviorRuntimeTests {
         let visibleAfterBackfill = Set(sm.orderedVisibleBots.map(\.botId))
         #expect(visibleAfterBackfill == Set(["orca:beta", "orca:gamma"]))
 
-        // 3) Neighboring anchors (3pt apart!) separate cleanly to 0% window overlap at render time without mutating state.json
-        let separated = SlotAllocator.resolveNonOverlappingScreenPositions(
+        // 3) Neighboring anchors (3pt apart) stay at their exact saved coordinates without render-time separation or mutating state.json
+        let preserved = SlotAllocator.resolveNonOverlappingScreenPositions(
             candidates: [
                 .init(botId: "orca:beta", position: CGPoint(x: 188, y: 40), priorityRank: 100),
                 .init(botId: "orca:gamma", position: CGPoint(x: 191, y: 40), priorityRank: 100)
@@ -815,9 +815,10 @@ struct StageBehaviorRuntimeTests {
             minHorizontalGap: 6,
             screenFrames: [CGRect(x: 0, y: 0, width: 1440, height: 900)]
         )
-        let bx = try #require(separated["orca:beta"]?.x)
-        let gx = try #require(separated["orca:gamma"]?.x)
-        #expect(abs(bx - gx) >= 128.0)
+        let bx = try #require(preserved["orca:beta"]?.x)
+        let gx = try #require(preserved["orca:gamma"]?.x)
+        #expect(bx == 188.0)
+        #expect(gx == 191.0)
 
         // Single pet stays at exact saved anchor (no unnecessary nudge)
         let singlePos = SlotAllocator.resolveNonOverlappingScreenPositions(
@@ -1039,15 +1040,14 @@ struct StageBehaviorRuntimeTests {
         #expect(store.sessionSnapshot(for: SessionKey(harness: .orca, sessionId: "sess-a2", botNamespace: "alpha")) == nil)
     }
 
-    // MARK: - 8. Multi-Pet Drag Isolation & Drop-Only Collision Nudge
+    // MARK: - 8. Multi-Pet Drag Isolation & Avoidance-Free Drop
 
-    @Test("Dragging one pet across stationary or overlapping pets causes zero displacement of stationary pets, and drop nudges only the dropped pet")
-    func testMultiPetDragKeepsStationaryPetsFixedAndNudgesOnlyDroppedPet() {
+    @Test("Dragging one pet across stationary or overlapping pets causes zero displacement, and drop preserves exact position")
+    func testMultiPetDragAndDropPreservesExactPositionsWithoutAvoidance() {
         let screens = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
         let winW: CGFloat = 124.0
         let winH: CGFloat = 132.0
         let gap: CGFloat = 6.0
-        let minSep = winW + gap // 130pt
 
         // (a) Two originally overlapping pets (alpha=324, beta=333, 9pt apart) plus third stationary pet (gamma=136).
         //     While dragging alpha right across gamma and beta, stationary pets stay at 0 offset across every drag step.
@@ -1075,9 +1075,9 @@ struct StageBehaviorRuntimeTests {
             #expect(resolved["orca:gamma"] == CGPoint(x: 136, y: 4))
         }
 
-        // (b) Dropping directly on top of a stationary pet nudges ONLY the dropped pet to the nearest non-overlapping spot.
+        // (b) Dropping directly on top of a stationary pet preserves the exact dropped coordinate (no avoidance nudge).
         let stationary = [CGPoint(x: 136, y: 4), CGPoint(x: 333, y: 4)]
-        let dropOnBeta = SlotAllocator.resolveDropPosition(
+        let dropOnSoyo = SlotAllocator.resolveDropPosition(
             droppedPosition: CGPoint(x: 340, y: 8),
             stationaryPositions: stationary,
             windowWidth: winW,
@@ -1085,10 +1085,7 @@ struct StageBehaviorRuntimeTests {
             minHorizontalGap: gap,
             screenFrames: screens
         )
-        #expect(dropOnBeta.y == 8)
-        #expect(abs(dropOnBeta.x - 333) >= minSep)
-        #expect(abs(dropOnBeta.x - 136) >= minSep)
-        #expect(dropOnBeta.x == 463) // 333 + 130 = 463 (nearest clear spot to 340)
+        #expect(dropOnSoyo == CGPoint(x: 340, y: 8))
 
         // (c) Dropping in open space preserves exact drop coordinate.
         let openDrop = SlotAllocator.resolveDropPosition(
@@ -1101,7 +1098,7 @@ struct StageBehaviorRuntimeTests {
         )
         #expect(openDrop == CGPoint(x: 920, y: 120))
 
-        // (d) Crowded screen edge drop stays strictly within screen bounds without disturbing stationary pets.
+        // (d) Screen edge drop clamps within screen bounds without disturbing stationary pets.
         let narrowScreen = [CGRect(x: 0, y: 0, width: 420, height: 800)]
         let crowdedStationary = [CGPoint(x: 120, y: 20), CGPoint(x: 260, y: 20)]
         let edgeDrop = SlotAllocator.resolveDropPosition(
@@ -1131,12 +1128,13 @@ struct StageBehaviorRuntimeTests {
         )
         #expect(afterDrop["orca:a"] == crowdedStationary[0])
         #expect(afterDrop["orca:b"] == crowdedStationary[1])
+        #expect(afterDrop["orca:c"] == edgeDrop)
     }
 
     // MARK: - 10. Active-Work Stroll, Activity Alternation, Badge Visibility & Cross-Bot Interaction Fixes
 
-    @Test("Working pet strolls within roamRadius after initial buffer, and close-starting peers step apart cleanly")
-    func testWorkingStrollAndClosePeerSeparation() throws {
+    @Test("Working pet strolls within roamRadius after initial buffer without peer avoidance")
+    func testWorkingStrollWithinRoamRadiusWithoutPeerAvoidance() throws {
         let dir = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: URL(fileURLWithPath: NSTemporaryDirectory()), create: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         var cfg = StageConfig.default
@@ -1156,27 +1154,26 @@ struct StageBehaviorRuntimeTests {
         sm.beginDrag(botId: "gamma", screenCenterX: 314, screenBottomY: 20, now: t + 0.2)
         sm.endDrag(botId: "gamma", screenCenterX: 314, screenBottomY: 20, now: t + 0.3)
 
-        let alphaDropX = try #require(sm.bots["alpha"]?.anchoredX)
+        let sakikoDropX = try #require(sm.bots["alpha"]?.anchoredX)
         // Right after drop (within 4s buffer), anchoredX stays at drop position.
         for _ in 0..<40 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        #expect(abs((sm.bots["alpha"]?.anchoredX ?? 0) - alphaDropX) < 1.0)
+        #expect(abs((sm.bots["alpha"]?.anchoredX ?? 0) - sakikoDropX) < 1.0)
 
         // Advance past the 6-14s active stroll pause and verify both pets move within their roamRadius and separate.
         for _ in 0..<180 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        let alphaAfter = try #require(sm.bots["alpha"])
-        let gammaAfter = try #require(sm.bots["gamma"])
-        let alphaMoved = abs(alphaAfter.anchoredX - alphaDropX)
-        let gammaMoved = abs(gammaAfter.anchoredX - 314.0)
-        #expect(alphaMoved > 5.0 || gammaMoved > 5.0)
-        #expect(abs(alphaAfter.anchoredX - (alphaAfter.placement?.anchorX ?? 0)) <= 75.5)
-        #expect(abs(gammaAfter.anchoredX - (gammaAfter.placement?.anchorX ?? 0)) <= 75.5)
-        #expect(abs(alphaAfter.anchoredX - gammaAfter.anchoredX) > 18.0)
+        let sakikoAfter = try #require(sm.bots["alpha"])
+        let tomoriAfter = try #require(sm.bots["gamma"])
+        let sakikoMoved = abs(sakikoAfter.anchoredX - sakikoDropX)
+        let tomoriMoved = abs(tomoriAfter.anchoredX - 314.0)
+        #expect(sakikoMoved > 5.0 || tomoriMoved > 5.0)
+        #expect(abs(sakikoAfter.anchoredX - (sakikoAfter.placement?.anchorX ?? 0)) <= 75.5)
+        #expect(abs(tomoriAfter.anchoredX - (tomoriAfter.placement?.anchorX ?? 0)) <= 75.5)
     }
 
     @Test("Working without explicit activity alternates idle and thinking, and v04/v05 packs retain top-right activity badge")
@@ -1194,19 +1191,25 @@ struct StageBehaviorRuntimeTests {
         let settledAt = try #require(sm.bots["beta"]?.phaseEnteredAt)
         #expect(sm.bots["beta"]?.phase == .working)
 
-        // First 4.5s window after settling into .working: idle (nil)
+        // 14s cycle: [0, 2) idle, [2, 9) thinking, [9, 13) running, [13, 14) idle
         sm.tick(dt: 0.1, now: settledAt + 1.0)
         #expect(sm.displayActivity(for: "beta", now: settledAt + 1.0) == nil)
         #expect(sm.preferredExtendedKey(for: "beta") == nil)
 
-        // Second 4.5s window (settledAt + 5.0): alternates to thinking
+        // [2, 9) thinking window (settledAt + 5.0)
         sm.tick(dt: 0.1, now: settledAt + 5.0)
         #expect(sm.displayActivity(for: "beta", now: settledAt + 5.0) == .thinking)
         #expect(sm.preferredExtendedKey(for: "beta") == "thinking")
 
-        // Back to idle at settledAt + 9.5
+        // [9, 13) running window (settledAt + 9.5) -> Row 7 base `.running` with nil extended key
         sm.tick(dt: 0.1, now: settledAt + 9.5)
-        #expect(sm.displayActivity(for: "beta", now: settledAt + 9.5) == nil)
+        #expect(sm.displayActivity(for: "beta", now: settledAt + 9.5) == .running)
+        #expect(sm.bots["beta"]?.animation == .running)
+        #expect(sm.preferredExtendedKey(for: "beta") == nil)
+
+        // [13, 14) tail idle window (settledAt + 13.5)
+        sm.tick(dt: 0.1, now: settledAt + 13.5)
+        #expect(sm.displayActivity(for: "beta", now: settledAt + 13.5) == nil)
 
         // v04/v05 badge retention policy keeps badge even when usedExtended == true
         #expect(ActivityBadgePolicy.shouldShowBadge(activity: .coding, usedExtended: true) == true)
@@ -1295,23 +1298,27 @@ struct StageBehaviorRuntimeTests {
         #expect(sm.bots["orca:beta"] != nil)
         #expect(sm.bots["orca:alpha"]?.bubble?.kind == .interaction)
         #expect(sm.bots["orca:alpha"]?.preferredExtendedKey == "handoff")
-        #expect(sm.bots["orca:beta"]?.preferredExtendedKey == "handoff")
+        // Receiver Stage 1 (approach / send / inFlight): waving ready pose with nil extended key
+        #expect(sm.bots["orca:beta"]?.animation == .waving)
+        #expect(sm.bots["orca:beta"]?.preferredExtendedKey == nil)
         // Anchored anchorX must never be mutated, while anchoredTargetX nudged closer.
         #expect(sm.bots["orca:alpha"]?.placement?.anchorX == 200.0)
         #expect(sm.bots["orca:beta"]?.placement?.anchorX == 350.0)
 
-        // Advance past 1.2s reply delay -> beta shows reply bubble and moves closer within roamRadius.
-        for _ in 0..<15 {
+        // Advance past p = 0.66 (6.0 * 0.66 = 3.96s) -> beta switches to reply pose, shows reply bubble, and activates 2.8s protection window.
+        for _ in 0..<41 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
+        #expect(sm.bots["orca:beta"]?.preferredExtendedKey == "reply")
         #expect(sm.bots["orca:beta"]?.bubble?.kind == .interaction)
+        #expect((sm.bots["orca:beta"]?.interactionProtectionUntil ?? 0.0) > t)
         #expect(sm.bots["orca:alpha"]?.placement?.anchorX == 200.0)
         #expect(sm.bots["orca:beta"]?.placement?.anchorX == 350.0)
 
         // Advance past interaction expiry (6s) + linger -> beta exits cleanly without staying permanent.
-        clock.advance(ms: 7_000)
-        t += 7.0
+        clock.advance(ms: 6_000)
+        t += 6.0
         sm.applySnapshot(sessionStore.snapshot(), now: t)
         for _ in 0..<100 {
             t += 0.1
@@ -1429,10 +1436,10 @@ struct StageBehaviorRuntimeTests {
         sm.handleEvent(bot: "orca:beta", state: .working, origin: .orca, activity: .reading, now: t)
         _ = sm.handleInteraction(fromBot: "orca:alpha", toBot: "orca:beta", kind: .handoff, summary: "Sync", durationSec: 8.0, now: t)
 
-        let alphaTarget = try #require(sm.bots["orca:alpha"]?.anchoredTargetX)
-        let betaTarget = try #require(sm.bots["orca:beta"]?.anchoredTargetX)
-        #expect(alphaTarget < betaTarget)
-        #expect((betaTarget - alphaTarget) >= 130.0)
+        let sakikoTarget = try #require(sm.bots["orca:alpha"]?.anchoredTargetX)
+        let soyoTarget = try #require(sm.bots["orca:beta"]?.anchoredTargetX)
+        #expect(sakikoTarget < soyoTarget)
+        #expect((soyoTarget - sakikoTarget) >= 130.0)
         #expect(sm.bots["orca:alpha"]?.facingOverride == true)
         #expect(sm.bots["orca:beta"]?.facingOverride == false)
         #expect(sm.bots["orca:alpha"]?.placement?.anchorX == 200.0)
@@ -1523,7 +1530,7 @@ struct StageBehaviorRuntimeTests {
 
         // P2-2: In follow mode when Orca partner is hidden (even if globalVisible == true for another host),
         // a summoned Orca partner must NOT appear solo.
-        let hiddenAlphaEntity = EntityDisplayState(
+        let hiddenSakikoEntity = EntityDisplayState(
             entityId: "orca:alpha",
             target: .orcaBot(botId: "alpha"),
             harness: .orca,
@@ -1542,7 +1549,7 @@ struct StageBehaviorRuntimeTests {
         let hiddenDecision = StageDisplayDecision(
             visible: true,
             visibleEntityIds: [],
-            entities: [hiddenAlphaEntity],
+            entities: [hiddenSakikoEntity],
             windowDecision: WindowTrackDecision(
                 visible: true,
                 orcaFrontmost: false,
@@ -1557,7 +1564,7 @@ struct StageBehaviorRuntimeTests {
         #expect(sm.bots["orca:beta"]?.isVisibleOnStage == false)
 
         // Now bring Orca to foreground -> both visible, facing uses global X (alpha at 600 vs beta local slot + 400).
-        let visibleAlphaEntity = EntityDisplayState(
+        let visibleSakikoEntity = EntityDisplayState(
             entityId: "orca:alpha",
             target: .orcaBot(botId: "alpha"),
             harness: .orca,
@@ -1576,7 +1583,7 @@ struct StageBehaviorRuntimeTests {
         let visibleDecision = StageDisplayDecision(
             visible: true,
             visibleEntityIds: ["orca:alpha"],
-            entities: [visibleAlphaEntity],
+            entities: [visibleSakikoEntity],
             windowDecision: WindowTrackDecision(
                 visible: true,
                 orcaFrontmost: true,
@@ -1592,10 +1599,10 @@ struct StageBehaviorRuntimeTests {
         let beta = try #require(sm.bots["orca:beta"])
         #expect(beta.isVisibleOnStage == true)
         let orcaMinX = 400.0
-        let betaGlobalX = beta.isAnchored ? beta.anchoredX : (orcaMinX + beta.targetX)
-        let alphaExpectedRight = (alpha.anchoredX < betaGlobalX) || (alpha.anchoredX == betaGlobalX && "orca:alpha" < "orca:beta")
-        #expect(alpha.facingOverride == alphaExpectedRight)
-        #expect(beta.facingOverride == !alphaExpectedRight)
+        let soyoGlobalX = beta.isAnchored ? beta.anchoredX : (orcaMinX + beta.targetX)
+        let sakikoExpectedRight = (alpha.anchoredX < soyoGlobalX) || (alpha.anchoredX == soyoGlobalX && "orca:alpha" < "orca:beta")
+        #expect(alpha.facingOverride == sakikoExpectedRight)
+        #expect(beta.facingOverride == !sakikoExpectedRight)
 
         // P2-1: .done snapshot refresh must NOT overwrite active .interaction bubble.
         clock.advance(ms: 500)
@@ -1627,13 +1634,13 @@ struct StageBehaviorRuntimeTests {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        if let revAlpha = sm.bots["orca:alpha"] {
-            #expect(abs(revAlpha.anchoredX - 600.0) <= 1.0)
-            #expect(abs(revAlpha.anchoredTargetX - revAlpha.anchoredX) <= 1.0)
+        if let revSakiko = sm.bots["orca:alpha"] {
+            #expect(abs(revSakiko.anchoredX - 600.0) <= 1.0)
+            #expect(abs(revSakiko.anchoredTargetX - revSakiko.anchoredX) <= 1.0)
             #expect(sm.needsHighRefreshRate(now: t) == false)
         }
 
-        // P2-3: resolveDropPosition respects non-fullscreen boundingRect so endDrag never re-clamps into overlap.
+        // P2-3: resolveDropPosition clamps to non-fullscreen boundingRect without nudging away from stationary peers.
         let nonFullscreenOrca = CGRect(x: 200, y: 100, width: 500, height: 600)
         let dropped = SlotAllocator.resolveDropPosition(
             droppedPosition: CGPoint(x: 680, y: 120),
@@ -1646,7 +1653,7 @@ struct StageBehaviorRuntimeTests {
         )
         #expect(dropped.x >= nonFullscreenOrca.minX + 65.0)
         #expect(dropped.x <= nonFullscreenOrca.maxX - 65.0)
-        #expect(abs(dropped.x - 620.0) >= 128.0)
+        #expect(dropped.x == nonFullscreenOrca.maxX - 65.0)
 
         // P2-3 follow-up: dropping > 40pt outside a non-fullscreen Orca window must NOT attach/clamp back inside Orca.
         let outsideDrop = CGPoint(x: 900, y: 120)
@@ -1664,5 +1671,240 @@ struct StageBehaviorRuntimeTests {
         )
         #expect(outsideBoundingRect == nil)
         #expect(resolvedOutside.x == 900.0)
+    }
+
+    @Test("Disabling bot-to-bot avoidance keeps overlapping pets in place while preserving cross-bot collab convergence")
+    func testDisabledAvoidanceKeepsOverlappingPetsInPlaceAndPreservesCollab() throws {
+        let screens = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        let exactOverlap = SlotAllocator.resolveNonOverlappingScreenPositions(
+            candidates: [
+                .init(botId: "orca:alpha", position: CGPoint(x: 420, y: 24), priorityRank: 100),
+                .init(botId: "orca:beta", position: CGPoint(x: 420, y: 24), priorityRank: 100)
+            ],
+            windowWidth: 124,
+            windowHeight: 132,
+            minHorizontalGap: 6,
+            screenFrames: screens
+        )
+        #expect(exactOverlap["orca:alpha"] == CGPoint(x: 420, y: 24))
+        #expect(exactOverlap["orca:beta"] == CGPoint(x: 420, y: 24))
+
+        let droppedOnPeer = SlotAllocator.resolveDropPosition(
+            droppedPosition: CGPoint(x: 420, y: 24),
+            stationaryPositions: [CGPoint(x: 420, y: 24)],
+            windowWidth: 124,
+            windowHeight: 132,
+            minHorizontalGap: 6,
+            screenFrames: screens
+        )
+        #expect(droppedOnPeer == CGPoint(x: 420, y: 24))
+
+        // Cross-bot collaboration still brings two distant bots closer together facing each other.
+        let dir = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: URL(fileURLWithPath: NSTemporaryDirectory()), create: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cfg = StageConfig.default
+        cfg.showDiscoveredBots = false
+        let stateStore = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let sm = StageStateMachine(config: cfg, stageWidth: 1200.0, stateStore: stateStore)
+        sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
+        var t: Double = 90_000.0
+        sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: .reading, now: t)
+        sm.beginDrag(botId: "alpha", screenCenterX: 160, screenBottomY: 24, now: t)
+        sm.endDrag(botId: "alpha", screenCenterX: 160, screenBottomY: 24, now: t + 0.1)
+        sm.beginDrag(botId: "beta", screenCenterX: 980, screenBottomY: 24, now: t + 0.2)
+        sm.endDrag(botId: "beta", screenCenterX: 980, screenBottomY: 24, now: t + 0.3)
+
+        t += 1.0
+        sm.handleInteraction(fromBot: "alpha", toBot: "beta", kind: .handoff, summary: "Please check", now: t)
+        for _ in 0..<80 {
+            t += 0.1
+            sm.tick(dt: 0.1, now: t)
+        }
+        let sAfter = try #require(sm.bots["alpha"])
+        let yAfter = try #require(sm.bots["beta"])
+        #expect(abs(sAfter.anchoredX - yAfter.anchoredX) < 820.0)
+        #expect(sAfter.anchoredX < yAfter.anchoredX)
+    }
+
+    @Test("Normalizes orca_session_id prefix and UUID case across SessionKey, structured workers, sync, and nested parent folding")
+    func testOrcaSessionIdNormalizationDeduplicationAndParentFolding() {
+        let tStart: Int64 = 1_766_186_000_000
+        let clock = ManualSessionClock(wallMs: tStart, continuousMs: 10_000)
+        let store = SessionStore(clock: clock, initialOrcaSplitNamedBots: true)
+        let ctx = SnapshotContext(runtimeState: .running, visible: true, language: .zh)
+        #expect(store.beginPendingHandshake(harness: .orca, connectionId: "orca-norm-1", hookWrittenAtMs: tStart - 5_000))
+        #expect(store.beginPendingHandshake(harness: .codex, connectionId: "codex-norm-1", hookWrittenAtMs: tStart - 5_000))
+
+        let upperUUID = "B2C3D4E5-F6A7-4890-ABCD-1234567890EF"
+        let lowerUUID = upperUUID.lowercased()
+
+        // 1. Plugin emits uppercase prefixed session_id; structured worker uses bare lowercase UUID.
+        _ = store.ingest(
+            event: Event(
+                source: .orca, harness: .orca, eventId: "norm-orca-1",
+                occurredAtMs: tStart, state: .working,
+                sessionId: "ORCA_SESSION_ID:\(upperUUID)",
+                connectionId: "orca-norm-1", bot: "alpha", displayName: "Alpha"
+            ),
+            provenance: .authenticatedOrcaPlugin,
+            context: ctx
+        )
+        _ = store.reconcileStructuredOrcaWorkers(
+            activeWorkers: [
+                OrcaStructuredWorkerRecord(
+                    dispatchId: "ctx-norm-1",
+                    botId: "alpha",
+                    sessionId: lowerUUID,
+                    occurredAtMs: tStart + 50
+                )
+            ],
+            context: ctx
+        )
+        // 2. Sync arrives with lowercase prefixed session_id.
+        _ = store.applySync(
+            LegacySyncPayload(
+                source: .orca,
+                entries: [LegacySyncEntry(bot: "alpha", displayName: "Alpha", state: .working, sessionId: "orca_session_id:\(lowerUUID)", occurredAtMs: tStart)],
+                occurredAtMs: tStart + 100,
+                provenance: .authenticatedOrcaPlugin
+            ),
+            context: ctx
+        )
+        // 3. Nested codex child arrives with prefixed uppercase parent_session_id.
+        let childRes = store.ingest(
+            event: Event(
+                source: .hook, harness: .codex, eventId: "norm-codex-1",
+                occurredAtMs: tStart + 150, state: .working,
+                sessionId: "codex-child-1",
+                connectionId: "codex-norm-1",
+                parentSessionId: "ORCA_SESSION_ID:\(upperUUID)",
+                bot: "alpha"
+            ),
+            provenance: .authenticatedHookHTTP,
+            context: ctx
+        )
+        if case .acceptedFolded = childRes.outcome {
+            // Expected folded under normalized Orca parent.
+        } else {
+            Issue.record("Expected codex child to fold into normalized Orca parent, got \(String(describing: childRes.outcome))")
+        }
+
+        let snap = store.snapshot(context: ctx)
+        let orcaBot = snap.harnesses.first { $0.harness == .orca }?.namedBots.first { $0.botId == "alpha" }
+        #expect(orcaBot?.badgeCount == 1)
+        #expect(orcaBot?.sessions.count == 1)
+        #expect(orcaBot?.sessions.first?.key.sessionId == lowerUUID)
+        let codexSnap = snap.harnesses.first { $0.harness == .codex }
+        #expect(codexSnap?.badgeCount == 0)
+    }
+
+    @Test("applySync reconciles disappeared ghost asking sessions after 60s grace + 3 misses while preserving active asking and sibling renewal")
+    func testApplySyncReconcilesStaleGhostAskingWithoutHurtingActiveAskingOrSiblings() {
+        let tStart: Int64 = 1_766_187_000_000
+        let clock = ManualSessionClock(wallMs: tStart, continuousMs: 10_000)
+        let store = SessionStore(clock: clock, initialOrcaSplitNamedBots: true)
+        let ctx = SnapshotContext(runtimeState: .running, visible: true, language: .zh)
+        #expect(store.beginPendingHandshake(harness: .orca, connectionId: "orca-ask-rec", hookWrittenAtMs: tStart - 5_000))
+
+        // Bot alpha has:
+        // - sess-ghost-ask: an orphaned `asking` session (never appears in sync)
+        // - sess-live-ask: a genuinely waiting `asking` session (kept alive in sync)
+        // - sess-live-work: a sibling `working` session (must still be renewed by sync despite asking on same bot)
+        _ = store.ingest(
+            event: Event(
+                source: .orca, harness: .orca, eventId: "ask-ghost",
+                occurredAtMs: tStart, state: .asking, sessionId: "sess-ghost-ask",
+                activity: .asking, connectionId: "orca-ask-rec", bot: "alpha"
+            ),
+            provenance: .authenticatedOrcaPlugin,
+            context: ctx
+        )
+        _ = store.ingest(
+            event: Event(
+                source: .orca, harness: .orca, eventId: "ask-live",
+                occurredAtMs: tStart, state: .asking, sessionId: "sess-live-ask",
+                activity: .asking, connectionId: "orca-ask-rec", bot: "alpha"
+            ),
+            provenance: .authenticatedOrcaPlugin,
+            context: ctx
+        )
+        _ = store.ingest(
+            event: Event(
+                source: .orca, harness: .orca, eventId: "work-live",
+                occurredAtMs: tStart, state: .working, sessionId: "sess-live-work",
+                activity: .thinking, connectionId: "orca-ask-rec", bot: "alpha"
+            ),
+            provenance: .authenticatedOrcaPlugin,
+            context: ctx
+        )
+
+        // Within 60s grace (e.g. +20s, +30s, +40s): ghost asking MUST NOT be pruned yet.
+        for delta in [20_000 as Int64, 10_000, 10_000] {
+            clock.advance(ms: delta)
+            _ = store.applySync(
+                LegacySyncPayload(
+                    source: .orca,
+                    entries: [
+                        LegacySyncEntry(bot: "alpha", state: .waiting, sessionId: "sess-live-ask", occurredAtMs: tStart),
+                        LegacySyncEntry(bot: "alpha", state: .working, sessionId: "sess-live-work", occurredAtMs: tStart)
+                    ],
+                    occurredAtMs: clock.now().wallMs,
+                    provenance: .authenticatedOrcaPlugin
+                ),
+                context: ctx
+            )
+        }
+        #expect(store.sessionSnapshot(for: SessionKey(harness: .orca, sessionId: "sess-ghost-ask", botNamespace: "alpha"))?.urgency == .asking)
+
+        // Past 60s grace (+65s, +75s -> 2 misses): still alive until 3rd distinct miss.
+        clock.advance(ms: 25_000) // +65s total
+        _ = store.applySync(
+            LegacySyncPayload(
+                source: .orca,
+                entries: [
+                    LegacySyncEntry(bot: "alpha", state: .waiting, sessionId: "sess-live-ask", occurredAtMs: tStart),
+                    LegacySyncEntry(bot: "alpha", state: .working, sessionId: "sess-live-work", occurredAtMs: tStart)
+                ],
+                occurredAtMs: clock.now().wallMs,
+                provenance: .authenticatedOrcaPlugin
+            ),
+            context: ctx
+        )
+        clock.advance(ms: 10_000) // +75s total (miss #2)
+        _ = store.applySync(
+            LegacySyncPayload(
+                source: .orca,
+                entries: [
+                    LegacySyncEntry(bot: "alpha", state: .waiting, sessionId: "sess-live-ask", occurredAtMs: tStart),
+                    LegacySyncEntry(bot: "alpha", state: .working, sessionId: "sess-live-work", occurredAtMs: tStart)
+                ],
+                occurredAtMs: clock.now().wallMs,
+                provenance: .authenticatedOrcaPlugin
+            ),
+            context: ctx
+        )
+        #expect(store.sessionSnapshot(for: SessionKey(harness: .orca, sessionId: "sess-ghost-ask", botNamespace: "alpha"))?.urgency == .asking)
+
+        // 3rd distinct miss (+85s total): ghost asking is pruned, while active asking & sibling working stay!
+        clock.advance(ms: 10_000) // +85s total (miss #3)
+        let afterPrune = store.applySync(
+            LegacySyncPayload(
+                source: .orca,
+                entries: [
+                    LegacySyncEntry(bot: "alpha", state: .waiting, sessionId: "sess-live-ask", occurredAtMs: tStart),
+                    LegacySyncEntry(bot: "alpha", state: .working, sessionId: "sess-live-work", occurredAtMs: tStart)
+                ],
+                occurredAtMs: clock.now().wallMs,
+                provenance: .authenticatedOrcaPlugin
+            ),
+            context: ctx
+        )
+        #expect(store.sessionSnapshot(for: SessionKey(harness: .orca, sessionId: "sess-ghost-ask", botNamespace: "alpha")) == nil)
+        #expect(store.sessionSnapshot(for: SessionKey(harness: .orca, sessionId: "sess-live-ask", botNamespace: "alpha"))?.urgency == .asking)
+        #expect(store.sessionSnapshot(for: SessionKey(harness: .orca, sessionId: "sess-live-work", botNamespace: "alpha"))?.urgency == .working)
+
+        let alphaBot = afterPrune.harnesses.first { $0.harness == .orca }?.namedBots.first { $0.botId == "alpha" }
+        #expect(alphaBot?.badgeCount == 2)
     }
 }

@@ -993,4 +993,51 @@ struct MenuTests {
             "XPC_SERVICE_NAME": "com.local.orca-pet-stage"
         ]) == true)
     }
+
+    @Test("v1.1 menu wording uses clear Reset Position and Always Stay on Desktop labels in zh and en")
+    func testV11ClearMenuWording() {
+        let anchoredHarness = makeHarness(
+            .codex,
+            urgency: .working,
+            sessions: [makeSession(harness: .codex, sessionId: "s1", state: .working)],
+            pinned: false,
+            anchored: true
+        )
+        let pinnedHarness = makeHarness(
+            .codex,
+            urgency: .idle,
+            sessions: [],
+            pinned: true,
+            anchored: false
+        )
+        let zhAnchoredSnap = makeSnapshot(language: .zh, harnesses: [anchoredHarness])
+        let zhAnchoredActions = flattenActions(in: UnifiedMenuModel.buildMenu(
+            snapshot: zhAnchoredSnap,
+            presentation: .contextMenu(target: .harness(.codex))
+        ))
+        #expect(zhAnchoredActions.contains { $0.title == "恢复默认位置" })
+        #expect(zhAnchoredActions.contains { $0.title == "空闲时常驻桌面" })
+
+        let enPinnedSnap = makeSnapshot(language: .en, harnesses: [pinnedHarness])
+        let enPinnedActions = flattenActions(in: UnifiedMenuModel.buildMenu(
+            snapshot: enPinnedSnap,
+            presentation: .contextMenu(target: .harness(.codex))
+        ))
+        #expect(enPinnedActions.contains { $0.title == "Stop Staying Always" })
+
+        let zhPinnedSnap = makeSnapshot(language: .zh, harnesses: [pinnedHarness])
+        let zhPinnedActions = flattenActions(in: UnifiedMenuModel.buildMenu(
+            snapshot: zhPinnedSnap,
+            presentation: .contextMenu(target: .harness(.codex))
+        ))
+        #expect(zhPinnedActions.contains { $0.title == "取消常驻桌面" })
+
+        let enAnchoredSnap = makeSnapshot(language: .en, harnesses: [anchoredHarness])
+        let enAnchoredActions = flattenActions(in: UnifiedMenuModel.buildMenu(
+            snapshot: enAnchoredSnap,
+            presentation: .contextMenu(target: .harness(.codex))
+        ))
+        #expect(enAnchoredActions.contains { $0.title == "Reset Position" })
+        #expect(enAnchoredActions.contains { $0.title == "Always Stay on Desktop" })
+    }
 }

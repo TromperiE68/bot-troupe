@@ -216,6 +216,156 @@ public enum BasenameSanitizer {
     }
 }
 
+// MARK: - Bubble Summary Line Sanitizer (Contract §1.1.C)
+
+/// Strict sanitizer for optional short status/reply bubble lines (`Event.summary`, `Interaction.replySummary`).
+/// Strips controls, bidi overrides, markdown syntax, code blocks/snippets, credentials/tokens, and absolute paths,
+/// then collapses whitespace and truncates cleanly to at most `maxLength` Unicode characters (default 40).
+public enum BubbleLineSanitizer {
+    public static let maxRawInputLength: Int = 256
+    public static let defaultMaxLength: Int = 40
+    /// Slightly wider cap used exclusively for `bubble_source: "agent_say"` persona lines (15–45 natural chars).
+    public static let agentSayMaxLength: Int = 48
+
+    private static let secretAssignmentRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|authorization)\s*[:=]\s*\S+"#
+    )
+    private static let bearerRegex = try! NSRegularExpression(
+        pattern: #"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"#
+    )
+    private static let tokenLiteralRegex = try! NSRegularExpression(
+        pattern: #"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{8,}|AIza[0-9A-Za-z_-]{12,})\b"#
+    )
+    private static let fileURLRegex = try! NSRegularExpression(
+        pattern: #"(?i)file://\S+"#
+    )
+    private static let markdownLinkRegex = try! NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\([^)]*\)"#
+    )
+    private static let leadingMarkdownPrefixRegex = try! NSRegularExpression(
+        pattern: #"^(?:\s*(?:#{1,6}|>+|\*+|-|\d+\.)\s+)+"#
+    )
+    private static let markdownEmphasisRegex = try! NSRegularExpression(
+        pattern: #"\*\*|__|~~"#
+    )
+    private static let absPathRegex = try! NSRegularExpression(
+        pattern: #"(?:^|(?<=[\s(\["'：:,，；;]))(?:~/[^\s'"\])]+|[A-Za-z]:[\\/][^\s'"\])]+|/(?:Users|home|tmp|var|etc|opt|usr|System|Library|Applications|private|Volumes|dev|proc|bin|sbin)(?:/[^\s'"\])]*)?|/[A-Za-z0-9._-]+/[A-Za-z0-9._/\-]+)"#
+    )
+    private static let fencedCodeRegex = try! NSRegularExpression(
+        pattern: #"```[\s\S]*?```"#
+    )
+    private static let inlineCodeRegex = try! NSRegularExpression(
+        pattern: #"`[^`]*`"#
+    )
+    private static let braceCodeRegex = try! NSRegularExpression(
+        pattern: #"\{[^{}]*[;=][^{}]*\}"#
+    )
+    private static let placeholderOnlyRegex = try! NSRegularExpression(
+        pattern: #"^(?:\[redacted\]|redacted|\.\.\.|…|[\p{P}\p{S}\s]+)$"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func sanitize(_ raw: String?, maxLength: Int = defaultMaxLength) -> String? {
+        guard let raw, maxLength > 0 else { return nil }
+        let bounded = raw.count > maxRawInputLength ? String(raw.prefix(maxRawInputLength)) : raw
+
+        // 1. Strip unsafe control chars and bidi overrides; normalize CR/LF/TAB to spaces.
+        var cleaned = ""
+        cleaned.reserveCapacity(min(bounded.count, maxLength * 2))
+        for scalar in bounded.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0A || v == 0x0D || v == 0x09 {
+                cleaned.append(" ")
+            } else if BasenameSanitizer.isUnsafeControlScalar(scalar) {
+                continue
+            } else {
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+
+        // 2. Strip fenced/inline code blocks and brace-code blocks.
+        cleaned = replacing(fencedCodeRegex, in: cleaned, with: " ")
+        cleaned = replacing(inlineCodeRegex, in: cleaned, with: " ")
+        cleaned = cleaned.replacingOccurrences(of: "`", with: " ")
+        cleaned = replacing(braceCodeRegex, in: cleaned, with: " ")
+
+        // 3. Unwrap markdown links and strip heading/quote/bold/strikethrough syntax.
+        cleaned = replacing(markdownLinkRegex, in: cleaned, with: "$1")
+        cleaned = replacing(leadingMarkdownPrefixRegex, in: cleaned, with: "")
+        cleaned = replacing(markdownEmphasisRegex, in: cleaned, with: "")
+
+        // 4. Redact secrets, tokens, bearer strings, file URLs, and absolute/home paths.
+        cleaned = replacing(bearerRegex, in: cleaned, with: " ")
+        cleaned = replacing(secretAssignmentRegex, in: cleaned, with: " ")
+        cleaned = replacing(tokenLiteralRegex, in: cleaned, with: " ")
+        cleaned = replacing(fileURLRegex, in: cleaned, with: " ")
+        cleaned = replacing(absPathRegex, in: cleaned, with: " ")
+
+        // 5. Collapse whitespace and trim.
+        var collapsed = cleaned
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Trim dangling separators introduced by redaction.
+        let danglingEdge = CharacterSet(charactersIn: "·|-:;,.，；：")
+        while let first = collapsed.unicodeScalars.first, danglingEdge.contains(first) {
+            collapsed.unicodeScalars.removeFirst()
+        }
+        collapsed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = collapsed.unicodeScalars.last,
+              CharacterSet(charactersIn: "·|-:;,").contains(last) {
+            collapsed.unicodeScalars.removeLast()
+        }
+        collapsed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !collapsed.isEmpty else { return nil }
+
+        // 6. Drop leftover placeholder/punctuation-only text or code-dense snippets.
+        let fullRange = NSRange(collapsed.startIndex..., in: collapsed)
+        if placeholderOnlyRegex.firstMatch(in: collapsed, options: [], range: fullRange) != nil {
+            return nil
+        }
+        if looksLikeCodeSnippet(collapsed) {
+            return nil
+        }
+
+        guard collapsed.count > maxLength else { return collapsed }
+        if maxLength == 1 { return "…" }
+        return String(collapsed.prefix(maxLength - 1)) + "…"
+    }
+
+    private static func replacing(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+
+    private static func looksLikeCodeSnippet(_ text: String) -> Bool {
+        if text.contains("=>") || text.contains("::") || text.contains("===") || text.contains("!==") {
+            return true
+        }
+        let codePunct: Set<Character> = ["{", "}", "[", "]", ";", "=", "<", ">", "$", "|", "&", "\\"]
+        var punctCount = 0
+        var wordCount = 0
+        for ch in text {
+            if codePunct.contains(ch) {
+                punctCount += 1
+            } else if ch.isLetter || ch.isNumber {
+                wordCount += 1
+            }
+        }
+        if punctCount >= 3 && Double(punctCount) / Double(max(1, punctCount + wordCount)) >= 0.25 {
+            return true
+        }
+        let lower = text.lowercased()
+        let codePrefixes = ["const ", "let ", "var ", "func ", "function ", "def ", "class ", "import ", "export ", "return "]
+        if codePrefixes.contains(where: { lower.hasPrefix($0) }) && punctCount >= 1 {
+            return true
+        }
+        return false
+    }
+}
+
 // MARK: - Decoded Envelope Types
 
 public struct DecodedAgentStatus: Equatable, Sendable {
@@ -493,6 +643,8 @@ public enum EventDecoder {
         "outcome",
         "tool_count",
         "big_task",
+        "summary",
+        "bubble_source",
         // Optional monotonic downgrade flags (can only mark an event synthetic/untrusted for handshake).
         "simulated",
         "is_simulated",
@@ -756,15 +908,36 @@ public enum EventDecoder {
             return .failure(.invalidFieldValue("occurred_at_ms"))
         }
 
-        // Required: state (canonical only)
-        guard let rawState = obj["state"] else {
+        // Optional: bubble_source ("agent_say" | "auto" | "summary")
+        let bubbleSource: BubbleSource?
+        if let rawBubbleSource = obj["bubble_source"], !(rawBubbleSource is NSNull) {
+            guard let sourceStr = strictString(rawBubbleSource) else {
+                return .failure(.invalidFieldType("bubble_source"))
+            }
+            guard let parsed = BubbleSource(rawValue: sourceStr) else {
+                return .failure(.invalidFieldValue("bubble_source"))
+            }
+            bubbleSource = parsed
+        } else {
+            bubbleSource = nil
+        }
+
+        // Required: state (canonical only). `agent_say` bubbles may omit state and keep the active working turn.
+        let state: AgentEventState
+        if let rawState = obj["state"], !(rawState is NSNull) {
+            guard let stateStr = strictString(rawState) else {
+                return .failure(.invalidFieldType("state"))
+            }
+            guard let parsed = AgentEventState(rawValue: stateStr) else {
+                return .failure(.invalidFieldValue("state"))
+            }
+            state = parsed
+        } else if bubbleSource == .agentSay {
+            state = .working
+        } else if obj["state"] == nil {
             return .failure(.missingRequiredField("state"))
-        }
-        guard let stateStr = strictString(rawState) else {
+        } else {
             return .failure(.invalidFieldType("state"))
-        }
-        guard let state = AgentEventState(rawValue: stateStr) else {
-            return .failure(.invalidFieldValue("state"))
         }
 
         // Optional fields (strict type & invariant checks).
@@ -945,6 +1118,19 @@ public enum EventDecoder {
             bigTask = nil
         }
 
+        let summary: String?
+        if let rawSummary = obj["summary"], !(rawSummary is NSNull) {
+            guard let summaryStr = strictString(rawSummary) else {
+                return .failure(.invalidFieldType("summary"))
+            }
+            let summaryLimit = bubbleSource == .agentSay
+                ? BubbleLineSanitizer.agentSayMaxLength
+                : BubbleLineSanitizer.defaultMaxLength
+            summary = BubbleLineSanitizer.sanitize(summaryStr, maxLength: summaryLimit)
+        } else {
+            summary = nil
+        }
+
         let payloadSim: Bool
         switch parseOptionalDowngradeFlag(obj, keys: ["simulated", "is_simulated", "demo", "is_demo"]) {
         case .success(let flag): payloadSim = flag
@@ -980,7 +1166,9 @@ public enum EventDecoder {
             displayName: displayName,
             outcome: outcome,
             toolCount: toolCount,
-            bigTask: bigTask
+            bigTask: bigTask,
+            summary: summary,
+            bubbleSource: bubbleSource
         )
 
         let validationErrors = event.validate(nowMs: nowMs)
@@ -1247,6 +1435,11 @@ public enum EventDecoder {
 
         let bigTask = JSONTypeHelper.bool(obj["big_task"] ?? obj["bigTask"])
 
+        let summary: String? = BubbleLineSanitizer.sanitize(
+            strictString(obj["summary"] ?? obj["line"]),
+            maxLength: BubbleLineSanitizer.defaultMaxLength
+        )
+
         let displayName = BasenameSanitizer.sanitizeDisplayName(
             strictString(obj["display_name"] ?? obj["displayName"])
         )
@@ -1314,7 +1507,8 @@ public enum EventDecoder {
             displayName: displayName,
             outcome: outcome,
             toolCount: toolCount,
-            bigTask: bigTask
+            bigTask: bigTask,
+            summary: summary
         )
 
         let payloadSim = parseLenientBoolFlag(obj, keys: ["simulated", "is_simulated", "demo", "is_demo"])

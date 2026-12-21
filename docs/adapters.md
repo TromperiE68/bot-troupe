@@ -56,6 +56,36 @@ Rules:
   - `LoopbackHookHTTPClient` (raw IPv4 `127.0.0.1` TCP socket, allowlisted `/event`, `/bubble`, `/interaction`, `0.5s` connect / `1.2s` total timeout, no DNS, no proxies, no redirect following).
   - `NoOpHookDispatcher` remains available for isolated unit tests.
 
+### Built-in Agent Persona Bubble (`stage.say`) & MCP stdio Server
+- **CLI**: `StageHelper say --text '<persona line>' [--bot <id>] [--session <id>] [--turn <id>] [--tool <name>] [--quiet]` posts a v2 `POST /event` with `bubble_source: "agent_say"` and a sanitized 48-char `summary`. Default target is `deepseek-harness` (override with `--bot` or `ORCA_PET_STAGE_BOT`); any non-harness `--bot` value is treated as an Orca named Bot slug. Session defaults to `ORCA_PET_STAGE_SESSION_ID` → `ORCA_AGENT_SESSION_ID` → `ORCA_SESSION_ID`.
+- **Wrapper**: `scripts/notify-stage.sh --say '<persona line>'` forwards to the co-located `StageHelper say --text ...` (same token/port env resolution).
+- **Built-in MCP stdio**: `StageHelper mcp` runs a zero-dependency newline-delimited JSON-RPC 2.0 server exposing a single lightweight tool `stage_say` (`text: string`, optional `bot_id?: string`) with `initialize`, `tools/list`, and `tools/call`. It reuses the same loopback `/event` delivery (`AgentSay.swift`), so no external tool or runtime is required.
+- **Settling semantics**: the persona bubble stays pinned while the turn is `working` (120s safety watchdog), and only a `done`/`failed` event starts its dwell countdown (>= 8s). Optional TTS remains backward compatible: it never stacks a duplicate subtitle or hijacks a suspended `agent_say` bubble.
+- **TTS is optional**: built-in persona bubbles render with `Voice: Off`; no speech engine or plugin is required. Enabling System/Custom voice keeps persona, TTS, and asking bubbles on separate priorities so speech never overwrites a suspended persona line or an active `asking` state.
+
+```bash
+# Direct helper (stable installed path)
+~/.local/share/orca-pet-stage/bin/StageHelper say --text '收到，正在处理。' --bot my-bot --session sess-01 --turn turn-03
+
+# Wrapper at the same stable path
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --say '收到，正在处理。'
+```
+
+Minimal MCP client entry (stdio, newline-delimited JSON-RPC 2.0):
+
+```json
+{
+  "mcpServers": {
+    "ai-pet-stage": {
+      "command": "~/.local/share/orca-pet-stage/bin/StageHelper",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`stage_say` arguments: `{ "text": "一句自然的角色台词", "bot_id": "optional-bot" }`. The server handles `initialize`, `tools/list`, and `tools/call`; malformed JSON-RPC requests return structured JSON-RPC errors without crashing.
+
 ## Event Protocol v2 Alignment (`docs/events.md`)
 
 `HookEventNormalizer` encodes `StageContracts.Event` directly, guaranteeing compile-time exclusion of all `StageProtocol.forbiddenSensitiveFieldNames` (`prompt`, `message`, `last_assistant_message`, `last-assistant-message`, `transcript`, `tool_input`, `tool_output`, `args`, `arguments`, `stdout`, `stderr`, `cwd`, `full_path`, `env`, `command`, `token`, `authorization`, `api_key`, `secret`).

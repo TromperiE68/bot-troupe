@@ -1682,7 +1682,78 @@ private struct BehaviorTabView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // 4. Launch at login
+            // 4. Animation Activity (Off / Static, Low, Medium default calm, High)
+            GridRow(alignment: .top) {
+                Text(SettingsStrings.animationActivityLabel(lang))
+                    .font(.body)
+                    .frame(minWidth: labelMinWidth, alignment: .trailing)
+                    .padding(.top, 3)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Picker(
+                        SettingsStrings.animationActivityLabel(lang),
+                        selection: Binding(
+                            get: { model.state.animationActivity },
+                            set: { model.dispatch(.setAnimationActivity($0)) }
+                        )
+                    ) {
+                        ForEach(AnimationActivityLevel.allCases, id: \.self) { level in
+                            Text(SettingsStrings.animationActivityOption(level, lang: lang)).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityLabel(SettingsStrings.animationActivityLabel(lang))
+
+                    Text(SettingsStrings.animationActivityCaption(model.state.animationActivity, lang: lang))
+                        .font(.caption2)
+                        .foregroundColor(SettingsPalette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // 5. Stage Effects (Stardew Valley VFX & particles, respects Reduce Motion & Animation Activity)
+            GridRow(alignment: .top) {
+                Text(SettingsStrings.stageEffectsLabel(lang))
+                    .font(.body)
+                    .frame(minWidth: labelMinWidth, alignment: .trailing)
+                    .padding(.top, 2)
+
+                let effectsPausedByOff = model.state.animationActivity.isStaticOff
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        SettingsStrings.stageEffectsLabel(lang),
+                        isOn: Binding(
+                            get: { !effectsPausedByOff && model.state.pixelParticlesEnabled },
+                            set: { model.dispatch(.setPixelParticlesEnabled($0)) }
+                        )
+                    )
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(effectsPausedByOff)
+                    .accessibilityLabel(SettingsStrings.stageEffectsLabel(lang))
+                    .accessibilityValue(
+                        effectsPausedByOff
+                            ? (lang == .zh ? "随关闭动画停用" : "Paused (Static)")
+                            : (model.state.pixelParticlesEnabled
+                                ? (lang == .zh ? "已开启" : "On")
+                                : (lang == .zh ? "已关闭" : "Off"))
+                    )
+
+                    Text(
+                        effectsPausedByOff
+                            ? SettingsStrings.stageEffectsPausedByOffCaption(lang)
+                            : SettingsStrings.stageEffectsCaption(lang)
+                    )
+                    .font(.caption2)
+                    .foregroundColor(SettingsPalette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // 6. Launch at login
             GridRow(alignment: .top) {
                 Text(SettingsStrings.launchAtLoginLabel(lang))
                     .font(.body)

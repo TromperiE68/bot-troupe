@@ -1061,7 +1061,7 @@ public final class OrcaStructuredWorkerReader: @unchecked Sendable {
                 return nil
             }
         }
-        return trimmed
+        return SessionKey.normalizeOrcaSessionHandle(trimmed)
     }
 
     static func parseTimestampMs(_ raw: String?) -> Int64? {

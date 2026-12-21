@@ -63,7 +63,7 @@ struct RouteTests {
         StageRouteDispatcher(
             port: testPort,
             authToken: testToken,
-            version: "1.0.0",
+            version: "1.1.0",
             sessionStore: sessionStore,
             snapshotContextProvider: contextProvider,
             onVerifiedHandshake: onVerifiedHandshake,
@@ -229,7 +229,7 @@ struct RouteTests {
         #expect(json["ok"] as? Bool == true)
         #expect(json["status"] as? String == "ok")
         #expect(json["schema_version"] as? Int == 2)
-        #expect(json["version"] as? String == "1.0.0")
+        #expect(json["version"] as? String == "1.1.0")
 
         let text = String(decoding: resp.body, as: UTF8.self)
         #expect(!text.contains(testToken))

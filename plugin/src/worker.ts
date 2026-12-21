@@ -7,11 +7,20 @@ import { classifyToolActivity, isCompactPrompt, TurnToolCounter } from './activi
 import {
   detectInteractionFromPrompt,
   detectInteractionFromTool,
+  extractCommandFromToolInput,
+  extractOrchestrationReferencesFromOutput,
+  extractOrchestrationReferencesFromPrompt,
   InteractionDeduper,
-  type DetectedInteraction
+  MAX_EVENT_SUMMARY_LEN,
+  parseOrchestrationCommandMeta,
+  sanitizeBotToken,
+  sanitizeEventSummary,
+  type DetectedInteraction,
+  type InteractionResolvers
 } from './handoff-detector'
 import type {
   AgentEventState,
+  BotActivityKind,
   ConnectionState,
   EventOutcome,
   StageActionResult,
@@ -29,6 +38,9 @@ const STALE_DONE_THRESHOLD_MS = 60_000
 const WORKSPACE_MISS_THROTTLE_MS = 5000
 const TERMINAL_INFO_MAX_ENTRIES = 512
 const TERMINAL_INFO_TTL_MS = 30 * 60_000
+const INTERACTION_REF_MAX_ENTRIES = 256
+const INTERACTION_REF_TTL_MS = 30 * 60_000
+const MAX_WORKSPACE_ALIASES = 256
 const MAX_SESSION_TURNS = 512
 const MAX_TOMBSTONES = 512
 const TOMBSTONE_TTL_MS = 60_000
@@ -46,6 +58,123 @@ const UNSAFE_CONTROL_OR_BIDI_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
 const IGNORED_DONE_OUTCOMES = new Set(['interruption', 'superseded', 'unconfirmed'])
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+const GENERIC_STATUS_TITLES = new Set([
+  'claude',
+  'claude code',
+  'codex',
+  'pi',
+  'gemini',
+  'gemini cli',
+  'antigravity',
+  'cursor',
+  'opencode',
+  'dsh',
+  'bash',
+  'zsh',
+  'sh',
+  'fish',
+  'terminal',
+  'orca',
+  'agent',
+  'shell'
+])
+
+class BoundedTtlMap<V> {
+  private readonly entries = new Map<string, { value: V; createdAt: number }>()
+  private readonly maxEntries: number
+  private readonly ttlMs: number
+
+  constructor(maxEntries: number, ttlMs: number) {
+    this.maxEntries = maxEntries
+    this.ttlMs = ttlMs
+  }
+
+  private prune(nowMs: number): void {
+    for (const [key, entry] of this.entries.entries()) {
+      if (nowMs - entry.createdAt > this.ttlMs) {
+        this.entries.delete(key)
+      }
+    }
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value
+      if (oldest === undefined) break
+      this.entries.delete(oldest)
+    }
+  }
+
+  set(key: string | null | undefined, value: V, nowMs: number): void {
+    if (!key) return
+    this.prune(nowMs)
+    if (this.entries.has(key)) {
+      this.entries.delete(key)
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value
+      if (oldest !== undefined) {
+        this.entries.delete(oldest)
+      }
+    }
+    this.entries.set(key, { value, createdAt: nowMs })
+  }
+
+  get(key: string | null | undefined, nowMs: number): V | null {
+    if (!key) return null
+    const entry = this.entries.get(key)
+    if (!entry) return null
+    if (nowMs - entry.createdAt > this.ttlMs) {
+      this.entries.delete(key)
+      return null
+    }
+    return entry.value
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+function extractAskingSummaryFromToolInput(tool: string | null | undefined, input: unknown): string | undefined {
+  if (!isPlainRecord(input)) return undefined
+  const lowerTool = (tool ?? '').toLowerCase()
+  const keys = lowerTool.includes('notify_user')
+    ? ['message', 'summary', 'title', 'prompt', 'question']
+    : ['question', 'title', 'prompt', 'message', 'summary']
+  for (const key of keys) {
+    const val = input[key]
+    if (typeof val === 'string') {
+      const cleaned = sanitizeEventSummary(val, MAX_EVENT_SUMMARY_LEN)
+      if (cleaned) return cleaned
+    }
+  }
+  const questions = input.questions
+  if (Array.isArray(questions) && questions.length > 0 && isPlainRecord(questions[0])) {
+    for (const key of ['question', 'header', 'title']) {
+      const val = questions[0][key]
+      if (typeof val === 'string') {
+        const cleaned = sanitizeEventSummary(val, MAX_EVENT_SUMMARY_LEN)
+        if (cleaned) return cleaned
+      }
+    }
+  }
+  return undefined
+}
+
+function sanitizeStatusSummary(
+  candidate: string | null | undefined,
+  botId: string,
+  displayName: string
+): string | undefined {
+  const cleaned = sanitizeEventSummary(candidate, MAX_EVENT_SUMMARY_LEN)
+  if (!cleaned) return undefined
+  const lowered = cleaned.toLowerCase()
+  if (
+    GENERIC_STATUS_TITLES.has(lowered) ||
+    lowered === botId.toLowerCase() ||
+    lowered === displayName.toLowerCase()
+  ) {
+    return undefined
+  }
+  return cleaned
+}
 
 let clockFn: () => number = () => Date.now()
 let cachedAuthToken: string | null = null
@@ -96,6 +225,9 @@ export function sanitizeIdentifier(
   return cleaned.length > maxLength ? cleaned.slice(0, maxLength) : cleaned
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SESSION_ID_PREFIX_RE = /^orca_session_id\s*:\s*/i
+
 export function sanitizeSessionId(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
@@ -103,10 +235,12 @@ export function sanitizeSessionId(raw: string | null | undefined): string | null
   if (trimmed.toLowerCase() === 'default') return null
   if (hasUnsafeControlOrBidi(trimmed)) return null
   if (/[/\\\s]/.test(trimmed)) return null
-  return trimmed
+  const stripped = SESSION_ID_PREFIX_RE.test(trimmed)
+    ? trimmed.replace(SESSION_ID_PREFIX_RE, '').trim()
+    : trimmed
+  if (!stripped || stripped.toLowerCase() === 'default') return null
+  return UUID_RE.test(stripped) ? stripped.toLowerCase() : stripped
 }
-
-const SESSION_ID_PREFIX_RE = /^orca_session_id\s*:\s*/i
 
 /**
  * Compares session handles case-insensitively and tolerates an `orca_session_id:` prefix on
@@ -402,8 +536,13 @@ interface SessionTurnRecord {
   turnId: string
   seq: number
   sawActive: boolean
+  enqueuedActive: boolean
   emittedActive: boolean
   lastState: AgentEventState
+  lastActivity: BotActivityKind | null
+  lastAskingSummary: string | null
+  lastTaskTitle: string | null
+  permissionOnly: boolean
   provisional: boolean
   terminalId: string | null
   parentSessionId: string | null
@@ -608,14 +747,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   const workspaceBotMap = new Map<string, WorkspaceBotIdentity>()
+  const workspaceAliasMap = new Map<string, string>()
+  const workspaceStatusMap = new Map<string, { state: string; lastActivityAt: number | null }>()
   const terminalInfoMap = new Map<string, TerminalBotEntry>()
   const terminalSessionIdMap = new Map<string, string>()
   const botDisplayNames = new Map<string, string>()
   const sessionTurns = new Map<string, SessionTurnRecord>()
   const deletedSessionTombstones = new Map<string, number>()
   const lastEngagedAt = new Map<string, number>()
+  const messageSenderMap = new BoundedTtlMap<string>(INTERACTION_REF_MAX_ENTRIES, INTERACTION_REF_TTL_MS)
+  const coordinatorMap = new BoundedTtlMap<string>(INTERACTION_REF_MAX_ENTRIES, INTERACTION_REF_TTL_MS)
   const turnToolCounter = new TurnToolCounter(undefined, MAX_SESSION_TURNS)
   const interactionDeduper = new InteractionDeduper()
+
+  activeDisposables.push({
+    dispose() {
+      messageSenderMap.clear()
+      coordinatorMap.clear()
+      workspaceAliasMap.clear()
+      workspaceStatusMap.clear()
+    }
+  })
   const activatedAt = currentTimeMs()
   let workspaceMapLoaded = false
   let lastWorkspaceMissRefreshAt = 0
@@ -698,6 +850,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     botId: string
     sessionId: string
     state: AgentEventState
+    activity?: BotActivityKind | null
+    askingSummary?: string | null
+    taskTitle?: string | null
+    permissionOnly?: boolean
     nowMs: number
     provisional: boolean
     terminalId?: string | null
@@ -712,6 +868,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       existing.lastState = params.state
       existing.sawActive = true
       existing.updatedAt = params.nowMs
+      if (params.activity !== undefined && params.activity !== null) {
+        existing.lastActivity = params.activity
+      }
+      if (params.askingSummary) {
+        existing.lastAskingSummary = params.askingSummary
+      } else if (params.activity && params.activity !== 'asking' && params.state === 'working') {
+        existing.lastAskingSummary = null
+      }
+      if (params.taskTitle) {
+        existing.lastTaskTitle = params.taskTitle
+      }
+      if (params.permissionOnly === false) {
+        existing.permissionOnly = false
+      }
       if (params.terminalId) existing.terminalId = params.terminalId
       if (params.parentSessionId && params.parentSessionId !== params.sessionId) {
         existing.parentSessionId = params.parentSessionId
@@ -725,8 +895,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       turnId: generateId('turn'),
       seq: 0,
       sawActive: true,
+      enqueuedActive: false,
       emittedActive: false,
       lastState: params.state,
+      lastActivity: params.activity ?? null,
+      lastAskingSummary: params.askingSummary ?? null,
+      lastTaskTitle: params.taskTitle ?? null,
+      permissionOnly: params.permissionOnly ?? false,
       provisional: params.provisional,
       terminalId: params.terminalId ?? null,
       parentSessionId:
@@ -752,6 +927,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     outcome?: EventOutcome
     toolCount?: number
     bigTask?: boolean
+    summary?: string | null
     attachConnectionId: boolean
   }): StageEventV2 {
     const body: StageEventV2 = {
@@ -783,10 +959,43 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       body.tool_count = params.toolCount
     }
     if (typeof params.bigTask === 'boolean') body.big_task = params.bigTask
+    const cleanSummary =
+      typeof params.summary === 'string'
+        ? sanitizeEventSummary(params.summary, MAX_EVENT_SUMMARY_LEN)
+        : undefined
+    if (cleanSummary) body.summary = cleanSummary
     if (params.attachConnectionId && orcaConnectionId) {
       body.connection_id = orcaConnectionId
     }
     return body
+  }
+
+  function recordWorkspaceAlias(
+    workspaceId: string | null | undefined,
+    workspaceListId: string | null | undefined
+  ): void {
+    if (!workspaceId || !workspaceListId || workspaceId === workspaceListId) return
+    if (workspaceAliasMap.has(workspaceId)) {
+      workspaceAliasMap.delete(workspaceId)
+    } else if (workspaceAliasMap.size >= MAX_WORKSPACE_ALIASES) {
+      const oldest = workspaceAliasMap.keys().next().value
+      if (oldest !== undefined) workspaceAliasMap.delete(oldest)
+    }
+    workspaceAliasMap.set(workspaceId, workspaceListId)
+  }
+
+  function resolveWorkspaceIdentityFromCache(
+    workspaceId: string | null | undefined
+  ): { canonicalId: string; identity: WorkspaceBotIdentity } | null {
+    if (!workspaceId) return null
+    const direct = workspaceBotMap.get(workspaceId)
+    if (direct) return { canonicalId: workspaceId, identity: direct }
+    const aliased = workspaceAliasMap.get(workspaceId)
+    if (aliased) {
+      const mapped = workspaceBotMap.get(aliased)
+      if (mapped) return { canonicalId: aliased, identity: mapped }
+    }
+    return null
   }
 
   function recordTerminalBot(
@@ -820,13 +1029,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function resolveBotForHookEvent(input: {
     workspaceId?: string | null
+    workspaceListId?: string | null
     terminalId?: string | null
   }): WorkspaceBotIdentity | null {
-    if (input.workspaceId) {
-      const wsIdentity = workspaceBotMap.get(input.workspaceId)
-      if (wsIdentity) {
-        recordTerminalBot(input.terminalId, input.workspaceId, wsIdentity)
-        return wsIdentity
+    const candidates = [input.workspaceListId, input.workspaceId].filter(
+      (id): id is string => typeof id === 'string' && id.length > 0
+    )
+    for (const candidate of candidates) {
+      const resolved = resolveWorkspaceIdentityFromCache(candidate)
+      if (resolved) {
+        recordTerminalBot(input.terminalId, resolved.canonicalId, resolved.identity)
+        return resolved.identity
       }
     }
     if (input.terminalId) {
@@ -840,6 +1053,70 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     return null
+  }
+
+  function resolveRecipientBot(rawTarget: string): string | null {
+    const trimmed = rawTarget.trim()
+    if (!trimmed) return null
+    const byWs = resolveWorkspaceIdentityFromCache(trimmed)
+    if (byWs) return byWs.identity.botId
+    const sanitized = sanitizeBotToken(trimmed)
+    if (sanitized && botDisplayNames.has(sanitized)) return sanitized
+    const lowered = trimmed.toLowerCase()
+    for (const [botId, displayName] of botDisplayNames.entries()) {
+      if (displayName.toLowerCase() === lowered) return botId
+    }
+    return null
+  }
+
+  function buildInteractionResolvers(nowMs: number): InteractionResolvers {
+    return {
+      resolveRecipient: resolveRecipientBot,
+      resolveSessionBot: resolveBotForSessionId,
+      resolveMessageSender: (messageId) => messageSenderMap.get(messageId, nowMs),
+      resolveCoordinator: ({ dispatchId, taskId, fromSession }) => {
+        if (dispatchId) {
+          const byDispatch = coordinatorMap.get(`dispatch:${dispatchId}`, nowMs)
+          if (byDispatch) return byDispatch
+        }
+        if (taskId) {
+          const byTask = coordinatorMap.get(`task:${taskId}`, nowMs)
+          if (byTask) return byTask
+        }
+        if (fromSession) {
+          const norm = normalizeSessionIdForCompare(fromSession)
+          if (norm) {
+            const bySession = coordinatorMap.get(`session:${norm}`, nowMs)
+            if (bySession) return bySession
+          }
+        }
+        return null
+      },
+      resolveWorkerTarget: ({ worktree }) => {
+        if (!worktree || worktree === 'current') return null
+        const direct = resolveRecipientBot(worktree)
+        if (direct) return direct
+        const base = worktree.split(/[\\/]/).filter(Boolean).pop()
+        return base ? resolveRecipientBot(base) : null
+      }
+    }
+  }
+
+  function recordCoordinatorRefs(
+    coordinatorBot: string,
+    refs: { dispatchIds: readonly string[]; taskIds: readonly string[]; workerSessionIds: readonly string[] },
+    nowMs: number
+  ): void {
+    for (const dispatchId of refs.dispatchIds) {
+      coordinatorMap.set(`dispatch:${dispatchId}`, coordinatorBot, nowMs)
+    }
+    for (const taskId of refs.taskIds) {
+      coordinatorMap.set(`task:${taskId}`, coordinatorBot, nowMs)
+    }
+    for (const workerSessionId of refs.workerSessionIds) {
+      const norm = normalizeSessionIdForCompare(workerSessionId)
+      if (norm) coordinatorMap.set(`session:${norm}`, coordinatorBot, nowMs)
+    }
   }
 
   /**
@@ -856,7 +1133,233 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return null
   }
 
+  function getWorkspaceIdsForCanonical(canonicalWsId: string | null | undefined): string[] {
+    if (!canonicalWsId) return []
+    const ids = new Set<string>([canonicalWsId])
+    for (const [aliasId, targetId] of workspaceAliasMap.entries()) {
+      if (targetId === canonicalWsId) ids.add(aliasId)
+    }
+    return Array.from(ids)
+  }
+
+  function getActiveExplicitTurnsForBot(botId: string, excludeSessionId?: string | null): SessionTurnRecord[] {
+    const out: SessionTurnRecord[] = []
+    for (const rec of sessionTurns.values()) {
+      if (rec.botId !== botId || rec.provisional) continue
+      if (rec.lastState === 'done' || rec.lastState === 'failed' || rec.lastState === 'idle') continue
+      if (excludeSessionId && rec.sessionId === excludeSessionId) continue
+      out.push(rec)
+    }
+    return out
+  }
+
+  function getSingleActiveExplicitTurn(botId: string): SessionTurnRecord | null {
+    const active = getActiveExplicitTurnsForBot(botId)
+    return active.length === 1 ? active[0] : null
+  }
+
+  function isSingleExplicitForBot(
+    botId: string,
+    explicitSessionId: string,
+    extraActiveExplicitIds?: ReadonlySet<string> | null
+  ): boolean {
+    if (getActiveExplicitTurnsForBot(botId, explicitSessionId).length > 0) return false
+    if (extraActiveExplicitIds) {
+      for (const id of extraActiveExplicitIds) {
+        if (id !== explicitSessionId) return false
+      }
+    }
+    return true
+  }
+
+  function promoteTerminalProvisionalTurns(params: {
+    botId: string
+    displayName: string
+    explicitSessionId: string
+    terminalId?: string | null
+    terminalHandle?: string | null
+    paneKey?: string | null
+    workspaceId?: string | null
+    nowMs: number
+    transferToolsToState?: AgentEventState | null
+    parentSessionId?: string | null
+    taskTitle?: string | null
+    allowOrphanTerminalCleanup?: boolean
+    activeExplicitIdsInWs?: ReadonlySet<string> | null
+    activeTerminalIdsInWs?: ReadonlySet<string> | null
+  }): {
+    migrated: boolean
+    state: AgentEventState | null
+    activity: BotActivityKind | null
+    summary: string | null
+  } {
+    const { botId, displayName, explicitSessionId, nowMs } = params
+    if (params.terminalId) {
+      terminalSessionIdMap.set(params.terminalId, explicitSessionId)
+    }
+
+    const candidateIds = new Set<string>()
+    const addCandidate = (id: string | null | undefined) => {
+      if (id && id !== explicitSessionId) candidateIds.add(id)
+    }
+    addCandidate(buildSessionIdForEvent({ terminalHandle: params.terminalHandle, terminalId: params.terminalId }))
+    addCandidate(sanitizeSessionId(params.terminalId))
+    addCandidate(buildSessionIdForEvent({ paneKey: params.paneKey }))
+    for (const wsVariant of getWorkspaceIdsForCanonical(params.workspaceId)) {
+      addCandidate(buildSessionIdForEvent({ workspaceId: wsVariant }))
+    }
+
+    const singleExplicit = isSingleExplicitForBot(botId, explicitSessionId, params.activeExplicitIdsInWs)
+    const terminalIdsBoundToOtherExplicit = new Set<string>()
+    for (const rec of getActiveExplicitTurnsForBot(botId, explicitSessionId)) {
+      if (rec.terminalId) terminalIdsBoundToOtherExplicit.add(rec.terminalId)
+    }
+
+    const matched: SessionTurnRecord[] = []
+    let totalProvCount = 0
+    for (const [provKey, provTurn] of Array.from(sessionTurns.entries())) {
+      if (provTurn.botId !== botId || !provTurn.provisional) continue
+      if (provTurn.sessionId === explicitSessionId) continue
+      const matchesTerminal = Boolean(params.terminalId && provTurn.terminalId === params.terminalId)
+      const matchesCandidate = candidateIds.has(provTurn.sessionId)
+      const isBoundToOtherExplicit = Boolean(
+        provTurn.terminalId && terminalIdsBoundToOtherExplicit.has(provTurn.terminalId)
+      )
+      const matchesSingleExplicitWsOrPane =
+        singleExplicit &&
+        !isBoundToOtherExplicit &&
+        (provTurn.sessionId.startsWith('ws:') || (!provTurn.terminalId && provTurn.sessionId.startsWith('pane:')))
+      const matchesSingleExplicitMissingTerminal =
+        singleExplicit &&
+        !params.terminalId &&
+        !isBoundToOtherExplicit
+      const matchesOrphanSyncTerminal =
+        Boolean(params.allowOrphanTerminalCleanup) &&
+        singleExplicit &&
+        !isBoundToOtherExplicit &&
+        (!provTurn.terminalId || !params.activeTerminalIdsInWs?.has(provTurn.terminalId))
+      if (
+        !matchesTerminal &&
+        !matchesCandidate &&
+        !matchesSingleExplicitWsOrPane &&
+        !matchesSingleExplicitMissingTerminal &&
+        !matchesOrphanSyncTerminal
+      ) {
+        continue
+      }
+
+      matched.push(provTurn)
+      totalProvCount += turnToolCounter.reset(counterKey(botId, provTurn.sessionId, provTurn.turnId))
+      sessionTurns.delete(provKey)
+      deletedSessionTombstones.set(provKey, nowMs)
+      if (provTurn.emittedActive || provTurn.enqueuedActive) {
+        const closeBody = buildV2Event({
+          botId,
+          displayName,
+          state: 'idle',
+          occurredAtMs: nowMs,
+          sessionId: provTurn.sessionId,
+          turnId: provTurn.turnId,
+          seq: (provTurn.seq += 1),
+          attachConnectionId: false
+        })
+        enqueueBoundedDelivery('terminal', null, isDisposed, async () => {
+          await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body: closeBody })
+        })
+      }
+    }
+
+    if (matched.length === 0) {
+      return { migrated: false, state: null, activity: null, summary: null }
+    }
+
+    const canTransfer =
+      params.transferToolsToState === 'working' ||
+      params.transferToolsToState === 'waiting' ||
+      params.transferToolsToState === 'blocked' ||
+      params.transferToolsToState === 'asking'
+    if (!canTransfer || !params.transferToolsToState) {
+      return { migrated: false, state: null, activity: null, summary: null }
+    }
+
+    const sortedByRecency = [...matched].sort((a, b) => b.updatedAt - a.updatedAt)
+    const bestAsking = sortedByRecency.find(
+      (turn) => turn.lastState === 'asking' || turn.lastActivity === 'asking'
+    )
+    const bestWaiting = sortedByRecency.find(
+      (turn) => turn.lastState === 'waiting' || turn.lastState === 'blocked'
+    )
+    const bestActivity = sortedByRecency.find((turn) => turn.lastActivity !== null)
+    const bestParent = sortedByRecency.find((turn) => turn.parentSessionId !== null)
+
+    const migratedState: AgentEventState = bestAsking
+      ? 'asking'
+      : bestWaiting && params.transferToolsToState === 'working'
+        ? bestWaiting.lastState
+        : params.transferToolsToState
+    const migratedActivity: BotActivityKind | null =
+      migratedState === 'asking'
+        ? 'asking'
+        : params.transferToolsToState === 'working'
+          ? (bestActivity?.lastActivity ?? null)
+          : bestActivity?.lastActivity && bestActivity.lastActivity !== 'asking'
+            ? bestActivity.lastActivity
+            : null
+    const migratedSummary: string | null =
+      migratedState === 'asking'
+        ? (bestAsking?.lastAskingSummary ?? params.taskTitle ?? null)
+        : (params.taskTitle ?? null)
+
+    const nextTurn = ensureActiveTurn({
+      botId,
+      sessionId: explicitSessionId,
+      state: migratedState,
+      activity: migratedActivity,
+      askingSummary: migratedState === 'asking' ? migratedSummary : null,
+      taskTitle: params.taskTitle ?? null,
+      permissionOnly: false,
+      nowMs,
+      provisional: false,
+      terminalId: params.terminalId,
+      parentSessionId: params.parentSessionId ?? bestParent?.parentSessionId ?? null
+    })
+    const nextCounterKey = counterKey(botId, nextTurn.sessionId, nextTurn.turnId)
+    for (let i = 0; i < totalProvCount; i += 1) {
+      turnToolCounter.increment(nextCounterKey)
+    }
+    const totalCount = turnToolCounter.get(nextCounterKey)
+    const reemitBody = buildV2Event({
+      botId,
+      displayName,
+      state: migratedState,
+      occurredAtMs: nowMs,
+      sessionId: explicitSessionId,
+      turnId: nextTurn.turnId,
+      seq: (nextTurn.seq += 1),
+      activity: migratedActivity ?? undefined,
+      parentSessionId: nextTurn.parentSessionId ?? params.parentSessionId,
+      toolCount: totalCount > 0 ? totalCount : undefined,
+      summary: migratedSummary,
+      attachConnectionId: true
+    })
+    nextTurn.enqueuedActive = true
+    const priority: DeliveryPriority = migratedState === 'working' ? 'normal' : 'asking'
+    enqueueBoundedDelivery(priority, reemitBody.connection_id ?? null, isDisposed, async () => {
+      const res = await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body: reemitBody })
+      if (res.ok && !disposed) {
+        nextTurn.emittedActive = true
+      }
+    })
+    return {
+      migrated: true,
+      state: migratedState,
+      activity: migratedActivity,
+      summary: migratedSummary
+    }
+  }
+
   function resolveHookSessionId(input: {
+    botId?: string | null
     agentSessionId?: string | null
     sessionId?: string | null
     terminalHandle?: string | null
@@ -864,10 +1367,41 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     workspaceId?: string | null
   }): string | null {
     const explicit = sanitizeSessionId(input.agentSessionId) ?? sanitizeSessionId(input.sessionId)
-    if (explicit) return explicit
+    if (explicit) {
+      if (input.terminalId) {
+        terminalSessionIdMap.set(input.terminalId, explicit)
+      }
+      return explicit
+    }
     if (input.terminalId) {
       const mapped = terminalSessionIdMap.get(input.terminalId)
       if (mapped) return mapped
+      for (const rec of sessionTurns.values()) {
+        if (
+          (!input.botId || rec.botId === input.botId) &&
+          rec.terminalId === input.terminalId &&
+          rec.lastState !== 'done' &&
+          rec.lastState !== 'failed' &&
+          rec.lastState !== 'idle'
+        ) {
+          return rec.sessionId
+        }
+      }
+    }
+    // When a bot has exactly one active explicit session, attach terminal-less hooks (and hooks
+    // whose terminalId arrives while the explicit session lacked one) directly to it instead of
+    // splitting out a duplicate `ws:<workspaceId>` or orphan terminal session.
+    if (input.botId) {
+      const singleExplicit = getSingleActiveExplicitTurn(input.botId)
+      if (singleExplicit) {
+        if (!input.terminalId || !singleExplicit.terminalId || singleExplicit.terminalId === input.terminalId) {
+          if (input.terminalId) {
+            terminalSessionIdMap.set(input.terminalId, singleExplicit.sessionId)
+            singleExplicit.terminalId = input.terminalId
+          }
+          return singleExplicit.sessionId
+        }
+      }
     }
     return buildSessionIdForEvent({
       terminalHandle: input.terminalHandle,
@@ -1042,24 +1576,37 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function refreshWorkspaceMap(): Promise<void> {
     try {
-      const res = await orca.host.call('workspace.list')
+      const res = await (async () => {
+        try {
+          return await orca.host.call('workspace.list', { includeStatus: true })
+        } catch {
+          return await orca.host.call('workspace.list')
+        }
+      })()
       workspaceBotMap.clear()
+      workspaceStatusMap.clear()
       for (const ws of res.workspaces) {
         const identity = extractBotFromWorkspace(ws)
         if (identity) {
           workspaceBotMap.set(ws.id, identity)
           botDisplayNames.set(identity.botId, identity.displayName)
+          if (ws.status && typeof ws.status.state === 'string') {
+            workspaceStatusMap.set(ws.id, {
+              state: ws.status.state,
+              lastActivityAt: typeof ws.status.lastActivityAt === 'number' ? ws.status.lastActivityAt : null
+            })
+          }
         }
       }
       const nowMs = currentTimeMs()
       for (const [termId, entry] of terminalInfoMap.entries()) {
-        const wsIdentity = workspaceBotMap.get(entry.workspaceId)
-        if (!wsIdentity || nowMs - entry.updatedAt > TERMINAL_INFO_TTL_MS) {
+        const resolved = resolveWorkspaceIdentityFromCache(entry.workspaceId)
+        if (!resolved || nowMs - entry.updatedAt > TERMINAL_INFO_TTL_MS) {
           terminalInfoMap.delete(termId)
           terminalSessionIdMap.delete(termId)
         } else {
-          entry.botId = wsIdentity.botId
-          entry.displayName = wsIdentity.displayName
+          entry.botId = resolved.identity.botId
+          entry.displayName = resolved.identity.displayName
         }
       }
       pruneTerminalInfoMap(nowMs)
@@ -1076,14 +1623,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!workspaceMapLoaded) {
       await refreshWorkspaceMap()
     }
-    const mapped = workspaceBotMap.get(workspaceId)
-    if (mapped) return mapped
+    const cached = resolveWorkspaceIdentityFromCache(workspaceId)
+    if (cached) return cached.identity
     const nowMs = currentTimeMs()
     if (nowMs - lastWorkspaceMissRefreshAt >= WORKSPACE_MISS_THROTTLE_MS) {
       lastWorkspaceMissRefreshAt = nowMs
       await refreshWorkspaceMap()
     }
-    return workspaceBotMap.get(workspaceId) ?? null
+    return resolveWorkspaceIdentityFromCache(workspaceId)?.identity ?? null
   }
 
   function emitInteractionBounded(interaction: DetectedInteraction): void {
@@ -1122,10 +1669,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     parentSessionId: string | null
   ): void {
-    const sessionId = resolveHookSessionId(input)
+    const sessionId = resolveHookSessionId({
+      botId: identity.botId,
+      ...input
+    })
+    const existingTurn = sessionId ? sessionTurns.get(turnMapKey(identity.botId, sessionId)) : undefined
     const hasExplicitSession = Boolean(
-      sanitizeSessionId(input.agentSessionId) ??
-        sanitizeSessionId(input.sessionId) ??
+      (existingTurn && !existingTurn.provisional) ||
+        sanitizeSessionId(input.agentSessionId) ||
+        sanitizeSessionId(input.sessionId) ||
         (input.terminalId ? terminalSessionIdMap.get(input.terminalId) : null)
     )
     const turn = sessionId
@@ -1133,6 +1685,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           botId: identity.botId,
           sessionId,
           state: 'working',
+          activity: 'compacting',
+          permissionOnly: false,
           nowMs,
           provisional: !hasExplicitSession,
           terminalId: input.terminalId,
@@ -1154,6 +1708,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       toolCount,
       attachConnectionId: true
     })
+    if (turn) turn.enqueuedActive = true
     enqueueBoundedDelivery('normal', body.connection_id ?? null, isDisposed, async () => {
       const res = await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body })
       if (res.ok && turn && !disposed) {
@@ -1183,12 +1738,35 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await reconcileInFlight
   }
 
+  function closePermissionOnlyTurns(wsId: string, botId: string, displayName: string, nowMs: number): void {
+    const permSessionId = buildSessionIdForEvent({ workspaceId: wsId })
+    if (!permSessionId) return
+    const key = turnMapKey(botId, permSessionId)
+    const existing = sessionTurns.get(key)
+    if (!existing?.permissionOnly) return
+    sessionTurns.delete(key)
+    deletedSessionTombstones.set(key, nowMs)
+    if (existing.emittedActive || existing.enqueuedActive) {
+      const closeBody = buildV2Event({
+        botId,
+        displayName,
+        state: 'idle',
+        occurredAtMs: nowMs,
+        sessionId: existing.sessionId,
+        turnId: existing.turnId,
+        seq: (existing.seq += 1),
+        attachConnectionId: true
+      })
+      enqueueBoundedDelivery('terminal', closeBody.connection_id ?? null, isDisposed, async () => {
+        await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body: closeBody })
+      })
+    }
+  }
+
   /** Legacy `type: "sync"` member reconcile — per-session (no aggregation), no `v: 2`, no `connection_id`, no `message`. */
   async function runReconcileAllBotsOnce(): Promise<void> {
     if (disposed) return
-    if (!workspaceMapLoaded) {
-      await refreshWorkspaceMap()
-    }
+    await refreshWorkspaceMap()
     if (disposed) return
 
     const syncEntries: Array<{
@@ -1202,43 +1780,82 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const startedAt = currentTimeMs()
     for (const [wsId, identity] of workspaceBotMap.entries()) {
       if (disposed) return
+      const wsStatus = workspaceStatusMap.get(wsId)
+      const isPermission = wsStatus?.state === 'permission'
+      let targetPermissionTurn: SessionTurnRecord | null = null
       try {
         const res = await orca.host.call('agents.list', { workspaceId: wsId })
-        for (const agent of res.agents ?? []) {
+        const activeAgents = (res.agents ?? []).filter(
+          (agent) => agent.state === 'working' || agent.state === 'waiting' || agent.state === 'blocked'
+        )
+        const activeExplicitIdsInWs = new Set<string>()
+        const activeTerminalIdsInWs = new Set<string>()
+        for (const agent of activeAgents) {
+          if (agent.terminalId) activeTerminalIdsInWs.add(agent.terminalId)
+          const agentSessionId = extractOptionalStringField(agent, ['agentSessionId', 'agent_session_id'])
+          const explicit = sanitizeSessionId(agentSessionId) ?? sanitizeSessionId(agent.sessionId)
+          if (explicit) activeExplicitIdsInWs.add(explicit)
+        }
+
+        for (const agent of activeAgents) {
           if (agent.terminalId) {
             recordTerminalBot(agent.terminalId, wsId, identity)
-          }
-          if (agent.state !== 'working' && agent.state !== 'waiting' && agent.state !== 'blocked') {
-            continue
           }
           const agentSessionId = extractOptionalStringField(agent, ['agentSessionId', 'agent_session_id'])
           const terminalHandle = extractOptionalStringField(agent, ['terminalHandle', 'terminal_handle'])
           const explicitSessionId = sanitizeSessionId(agentSessionId) ?? sanitizeSessionId(agent.sessionId)
-          const sessionId = buildSessionIdForEvent({
+          const taskTitle = sanitizeStatusSummary(agent.task?.title, identity.botId, identity.displayName) ?? null
+          if (explicitSessionId) {
+            promoteTerminalProvisionalTurns({
+              botId: identity.botId,
+              displayName: identity.displayName,
+              explicitSessionId,
+              terminalId: agent.terminalId,
+              terminalHandle,
+              workspaceId: wsId,
+              nowMs: startedAt,
+              transferToolsToState: agent.state,
+              taskTitle,
+              allowOrphanTerminalCleanup: true,
+              activeExplicitIdsInWs,
+              activeTerminalIdsInWs
+            })
+          }
+          const sessionId = resolveHookSessionId({
+            botId: identity.botId,
             agentSessionId,
             sessionId: agent.sessionId,
             terminalHandle,
             terminalId: agent.terminalId,
             workspaceId: wsId
           })
-          if (agent.terminalId && explicitSessionId) {
-            terminalSessionIdMap.set(agent.terminalId, explicitSessionId)
-          }
           if (sessionId) {
             const tombAt = deletedSessionTombstones.get(turnMapKey(identity.botId, sessionId))
             if (tombAt !== undefined && tombAt >= startedAt) {
               continue
             }
-            const existing = sessionTurns.get(turnMapKey(identity.botId, sessionId))
+            let existing = sessionTurns.get(turnMapKey(identity.botId, sessionId))
             if (!existing) {
-              ensureActiveTurn({
+              existing = ensureActiveTurn({
                 botId: identity.botId,
                 sessionId,
                 state: agent.state,
+                taskTitle,
+                permissionOnly: false,
                 nowMs: agent.stateStartedAt || startedAt,
                 provisional: !explicitSessionId,
                 terminalId: agent.terminalId
               })
+            } else {
+              if (agent.terminalId) existing.terminalId = agent.terminalId
+              if (taskTitle) existing.lastTaskTitle = taskTitle
+            }
+            if (
+              !targetPermissionTurn ||
+              agent.state === 'waiting' ||
+              agent.state === 'blocked'
+            ) {
+              targetPermissionTurn = existing
             }
           }
           const entry: (typeof syncEntries)[number] = {
@@ -1252,6 +1869,86 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       } catch {
         // Ignore transient host errors without clearing known active sessions.
+      }
+
+      if (isPermission) {
+        if (!targetPermissionTurn) {
+          for (const rec of sessionTurns.values()) {
+            if (
+              rec.botId === identity.botId &&
+              rec.lastState !== 'done' &&
+              rec.lastState !== 'failed' &&
+              rec.lastState !== 'idle'
+            ) {
+              targetPermissionTurn = rec
+              if (rec.lastState === 'asking' || rec.lastState === 'waiting' || rec.lastState === 'blocked') {
+                break
+              }
+            }
+          }
+        }
+        if (targetPermissionTurn) {
+          if (targetPermissionTurn.lastState !== 'asking' || targetPermissionTurn.lastActivity !== 'asking') {
+            targetPermissionTurn.lastState = 'asking'
+            targetPermissionTurn.lastActivity = 'asking'
+            targetPermissionTurn.updatedAt = wsStatus?.lastActivityAt ?? startedAt
+            targetPermissionTurn.enqueuedActive = true
+            const askBody = buildV2Event({
+              botId: identity.botId,
+              displayName: identity.displayName,
+              state: 'asking',
+              occurredAtMs: wsStatus?.lastActivityAt ?? startedAt,
+              sessionId: targetPermissionTurn.sessionId,
+              turnId: targetPermissionTurn.turnId,
+              seq: (targetPermissionTurn.seq += 1),
+              activity: 'asking',
+              parentSessionId: targetPermissionTurn.parentSessionId,
+              summary: targetPermissionTurn.lastAskingSummary ?? targetPermissionTurn.lastTaskTitle,
+              attachConnectionId: true
+            })
+            enqueueBoundedDelivery('asking', askBody.connection_id ?? null, isDisposed, async () => {
+              const res = await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body: askBody })
+              if (res.ok && targetPermissionTurn && !disposed) {
+                targetPermissionTurn.emittedActive = true
+              }
+            })
+          }
+        } else {
+          const permSessionId = buildSessionIdForEvent({ workspaceId: wsId })
+          if (permSessionId) {
+            const permTurn = ensureActiveTurn({
+              botId: identity.botId,
+              sessionId: permSessionId,
+              state: 'asking',
+              activity: 'asking',
+              permissionOnly: true,
+              nowMs: wsStatus?.lastActivityAt ?? startedAt,
+              provisional: true
+            })
+            if (!permTurn.enqueuedActive) {
+              permTurn.enqueuedActive = true
+              const askBody = buildV2Event({
+                botId: identity.botId,
+                displayName: identity.displayName,
+                state: 'asking',
+                occurredAtMs: wsStatus?.lastActivityAt ?? startedAt,
+                sessionId: permSessionId,
+                turnId: permTurn.turnId,
+                seq: (permTurn.seq += 1),
+                activity: 'asking',
+                attachConnectionId: true
+              })
+              enqueueBoundedDelivery('asking', askBody.connection_id ?? null, isDisposed, async () => {
+                const res = await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body: askBody })
+                if (res.ok && !disposed) {
+                  permTurn.emittedActive = true
+                }
+              })
+            }
+          }
+        }
+      } else {
+        closePermissionOnlyTurns(wsId, identity.botId, identity.displayName, startedAt)
       }
     }
 
@@ -1369,15 +2066,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeDisposables.push(subWorkspace)
 
   activeDisposables.push(
-    orca.events.on('workspace.created', async () => {
+    orca.events.on('workspace.created', async (payload) => {
       if (disposed) return
+      recordWorkspaceAlias(payload.workspaceId, payload.workspaceListId)
       await refreshWorkspaceMap()
     })
   )
 
   activeDisposables.push(
-    orca.events.on('workspace.removed', async () => {
+    orca.events.on('workspace.removed', async (payload) => {
       if (disposed) return
+      const canonical = payload.workspaceListId ?? workspaceAliasMap.get(payload.workspaceId) ?? payload.workspaceId
+      const existingIdentity = resolveWorkspaceIdentityFromCache(canonical)?.identity
+      if (existingIdentity) {
+        closePermissionOnlyTurns(canonical, existingIdentity.botId, existingIdentity.displayName, currentTimeMs())
+      }
+      workspaceAliasMap.delete(payload.workspaceId)
       await refreshWorkspaceMap()
     })
   )
@@ -1385,82 +2089,67 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Real session lifecycle forwarding (v2, zero cross-session aggregation).
   const subAgent = orca.events.on('agent.status.changed', async (payload) => {
     if (disposed) return
+    recordWorkspaceAlias(payload.workspaceId, payload.workspaceListId)
     const wsId = payload.workspaceListId ?? payload.workspaceId ?? null
     const identity = await resolveIdentityForWorkspaceId(wsId)
     if (disposed || !identity) return
-    recordTerminalBot(payload.terminalId, wsId, identity)
+    const canonicalWsId = resolveWorkspaceIdentityFromCache(wsId)?.canonicalId ?? wsId
+    recordTerminalBot(payload.terminalId, canonicalWsId, identity)
 
     const botId = identity.botId
     const displayName = identity.displayName
     const agentSessionId = extractOptionalStringField(payload, ['agentSessionId', 'agent_session_id'])
     const terminalHandle = extractOptionalStringField(payload, ['terminalHandle', 'terminal_handle'])
     const explicitSessionId = sanitizeSessionId(agentSessionId) ?? sanitizeSessionId(payload.sessionId)
-    const sessionId = buildSessionIdForEvent({
-      agentSessionId,
-      sessionId: payload.sessionId,
-      terminalHandle,
-      terminalId: payload.terminalId,
-      paneKey: payload.paneKey,
-      workspaceId: wsId
-    })
+    const cleanTitle = sanitizeStatusSummary(payload.title, botId, displayName) ?? null
+    const singleActiveBefore = !explicitSessionId ? getSingleActiveExplicitTurn(botId) : null
+    const mappedTerminalSession =
+      !explicitSessionId && payload.terminalId ? terminalSessionIdMap.get(payload.terminalId) ?? null : null
+    const matchedSingleExplicitId =
+      singleActiveBefore &&
+      (!payload.terminalId ||
+        !singleActiveBefore.terminalId ||
+        singleActiveBefore.terminalId === payload.terminalId)
+        ? singleActiveBefore.sessionId
+        : null
+    const sessionId =
+      explicitSessionId ??
+      mappedTerminalSession ??
+      matchedSingleExplicitId ??
+      buildSessionIdForEvent({
+        agentSessionId,
+        sessionId: payload.sessionId,
+        terminalHandle,
+        terminalId: payload.terminalId,
+        paneKey: payload.paneKey,
+        workspaceId: canonicalWsId
+      })
+    if (!explicitSessionId && payload.terminalId && matchedSingleExplicitId) {
+      terminalSessionIdMap.set(payload.terminalId, matchedSingleExplicitId)
+    }
     const parentSessionId = extractTrustedParentSessionId(payload, sessionId)
     const wallNow = currentTimeMs()
     const eventNow = toEpochMs(payload.receivedAt || wallNow)
 
-    // If a terminal previously ran a provisional terminal-ID turn and now reports a real sessionId
-    // (or agentSessionId), transfer tool counts and close the non-asking provisional entry cleanly.
-    if (payload.terminalId && explicitSessionId && sessionId) {
-      const provisionalCandidates = new Set<string>()
-      const handleCandidate = buildSessionIdForEvent({ terminalHandle, terminalId: payload.terminalId })
-      if (handleCandidate && handleCandidate !== explicitSessionId) provisionalCandidates.add(handleCandidate)
-      const termCandidate = sanitizeSessionId(payload.terminalId)
-      if (termCandidate && termCandidate !== explicitSessionId) provisionalCandidates.add(termCandidate)
-      const prevMapped = terminalSessionIdMap.get(payload.terminalId)
-      terminalSessionIdMap.set(payload.terminalId, explicitSessionId)
-      if (prevMapped !== explicitSessionId) {
-        for (const provisionalId of provisionalCandidates) {
-          const provKey = turnMapKey(botId, provisionalId)
-          const provTurn = sessionTurns.get(provKey)
-          if (provTurn?.provisional) {
-            const provCount = turnToolCounter.reset(counterKey(botId, provTurn.sessionId, provTurn.turnId))
-            sessionTurns.delete(provKey)
-            if (
-              provTurn.emittedActive &&
-              provTurn.lastState !== 'asking' &&
-              provTurn.lastState !== 'waiting' &&
-              provTurn.lastState !== 'blocked'
-            ) {
-              const closeBody = buildV2Event({
-                botId,
-                displayName,
-                state: 'idle',
-                occurredAtMs: eventNow,
-                sessionId: provTurn.sessionId,
-                turnId: provTurn.turnId,
-                seq: (provTurn.seq += 1),
-                attachConnectionId: false
-              })
-              enqueueBoundedDelivery('terminal', null, isDisposed, async () => {
-                await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body: closeBody })
-              })
-            }
-            if (provCount > 0 && (payload.state === 'working' || payload.state === 'waiting' || payload.state === 'blocked')) {
-              const nextTurn = ensureActiveTurn({
-                botId,
-                sessionId,
-                state: payload.state,
-                nowMs: eventNow,
-                provisional: false,
-                terminalId: payload.terminalId,
-                parentSessionId
-              })
-              const nextCounterKey = counterKey(botId, nextTurn.sessionId, nextTurn.turnId)
-              for (let i = 0; i < provCount; i += 1) {
-                turnToolCounter.increment(nextCounterKey)
-              }
-            }
-          }
-        }
+    if (explicitSessionId && sessionId) {
+      const promoted = promoteTerminalProvisionalTurns({
+        botId,
+        displayName,
+        explicitSessionId,
+        terminalId: payload.terminalId,
+        terminalHandle,
+        paneKey: payload.paneKey,
+        workspaceId: canonicalWsId,
+        nowMs: eventNow,
+        transferToolsToState:
+          payload.state === 'working' || payload.state === 'waiting' || payload.state === 'blocked'
+            ? payload.state
+            : null,
+        parentSessionId,
+        taskTitle: cleanTitle
+      })
+      if (promoted.migrated) {
+        return
       }
     }
 
@@ -1468,13 +2157,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (sessionId) {
         deletedSessionTombstones.delete(turnMapKey(botId, sessionId))
       }
+      const existingTurn = sessionId ? sessionTurns.get(turnMapKey(botId, sessionId)) : undefined
+      const preserveAsking =
+        payload.state === 'working' &&
+        existingTurn !== undefined &&
+        (existingTurn.lastState === 'asking' || existingTurn.lastActivity === 'asking')
+      const stateToEmit: AgentEventState = preserveAsking ? 'asking' : payload.state
+      const activityToEmit: BotActivityKind | undefined = preserveAsking ? 'asking' : undefined
+      const summaryToEmit: string | undefined =
+        stateToEmit === 'asking'
+          ? (existingTurn?.lastAskingSummary ?? cleanTitle ?? existingTurn?.lastTaskTitle ?? undefined)
+          : stateToEmit === 'waiting' || stateToEmit === 'blocked'
+            ? (cleanTitle ?? existingTurn?.lastTaskTitle ?? undefined)
+            : undefined
+
+      const isExplicitSession =
+        Boolean(explicitSessionId) || Boolean(existingTurn && !existingTurn.provisional)
       const turn = sessionId
         ? ensureActiveTurn({
             botId,
             sessionId,
-            state: payload.state,
+            state: stateToEmit,
+            activity: activityToEmit,
+            taskTitle: cleanTitle,
+            permissionOnly: false,
             nowMs: eventNow,
-            provisional: !explicitSessionId && !payload.paneKey,
+            provisional: !isExplicitSession,
             terminalId: payload.terminalId,
             parentSessionId
           })
@@ -1483,15 +2191,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const body = buildV2Event({
         botId,
         displayName,
-        state: payload.state,
+        state: stateToEmit,
         occurredAtMs: eventNow,
         sessionId,
         turnId: turn?.turnId,
         seq,
+        activity: activityToEmit,
         parentSessionId: turn?.parentSessionId ?? parentSessionId,
+        summary: summaryToEmit,
         attachConnectionId: true
       })
-      const priority: DeliveryPriority = payload.state === 'working' ? 'normal' : 'asking'
+      if (turn) turn.enqueuedActive = true
+      const priority: DeliveryPriority = stateToEmit === 'working' ? 'normal' : 'asking'
       enqueueBoundedDelivery(priority, body.connection_id ?? null, isDisposed, async () => {
         const res = await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body })
         if (res.ok && turn && !disposed) {
@@ -1557,7 +2268,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       deletedSessionTombstones.set(key, wallNow)
       pruneSessionTurns(wallNow)
     }
+    for (const [termId, mappedSessId] of terminalSessionIdMap.entries()) {
+      if (mappedSessId === sessionId || mappedSessId === existingTurn.sessionId) {
+        terminalSessionIdMap.delete(termId)
+      }
+    }
 
+    const doneSummary =
+      stateToEmit === 'done' ? (cleanTitle ?? existingTurn.lastTaskTitle ?? undefined) : undefined
     const body = buildV2Event({
       botId,
       displayName,
@@ -1570,6 +2288,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       outcome: outcomeToEmit,
       toolCount,
       bigTask,
+      summary: doneSummary,
       attachConnectionId: true
     })
     enqueueBoundedDelivery('terminal', body.connection_id ?? null, isDisposed, async () => {
@@ -1585,8 +2304,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       queueMicrotask(() => {
         if (disposed) return
         try {
+          const rawWorkspaceListId = extractOptionalStringField(event, ['workspaceListId', 'workspace_list_id'])
+          recordWorkspaceAlias(event.workspaceId, rawWorkspaceListId)
           const identity = resolveBotForHookEvent({
             workspaceId: event.workspaceId,
+            workspaceListId: rawWorkspaceListId,
             terminalId: event.terminalId
           })
           if (!identity) return
@@ -1594,27 +2316,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const agentSessionId = extractOptionalStringField(event, ['agentSessionId', 'agent_session_id'])
           const rawSessionId = extractOptionalStringField(event, ['sessionId', 'session_id'])
           const terminalHandle = extractOptionalStringField(event, ['terminalHandle', 'terminal_handle'])
+          const canonicalWsId =
+            resolveWorkspaceIdentityFromCache(rawWorkspaceListId ?? event.workspaceId)?.canonicalId ??
+            rawWorkspaceListId ??
+            event.workspaceId
           const sessionId = resolveHookSessionId({
+            botId: identity.botId,
             agentSessionId,
             sessionId: rawSessionId,
             terminalHandle,
             terminalId: event.terminalId,
-            workspaceId: event.workspaceId
+            workspaceId: canonicalWsId
           })
           const parentSessionId = extractTrustedParentSessionId(event, sessionId)
           const classified = classifyToolActivity(event.tool, event.input)
           if (classified) {
             const state: AgentEventState = classified.activity === 'asking' ? 'asking' : 'working'
-            const provisional = !(
-              sanitizeSessionId(agentSessionId) ??
-              sanitizeSessionId(rawSessionId) ??
-              (event.terminalId ? terminalSessionIdMap.get(event.terminalId) : null)
-            )
+            const askingSummary =
+              classified.activity === 'asking'
+                ? extractAskingSummaryFromToolInput(event.tool, event.input)
+                : undefined
+            const existingTurn = sessionId ? sessionTurns.get(turnMapKey(identity.botId, sessionId)) : undefined
+            const provisional = existingTurn
+              ? existingTurn.provisional
+              : !(
+                  sanitizeSessionId(agentSessionId) ??
+                  sanitizeSessionId(rawSessionId) ??
+                  (event.terminalId ? terminalSessionIdMap.get(event.terminalId) : null)
+                )
             const turn = sessionId
               ? ensureActiveTurn({
                   botId: identity.botId,
                   sessionId,
                   state,
+                  activity: classified.activity,
+                  askingSummary: askingSummary ?? null,
+                  permissionOnly: false,
                   nowMs: wallNow,
                   provisional,
                   terminalId: event.terminalId,
@@ -1638,8 +2375,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               callId: event.callId ?? null,
               parentSessionId: turn?.parentSessionId ?? parentSessionId,
               toolCount,
+              summary: askingSummary,
               attachConnectionId: true
             })
+            if (turn) turn.enqueuedActive = true
             enqueueBoundedDelivery(state === 'asking' ? 'asking' : 'normal', body.connection_id ?? null, isDisposed, async () => {
               const res = await fetchStage('/event', { method: 'POST', allowEmptyResponse: true, body })
               if (res.ok && turn && !disposed) {
@@ -1651,7 +2390,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const interaction = detectInteractionFromTool({
             tool: event.tool,
             input: event.input,
-            senderBot: identity.botId
+            senderBot: identity.botId,
+            ...buildInteractionResolvers(wallNow)
           })
           if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
             emitInteractionBounded(interaction)
@@ -1669,17 +2409,43 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       queueMicrotask(() => {
         if (disposed) return
         try {
+          const rawWorkspaceListId = extractOptionalStringField(event, ['workspaceListId', 'workspace_list_id'])
+          recordWorkspaceAlias(event.workspaceId, rawWorkspaceListId)
           const identity = resolveBotForHookEvent({
             workspaceId: event.workspaceId,
+            workspaceListId: rawWorkspaceListId,
             terminalId: event.terminalId
           })
           if (!identity) return
           const wallNow = currentTimeMs()
-          const interaction = detectInteractionFromTool({
+          const command = extractCommandFromToolInput(event.input)
+          const cmdMeta = parseOrchestrationCommandMeta(command)
+          const outRefs = cmdMeta ? extractOrchestrationReferencesFromOutput(event.output) : null
+          if (cmdMeta && outRefs) {
+            for (const msgId of outRefs.messageIds) {
+              messageSenderMap.set(msgId, identity.botId, wallNow)
+            }
+            if (cmdMeta.subcommand === 'worker-start') {
+              recordCoordinatorRefs(identity.botId, outRefs, wallNow)
+            }
+          }
+
+          const resolvers = buildInteractionResolvers(wallNow)
+          let interaction = detectInteractionFromTool({
             tool: event.tool,
             input: event.input,
-            senderBot: identity.botId
+            senderBot: identity.botId,
+            ...resolvers
           })
+          if (!interaction && cmdMeta?.subcommand === 'worker-start' && outRefs) {
+            for (const workerSessionId of outRefs.workerSessionIds) {
+              const targetBot = resolveBotForSessionId(workerSessionId)
+              if (targetBot && targetBot !== identity.botId) {
+                interaction = { fromBot: identity.botId, toBot: targetBot, kind: 'dispatch' }
+                break
+              }
+            }
+          }
           if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
             emitInteractionBounded(interaction)
           }
@@ -1703,6 +2469,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const rawSessionId = extractOptionalStringField(event, ['sessionId', 'session_id'])
           const terminalHandle = extractOptionalStringField(event, ['terminalHandle', 'terminal_handle'])
           const sessionId = resolveHookSessionId({
+            botId: identity.botId,
             agentSessionId,
             sessionId: rawSessionId,
             terminalHandle,
@@ -1724,6 +2491,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               recipientBot: identity.botId,
               resolveSessionBot: resolveBotForSessionId
             })
+            const refs = extractOrchestrationReferencesFromPrompt(event.prompt)
+            if (interaction) {
+              for (const msgId of refs.messageIds) {
+                messageSenderMap.set(msgId, interaction.fromBot, wallNow)
+              }
+            }
+            const coordBot =
+              (refs.coordinatorSessionId ? resolveBotForSessionId(refs.coordinatorSessionId) : null) ??
+              (interaction?.kind === 'dispatch' || refs.isDispatch ? interaction?.fromBot ?? null : null)
+            if (coordBot) {
+              const workerSessions = sessionId
+                ? [...refs.workerSessionIds, sessionId]
+                : refs.workerSessionIds
+              recordCoordinatorRefs(
+                coordBot,
+                {
+                  dispatchIds: refs.dispatchIds,
+                  taskIds: refs.taskIds,
+                  workerSessionIds: workerSessions
+                },
+                wallNow
+              )
+            }
             if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
               emitInteractionBounded(interaction)
             }
@@ -1749,6 +2539,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const rawSessionId = extractOptionalStringField(event, ['sessionId', 'session_id'])
           const terminalHandle = extractOptionalStringField(event, ['terminalHandle', 'terminal_handle'])
           const sessionId = resolveHookSessionId({
+            botId: identity.botId,
             agentSessionId,
             sessionId: rawSessionId,
             terminalHandle,
@@ -1762,6 +2553,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               recipientBot: identity.botId,
               resolveSessionBot: resolveBotForSessionId
             })
+            const refs = extractOrchestrationReferencesFromPrompt(event.text)
+            if (interaction) {
+              for (const msgId of refs.messageIds) {
+                messageSenderMap.set(msgId, interaction.fromBot, wallNow)
+              }
+            }
+            const coordBot =
+              (refs.coordinatorSessionId ? resolveBotForSessionId(refs.coordinatorSessionId) : null) ??
+              (interaction?.kind === 'dispatch' || refs.isDispatch ? interaction?.fromBot ?? null : null)
+            if (coordBot) {
+              const workerSessions = sessionId
+                ? [...refs.workerSessionIds, sessionId]
+                : refs.workerSessionIds
+              recordCoordinatorRefs(
+                coordBot,
+                {
+                  dispatchIds: refs.dispatchIds,
+                  taskIds: refs.taskIds,
+                  workerSessionIds: workerSessions
+                },
+                wallNow
+              )
+            }
             if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
               emitInteractionBounded(interaction)
             }

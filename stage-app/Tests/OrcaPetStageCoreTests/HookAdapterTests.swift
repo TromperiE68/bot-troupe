@@ -1708,4 +1708,30 @@ struct HookAdapterTests {
         #expect(!policy.description.contains("/Users/exampleuser"))
         #expect(!HookStdinReadResult(data: Data(secret.utf8)).description.contains(secret))
     }
+
+    @Test("HookAdapterParser supports --summary / --line and notify_user classifies as .asking")
+    func testSummaryLineFlagsAndNotifyUser() throws {
+        let parsedSummary = HookAdapterParser.parse(arguments: [
+            "--bot", "codex",
+            "--state", "done",
+            "--summary", "完成了状态机重构"
+        ])
+        guard case .success(let mode1) = parsedSummary, case .event(let args1) = mode1 else {
+            Issue.record("Expected event for --summary")
+            return
+        }
+        #expect(args1.overrides.summary == "完成了状态机重构")
+
+        let parsedLine = HookAdapterParser.parse(arguments: [
+            "--bot", "codex",
+            "--state", "done",
+            "--line", "Read /Users/alice/secret.txt and fixed bug"
+        ])
+        guard case .success(let mode2) = parsedLine, case .event(let args2) = mode2 else {
+            Issue.record("Expected event for --line")
+            return
+        }
+        #expect(args2.overrides.summary == "Read and fixed bug")
+        #expect(BotActivityKind.classify(toolName: "notify_user") == .asking)
+    }
 }

@@ -127,6 +127,8 @@ final class PetSpriteView: NSView {
     private var currentBadgeImage: CGImage?
     private var currentSessionCountBadgeImage: CGImage?
     private var facingMirrored: Bool = false
+    private var facingLeft: Bool = false
+    private var animationActivity: AnimationActivityLevel = .medium
     private var spriteSize: CGSize = CGSize(width: 96, height: 104)
     private var isDraggingVisual: Bool = false
     private var dragSwayAngle: CGFloat = 0.0
@@ -134,8 +136,8 @@ final class PetSpriteView: NSView {
     private var squashScaleX: CGFloat = 1.0
     private var squashScaleY: CGFloat = 1.0
     private var secondaryTiltRad: CGFloat = 0.0
-    private var secondarySparkKind: String? = nil
-    private var secondarySparkStep: Int = 0
+    private var secondaryParticleKind: StageParticleKind? = nil
+    private var secondaryVFXTimestamp: Double = 0.0
     private var isHovering: Bool = false
     private var dragTracker = DragInteractionTracker(thresholdPt: 5.0)
     private var trackingArea: NSTrackingArea?
@@ -145,15 +147,15 @@ final class PetSpriteView: NSView {
     private static let doubleClickCancelDelaySec: TimeInterval = 0.20
 
     static func paddingX(for spriteSize: CGSize) -> CGFloat {
-        max(12.0, (spriteSize.width * 0.14).rounded())
+        max(18.0, (spriteSize.width * 0.19).rounded())
     }
 
     static func paddingTop(for spriteSize: CGSize) -> CGFloat {
-        max(18.0, (spriteSize.height * 0.20).rounded())
+        max(26.0, (spriteSize.height * 0.26).rounded())
     }
 
     static func paddingBottom(for spriteSize: CGSize) -> CGFloat {
-        max(8.0, (spriteSize.height * 0.08).rounded())
+        max(10.0, (spriteSize.height * 0.10).rounded())
     }
 
     init(botId: String, frame: NSRect) {
@@ -242,16 +244,20 @@ final class PetSpriteView: NSView {
         squashScaleY: CGFloat,
         badgeImage: CGImage? = nil,
         facingMirrored: Bool = false,
+        facingLeft: Bool = false,
+        animationActivity: AnimationActivityLevel = .medium,
         sessionCountBadgeImage: CGImage? = nil,
         secondaryTiltRad: CGFloat = 0.0,
-        secondarySparkKind: String? = nil,
-        secondarySparkStep: Int = 0
+        secondaryParticleKind: StageParticleKind? = nil,
+        secondaryVFXTimestamp: Double = 0.0
     ) {
         let sizeOrDragChanged = (self.spriteSize != spriteSize) || (self.isDraggingVisual != isDragging)
         self.currentImage = image
         self.currentBadgeImage = badgeImage
         self.currentSessionCountBadgeImage = sessionCountBadgeImage
         self.facingMirrored = facingMirrored
+        self.facingLeft = facingLeft
+        self.animationActivity = animationActivity
         self.spriteSize = spriteSize
         self.isDraggingVisual = isDragging
         self.dragSwayAngle = dragSwayAngle
@@ -259,8 +265,8 @@ final class PetSpriteView: NSView {
         self.squashScaleX = squashScaleX
         self.squashScaleY = squashScaleY
         self.secondaryTiltRad = secondaryTiltRad
-        self.secondarySparkKind = secondarySparkKind
-        self.secondarySparkStep = secondarySparkStep
+        self.secondaryParticleKind = secondaryParticleKind
+        self.secondaryVFXTimestamp = secondaryVFXTimestamp
         if accessibilityLabel() != displayName {
             setAccessibilityLabel(displayName)
         }
@@ -334,9 +340,16 @@ final class PetSpriteView: NSView {
 
         ctx.restoreGState()
 
-        // Lightweight low-frequency 16-bit secondary pixel particles (zzz / doze / proud / thinking).
-        if !isDraggingVisual, let spark = secondarySparkKind {
-            drawSecondaryParticles(kind: spark, step: secondarySparkStep, baseRect: baseRect, in: ctx)
+        // Stardew Valley 16-bit Nano Banana VFX overlays (emote bubbles, work props, crowns, Zzz, foot dust).
+        if !isDraggingVisual, let particleKind = secondaryParticleKind {
+            drawStardewVFX(
+                kind: particleKind,
+                timestamp: secondaryVFXTimestamp,
+                baseRect: baseRect,
+                hasActivityBadge: currentBadgeImage != nil,
+                hasSessionCountBadge: currentSessionCountBadgeImage != nil,
+                in: ctx
+            )
         }
 
         // Render activity badge upright in the top-right corner (never mirrored or clipped).
@@ -366,58 +379,54 @@ final class PetSpriteView: NSView {
         }
     }
 
-    private func drawSecondaryParticles(kind: String, step: Int, baseRect: CGRect, in ctx: CGContext) {
+    private func drawStardewVFX(
+        kind: StageParticleKind,
+        timestamp: Double,
+        baseRect: CGRect,
+        hasActivityBadge: Bool,
+        hasSessionCountBadge: Bool,
+        in ctx: CGContext
+    ) {
+        let layers = StardewVFXLayoutPlanner.planLayers(
+            kind: kind,
+            baseRect: baseRect,
+            viewBounds: bounds,
+            hasActivityBadge: hasActivityBadge,
+            hasSessionCountBadge: hasSessionCountBadge,
+            facingMirrored: facingMirrored,
+            facingLeft: facingLeft,
+            activityLevel: animationActivity,
+            now: timestamp
+        )
+        guard !layers.isEmpty else { return }
+
         ctx.saveGState()
-        ctx.interpolationQuality = .none
-        ctx.setShouldAntialias(false)
-        let p: CGFloat = 2.0
-        func fillPx(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) {
-            ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: a))
-            ctx.fill(CGRect(x: x.rounded(), y: y.rounded(), width: p, height: p))
-        }
-        let drift = CGFloat(step % 3) * 3.0
-        switch kind {
-        case "zzz":
-            let ox = min(bounds.maxX - 18.0, baseRect.midX + 6.0)
-            let oy = min(bounds.maxY - 18.0, baseRect.maxY - 8.0 + drift)
-            let alpha: CGFloat = (step % 4 == 3) ? 0.45 : 0.90
-            // Crisp miniature pixel `Z`
-            for dx in [0, 1, 2] { fillPx(ox + CGFloat(dx) * p, oy + 2 * p, 0.72, 0.80, 0.98, alpha) }
-            fillPx(ox + 1 * p, oy + 1 * p, 0.72, 0.80, 0.98, alpha)
-            for dx in [0, 1, 2] { fillPx(ox + CGFloat(dx) * p, oy, 0.72, 0.80, 0.98, alpha) }
-            let ox2 = ox + 9.0
-            let oy2 = min(bounds.maxY - 10.0, oy + 7.0)
-            fillPx(ox2, oy2 + p, 0.85, 0.90, 1.0, alpha * 0.75)
-            fillPx(ox2 + p, oy2 + p, 0.85, 0.90, 1.0, alpha * 0.75)
-            fillPx(ox2, oy2, 0.85, 0.90, 1.0, alpha * 0.75)
-            fillPx(ox2 + p, oy2, 0.85, 0.90, 1.0, alpha * 0.75)
-        case "doze":
-            let ox = min(bounds.maxX - 14.0, baseRect.midX + 8.0)
-            let oy = min(bounds.maxY - 14.0, baseRect.maxY - 10.0 + drift)
-            fillPx(ox, oy + p, 0.78, 0.84, 0.98, 0.72)
-            fillPx(ox + p, oy, 0.78, 0.84, 0.98, 0.72)
-        case "proud":
-            let lx = max(2.0, baseRect.minX + 6.0)
-            let ly = min(bounds.maxY - 10.0, baseRect.maxY - 12.0 + (step % 2 == 0 ? 0.0 : 3.0))
-            fillPx(lx, ly, 1.0, 0.85, 0.30, 0.95)
-            fillPx(lx - p, ly, 1.0, 0.95, 0.65, 0.70)
-            fillPx(lx + p, ly, 1.0, 0.95, 0.65, 0.70)
-            fillPx(lx, ly - p, 1.0, 0.95, 0.65, 0.70)
-            fillPx(lx, ly + p, 1.0, 0.95, 0.65, 0.70)
-        case "thought":
-            let ox = max(6.0, baseRect.minX + 10.0)
-            let oy = min(bounds.maxY - 12.0, baseRect.maxY - 16.0)
-            for i in 0..<3 {
-                let active = (step % 3) == i
-                fillPx(ox + CGFloat(i) * 5.0, oy + (active ? 2.0 : 0.0), active ? 0.36 : 0.70, active ? 0.88 : 0.74, active ? 0.90 : 0.84, active ? 0.92 : 0.45)
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
+        for layer in layers {
+            guard layer.alpha > 0.01,
+                  let vfxImage = StardewVFXAssetStore.shared.image(for: layer.asset) else {
+                continue
             }
-        case "collab_send", "collab_recv":
-            let ox = kind == "collab_send" ? min(bounds.maxX - 8.0, baseRect.maxX - 6.0) : max(4.0, baseRect.minX + 4.0)
-            let oy = min(bounds.maxY - 12.0, baseRect.midY + 12.0 + drift * 0.5)
-            fillPx(ox, oy, 0.96, 0.78, 0.28, 0.90)
-            fillPx(ox + (kind == "collab_send" ? p : -p), oy + p, 0.48, 0.88, 0.66, 0.78)
-        default:
-            break
+            ctx.saveGState()
+            ctx.setAlpha(layer.alpha)
+            let midX = layer.rect.midX
+            let midY = layer.rect.midY
+            ctx.translateBy(x: midX, y: midY)
+            if abs(layer.rotationRad) > 0.002 {
+                ctx.rotate(by: layer.rotationRad)
+            }
+            if layer.mirrored {
+                ctx.scaleBy(x: -1.0, y: 1.0)
+            }
+            let localRect = CGRect(
+                x: -layer.rect.width * 0.5,
+                y: -layer.rect.height * 0.5,
+                width: layer.rect.width,
+                height: layer.rect.height
+            )
+            ctx.draw(vfxImage, in: localRect)
+            ctx.restoreGState()
         }
         ctx.restoreGState()
     }
@@ -782,13 +791,17 @@ final class PetWindowPair {
         badgeKey: String = "",
         preferredExtendedKey: String? = nil,
         facingMirrored: Bool = false,
+        facingLeft: Bool = false,
         sessionCountBadgeImage: CGImage? = nil,
         sessionCountBadgeKey: String = "",
         secondaryMotion: StageSecondaryMotionProfile = .neutral,
-        preResolvedFrame: (image: CGImage?, usedExtended: Bool)? = nil
+        preResolvedFrame: (image: CGImage?, usedExtended: Bool)? = nil,
+        pixelParticlesEnabled: Bool = true,
+        animationActivity: AnimationActivityLevel = .medium
     ) -> CGFloat {
+        let effectiveReduceMotion = reduceMotion || animationActivity.isStaticOff
         guard visible else {
-            hideAll(animated: !reduceMotion)
+            hideAll(animated: !effectiveReduceMotion)
             return 0.0
         }
 
@@ -810,10 +823,11 @@ final class PetWindowPair {
 
         var hopOffset: CGFloat = 0.0
         var clickHopActive = false
-        if !reduceMotion, let clickStart = bot.clickReactionStartedAt {
+        if !effectiveReduceMotion, let clickStart = bot.clickReactionStartedAt {
             let elapsed = now - clickStart
-            if elapsed >= 0.0 && elapsed < StageStateMachine.clickHopDurationSec {
-                let p = elapsed / StageStateMachine.clickHopDurationSec
+            let hopDuration = max(0.12, bot.effectiveClickHopDurationSec)
+            if elapsed >= 0.0 && elapsed < hopDuration {
+                let p = elapsed / hopDuration
                 hopOffset = CGFloat(sin(p * .pi) * 13.0)
                 clickHopActive = true
             }
@@ -822,7 +836,7 @@ final class PetWindowPair {
         // Static degenerate `jumping` pack fallback (e.g., `glm-v05-pixel` when no click hop is active).
         var staticJumpSquashX: CGFloat = 1.0
         var staticJumpSquashY: CGFloat = 1.0
-        if !reduceMotion && bot.animation == .jumping && !bot.isDragging && !clickHopActive && isStaticJumpingPack(pack) {
+        if !effectiveReduceMotion && bot.animation == .jumping && !bot.isDragging && !clickHopActive && isStaticJumpingPack(pack) {
             let cycle = (now - bot.phaseEnteredAt).truncatingRemainder(dividingBy: 0.56)
             let p = max(0.0, min(1.0, cycle / 0.56))
             if p < 0.72 {
@@ -843,7 +857,7 @@ final class PetWindowPair {
         let poseChanged = !lastPoseKey.isEmpty && lastPoseKey != poseKey
         lastPoseKey = poseKey
 
-        if reduceMotion || bot.isDragging {
+        if effectiveReduceMotion || bot.isDragging {
             smoothedBobY = 0.0
             smoothedBreathX = 1.0
             smoothedBreathY = 1.0
@@ -859,12 +873,12 @@ final class PetWindowPair {
             smoothedBreathY += (targetBY - smoothedBreathY) * blend
             smoothedTiltRad += (targetTilt - smoothedTiltRad) * blend
         }
-        let totalHop = hopOffset + (reduceMotion ? 0.0 : smoothedBobY)
+        let totalHop = hopOffset + (effectiveReduceMotion ? 0.0 : smoothedBobY)
 
         // Velocity-damped drag tilt blended with subtle gentle sway
         var swayAngle: CGFloat = 0.0
         if bot.isDragging {
-            if !reduceMotion {
+            if !effectiveReduceMotion {
                 if let prevX = lastDragScreenX {
                     let dt = max(0.008, now - lastVelocityTimestamp)
                     let instVx = (screenCenterX - prevX) / dt
@@ -885,7 +899,7 @@ final class PetWindowPair {
         // 0.18s landing squash & stretch upon drop, multiplied with smoothed breath scale.
         var squashX: CGFloat = staticJumpSquashX * smoothedBreathX
         var squashY: CGFloat = staticJumpSquashY * smoothedBreathY
-        if !reduceMotion, let dropAt = bot.lastDropAt {
+        if !effectiveReduceMotion, let dropAt = bot.lastDropAt {
             let elapsed = now - dropAt
             if elapsed >= 0.0 && elapsed < StageStateMachine.landingSquashSec {
                 let p = elapsed / StageStateMachine.landingSquashSec
@@ -895,21 +909,15 @@ final class PetWindowPair {
             }
         }
 
-        let sparkKind: String? = reduceMotion ? nil : secondaryMotion.sparkKind
-        let sparkStep: Int = {
-            guard let sparkKind else { return 0 }
-            switch sparkKind {
-            case "zzz": return Int(floor(now / 0.55)) % 4
-            case "doze": return Int(floor(now / 0.70)) % 3
-            case "proud": return Int(floor(now / 0.30)) % 3
-            case "thought": return Int(floor(now / 0.45)) % 3
-            case "collab_send", "collab_recv": return Int(floor(now / 0.25)) % 3
-            default: return 0
-            }
-        }()
+        let activeParticleKind: StageParticleKind? = (pixelParticlesEnabled && !effectiveReduceMotion)
+            ? (secondaryMotion.particleKind ?? secondaryMotion.sparkKind.flatMap { StageParticleKind(rawValue: $0) })
+            : nil
+        let vfxBucket: Int = activeParticleKind.map {
+            StardewVFXLayoutPlanner.animationBucket(for: $0, now: now, activityLevel: animationActivity)
+        } ?? 0
 
         // Quantize subtle transforms to prevent idle sub-pixel churn redraws.
-        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(facingMirrored)|\(badgeKey)|\(sessionCountBadgeKey)|\(Int((totalHop * 2.0).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))|\(Int((squashY * 100).rounded()))|\(Int((smoothedTiltRad * 100).rounded()))|\(sparkKind ?? "")|\(sparkStep)"
+        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(facingMirrored)|\(facingLeft)|\(animationActivity.rawValue)|\(badgeKey)|\(sessionCountBadgeKey)|\(Int((totalHop * 2.0).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))|\(Int((squashY * 100).rounded()))|\(Int((smoothedTiltRad * 100).rounded()))|\(activeParticleKind?.rawValue ?? "")|\(vfxBucket)"
         if renderSig != lastRenderSignature {
             lastRenderSignature = renderSig
             let resolved = preResolvedFrame ?? pack.frame(
@@ -928,10 +936,12 @@ final class PetWindowPair {
                 squashScaleY: squashY,
                 badgeImage: badgeImage,
                 facingMirrored: facingMirrored,
+                facingLeft: facingLeft,
+                animationActivity: animationActivity,
                 sessionCountBadgeImage: sessionCountBadgeImage,
-                secondaryTiltRad: reduceMotion ? 0.0 : smoothedTiltRad,
-                secondarySparkKind: sparkKind,
-                secondarySparkStep: sparkStep
+                secondaryTiltRad: effectiveReduceMotion ? 0.0 : smoothedTiltRad,
+                secondaryParticleKind: activeParticleKind,
+                secondaryVFXTimestamp: now
             )
         }
 
@@ -939,7 +949,7 @@ final class PetWindowPair {
             spriteView.displayIfNeeded()
             alphaAnimGeneration &+= 1
             let gen = alphaAnimGeneration
-            if isFullscreenSuppressed || reduceMotion {
+            if isFullscreenSuppressed || effectiveReduceMotion {
                 recomputeEffectiveAlpha()
                 petPanel.orderFrontRegardless()
             } else {

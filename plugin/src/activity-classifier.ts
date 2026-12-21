@@ -15,7 +15,6 @@ export interface ClassifiedActivity {
 const IGNORED_TOOLS = new Set([
   'update_steps',
   'task_boundary',
-  'notify_user',
   'manage_task'
 ])
 
@@ -26,6 +25,10 @@ const ASKING_TOOLS = new Set([
   'request_user_input_async',
   'ask_user',
   'askuser',
+  'notify_user',
+  'question',
+  'permission',
+  'permission_request',
   'clarify',
   'exit_plan_mode',
   'exitplanmode',
@@ -36,7 +39,7 @@ const ASKING_TOOLS = new Set([
 ])
 
 const ASKING_PATTERN =
-  /(?:^|_)(?:ask_user|ask_question|request_user_input|request_user_input_async|exit_plan_mode|clarify)(?:$|_)/
+  /(?:^|_)(?:ask_user|ask_question|request_user_input|request_user_input_async|exit_plan_mode|clarify|notify_user|permission_request|request_permission|request_approval)(?:$|_)/
 
 const READING_TOOLS = new Set([
   'read_file',
@@ -47,7 +50,9 @@ const READING_TOOLS = new Set([
   'list_directory',
   'grep_search',
   'grep',
+  'find',
   'find_by_name',
+  'codebase_search',
   'code_search',
   'glob',
   'read_resource',
@@ -85,6 +90,7 @@ const RUNNING_CMD_TOOLS = new Set([
   'run_command',
   'bash',
   'shell_exec',
+  'shell_command',
   'shell',
   'exec',
   'exec_command',
@@ -98,6 +104,16 @@ const RUNNING_CMD_TOOLS = new Set([
   'write_stdin',
   'powershell',
   'cmd'
+])
+
+const RUNNING_TOOLS = new Set([
+  'codemode',
+  'batch',
+  'execute_script',
+  'run_script',
+  'run_tests',
+  'build',
+  'compile'
 ])
 
 const SEARCHING_TOOLS = new Set([
@@ -138,7 +154,11 @@ const FUZZY_ACTIVITY_MAP = new Map<string, BotActivityKind>([
   ['drawing', 'coding'],
   ['draw', 'coding'],
   ['running_cmd', 'running_cmd'],
-  ['running', 'running_cmd'],
+  ['running', 'running'],
+  ['batch', 'running'],
+  ['executing', 'running'],
+  ['codemode', 'running'],
+  ['processing', 'running'],
   ['run', 'running_cmd'],
   ['bash', 'running_cmd'],
   ['shell', 'running_cmd'],
@@ -178,15 +198,22 @@ function sanitizeToolLabel(raw: string): string {
   return cleaned.slice(0, MAX_TOOL_LABEL_LENGTH)
 }
 
-function normalizeToolLookup(raw: string): { full: string; leaf: string } {
+function normalizeToolLookup(raw: string): {
+  full: string
+  leaf: string
+  withoutColon: string
+} {
   const lowered = sanitizeToolLabel(raw).toLowerCase()
   const colonIdx = lowered.lastIndexOf(':')
-  const withoutNamespace =
+  const withoutColon =
     colonIdx >= 0 && colonIdx + 1 < lowered.length ? lowered.slice(colonIdx + 1) : lowered
-  const full = withoutNamespace.replace(/-/g, '_')
+  const dotIdx = withoutColon.lastIndexOf('.')
+  const withoutDot =
+    dotIdx >= 0 && dotIdx + 1 < withoutColon.length ? withoutColon.slice(dotIdx + 1) : withoutColon
+  const full = withoutDot.replace(/-/g, '_')
   const dunderIdx = full.lastIndexOf('__')
   const leaf = dunderIdx >= 0 && dunderIdx + 2 < full.length ? full.slice(dunderIdx + 2) : full
-  return { full, leaf }
+  return { full, leaf, withoutColon }
 }
 
 function detectAsyncAsk(full: string, leaf: string, input: unknown): boolean {
@@ -223,7 +250,7 @@ export function classifyToolActivity(
   const tool = sanitizeToolLabel(toolName)
   if (!tool) return null
 
-  const { full, leaf } = normalizeToolLookup(tool)
+  const { full, leaf, withoutColon } = normalizeToolLookup(tool)
   if (!full || IGNORED_TOOLS.has(full) || IGNORED_TOOLS.has(leaf)) {
     return null
   }
@@ -253,10 +280,18 @@ export function classifyToolActivity(
   }
 
   if (
+    RUNNING_TOOLS.has(full) ||
+    RUNNING_TOOLS.has(leaf)
+  ) {
+    return { activity: 'running', tool, isAsyncAsk: false }
+  }
+
+  if (
     SEARCHING_TOOLS.has(full) ||
     SEARCHING_TOOLS.has(leaf) ||
     full.startsWith('browser') ||
     leaf.startsWith('browser') ||
+    withoutColon.startsWith('browser.') ||
     full.includes('_browser_') ||
     leaf.startsWith('web_')
   ) {
