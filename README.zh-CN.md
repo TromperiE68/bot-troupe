@@ -1,12 +1,12 @@
-# AI Pet Stage
+# Bot Troupe
 
 [English](./README.md) | 简体中文
 
-给你的 AI Agent 养一只桌宠。
+**可视化多 Bot 协作的像素桌面舞台——让多个具名 Bot 的分工、委派、飞信与状态在桌面上实时演出。**
 
-**AI Pet Stage**（`OrcaPetStage.app`）是一款原生 macOS 像素桌宠应用，面向本地 AI 编程工具。无需安装 Orca 即可独立使用，通过本地 Hook 接入 7 个 AI 工具；同时使用 Orca 时，可以按需安装可选的 Orca 桥接插件。
+**Bot Troupe**（`OrcaPetStage.app`）是一款原生 macOS 像素桌面舞台应用，核心聚焦多个具名 Bot 的实时协作演出，而非单纯的桌面电子宠物。当前已通过可选桥接插件接通 **Orca**，也可无需安装 Orca 独立接入 7 个本地 AI 编程工具；后续计划接入 **Paseo（`paseo-bots`）**、**OpenBot** 等多 Bot 协作平台（Windows 移植在其后）。
 
-> 兼容说明：应用显示名为 **AI Pet Stage**。包名（`OrcaPetStage.app`）、Bundle ID（`com.local.orca-pet-stage`）、配置目录（`~/.config/orca-pet-stage/`）和数据目录（`~/.local/share/orca-pet-stage/`）保持不变，避免影响已有安装。
+> 兼容说明：原名 **AI Pet Stage**（仓库已由 `TromperiE68/orca-pet-stage` 改名为 `TromperiE68/bot-troupe`，旧链接由 GitHub 自动重定向）。应用包名（`OrcaPetStage.app`）、Bundle ID（`com.local.orca-pet-stage`）、配置目录（`~/.config/orca-pet-stage/`）和数据目录（`~/.local/share/orca-pet-stage/`）保持不变，避免影响已有安装。
 
 当前开源版本：**v1.1.0**（见 [CHANGELOG.md](./CHANGELOG.md)）。
 
@@ -15,7 +15,7 @@
 环境要求：macOS 13+（Apple Silicon 或 Intel）。源码编译需要 Xcode Command Line Tools（`swift` 5.9+；跑 `swift test` 需 Swift 6 / Xcode 16+）。使用预编译包 `--app-bundle <path>` 安装时无需 Command Line Tools。**不依赖 Orca**。
 
 ```bash
-# 独立编译并安装 AI Pet Stage（默认不装 Orca 插件）
+# 独立编译并安装 Bot Troupe（默认不装 Orca 插件）
 ./scripts/install.sh
 
 # 或直接从预编译 .app 包安装
