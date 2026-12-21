@@ -29,7 +29,7 @@ All JSON field names use `snake_case`.
 | `session_id` | string | Active session identifier (max 128 chars, no slashes or whitespace). Omit to trigger anonymous fallback (§4). |
 | `turn_id` | string | Turn or invocation identifier for monotonic sequencing. |
 | `seq` | integer | Non-negative monotonic sequence within a turn (`0 <= seq <= 2^53 - 1` for JS/JSON safety). |
-| `activity` | string | `"thinking"`, `"reading"`, `"coding"`, `"running_cmd"`, `"searching"`, `"compacting"`, `"asking"`, or `"proud"`. |
+| `activity` | string | `"thinking"`, `"reading"`, `"coding"`, `"running_cmd"`, `"running"`, `"searching"`, `"compacting"`, `"asking"`, or `"proud"`. `running` is the stationary Row 7 busy pose; horizontal movement is derived from displacement, never from `activity`. |
 | `cwd_basename` | string | Directory basename only (max 64 chars). Must not contain `/`, `\`, `.`, `..`, or control characters. Never send a full path. |
 | `host_bundle` | string | macOS bundle identifier of the real host app or terminal (e.g. `com.apple.Terminal`, `com.googlecode.iterm2`, `com.mitchellh.ghostty`, `dev.warp.Warp-Stable`, `com.microsoft.VSCode`). |
 | `host_pid` | integer | Positive PID (`> 0`) of the owning host app process. |
@@ -42,6 +42,16 @@ All JSON field names use `snake_case`.
 | `outcome` | string | `"success"`, `"failure"`, or `"cancellation"`. |
 | `tool_count` | integer | Non-negative integer tool count (`>= 0`). |
 | `big_task` | boolean | Marks a completed turn as eligible for the celebratory animation. |
+| `bubble_source` | string | Optional origin tag for `summary`: `"agent_say"`, `"auto"`, or `"summary"`. |
+
+### Agent persona bubble (`bubble_source: "agent_say"`)
+
+- `summary` is sanitized by `BubbleLineSanitizer` with a widened 48-character cap (other sources keep 40), intended for one 15–45 character natural in-character line (never code, paths, or symbols).
+- `state` may be `working` or omitted (defaults to `working`) — the bubble attaches to the active `working`/`asking` session for the same harness/Bot namespace.
+- While the turn is still `working`, the bubble stays pinned (its countdown is suspended, bounded by a 120s safety watchdog). When the turn reaches `done`/`failed`, the `done` event never overwrites the persona line: the settle countdown starts at that `done` arrival and dwells for `max(bubbleDurationSec, 8s)`.
+- When no active session exists, the event creates a short-lived standalone working session that auto-releases after 8s (no `done` required).
+- Produced by the built-in `StageHelper say --text '<persona line>' [--bot <id>] [--session <id>] [--turn <id>] [--tool <name>]`, `notify-stage.sh --say '<persona line>'`, and the built-in zero-dependency MCP stdio tool `stage_say` (`StageHelper mcp`).
+- TTS is an optional extension: a persona bubble needs no TTS configuration, and live TTS never replaces a suspended `agent_say` line or an active `asking` bubble.
 
 ### Minimal example
 

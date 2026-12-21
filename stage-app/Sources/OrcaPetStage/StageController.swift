@@ -54,7 +54,7 @@ private final class WeakStageControllerRef: @unchecked Sendable {
 }
 
 final class StageController: PetSpriteViewDelegate {
-    static let versionString = "1.0.0"
+    static let versionString = "1.1.0"
     private static let orcaSplitStorageKey = "orca_split_named_bots"
 
     let startedAt: Double = Date().timeIntervalSince1970
@@ -292,6 +292,17 @@ final class StageController: PetSpriteViewDelegate {
             let pack = resolverRef.resolvePack(for: profile, config: cfg)
             let extKey = smRef?.preferredExtendedKey(for: botId)
             return pack.durations(for: anim, preferredExtendedKey: extKey)
+        }
+        self.stateMachine.setExtendedFrameDurationsProvider { [weak smRef] botId, extKey in
+            let cfg = smRef?.config ?? initialConfig
+            let profile = registryRef.profile(for: botId, config: cfg)
+            let pack = resolverRef.resolvePack(for: profile, config: cfg)
+            guard let normalized = PetAssetLoader.normalizeExtendedAnimationKey(extKey),
+                  let durs = pack.extendedDurationsByAnimation[normalized],
+                  !durs.isEmpty else {
+                return nil
+            }
+            return durs
         }
         self.stateMachine.setShouldLoopProvider { [weak smRef] botId, anim, extKey in
             let cfg = smRef?.config ?? initialConfig
@@ -2067,6 +2078,7 @@ final class StageController: PetSpriteViewDelegate {
             let preferredExtKey = stateMachine.preferredExtendedKey(for: bot.botId)
             let loops = pack.shouldLoop(for: bot.animation, preferredExtendedKey: preferredExtKey)
             let frameIdx: Int = {
+                if cfg.animationActivity.isStaticOff { return 0 }
                 if loops { return bot.frameIndex }
                 let count = max(1, pack.durations(for: bot.animation, preferredExtendedKey: preferredExtKey).count)
                 return min(max(0, bot.frameIndex), count - 1)
@@ -2109,10 +2121,16 @@ final class StageController: PetSpriteViewDelegate {
                 guard !bot.isMoving, let wantRight = bot.facingOverride else { return false }
                 return wantRight ? baseFacesLeft : !baseFacesLeft
             }()
+            let facingLeft: Bool = {
+                if bot.animation == .runningLeft { return true }
+                if bot.animation == .runningRight { return false }
+                if let wantRight = bot.facingOverride { return !wantRight }
+                return false
+            }()
 
             let secondaryMotion = stateMachine.secondaryMotionProfile(
                 for: bot.botId,
-                reduceMotion: reduceMotion,
+                reduceMotion: reduceMotion || cfg.animationActivity.isStaticOff,
                 now: now
             )
 
@@ -2130,10 +2148,13 @@ final class StageController: PetSpriteViewDelegate {
                 badgeKey: badgeKey,
                 preferredExtendedKey: preferredExtKey,
                 facingMirrored: facingMirrored,
+                facingLeft: facingLeft,
                 sessionCountBadgeImage: countBadgeImage,
                 sessionCountBadgeKey: countBadgeKey,
                 secondaryMotion: secondaryMotion,
-                preResolvedFrame: resolvedFrame
+                preResolvedFrame: resolvedFrame,
+                pixelParticlesEnabled: cfg.pixelParticlesEnabled,
+                animationActivity: cfg.animationActivity
             )
 
             if isStageVisible,
@@ -2514,7 +2535,9 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     private func syncInteractionOverlay(now: Double, isDark: Bool) {
-        let active = stateMachine.config.interactionEffectsEnabled ? stateMachine.activeInteractions(now: now) : []
+        let active = (stateMachine.config.interactionEffectsEnabled && !stateMachine.config.animationActivity.isStaticOff)
+            ? stateMachine.activeInteractions(now: now)
+            : []
         guard isStageVisible, !active.isEmpty else {
             if lastOverlayHadLinks {
                 lastOverlayHadLinks = false
@@ -2524,6 +2547,7 @@ final class StageController: PetSpriteViewDelegate {
         }
 
         let reduceMotion = shouldReduceMotion
+        let particlesEnabled = stateMachine.config.pixelParticlesEnabled
         var links: [InteractionVisualLink] = []
         var unionRect: CGRect? = nil
         for ix in active {
@@ -2537,8 +2561,7 @@ final class StageController: PetSpriteViewDelegate {
             let toPt = toPair.spriteCenterScreenPoint()
             let duration = max(0.1, ix.expiresAt - ix.startedAt)
             let p = min(max((now - ix.startedAt) / duration, 0.0), 1.0)
-            let senderBurst = (p >= 0.14 && p <= 0.42) ? sin(((p - 0.14) / 0.28) * .pi) : 0.0
-            let receiverBurst = (p >= 0.62 && p <= 0.90) ? sin(((p - 0.62) / 0.28) * .pi) : 0.0
+            let timing = StardewInteractionTiming.evaluate(overallProgress: p)
             links.append(InteractionVisualLink(
                 id: ix.id,
                 fromPoint: fromPt,
@@ -2546,16 +2569,18 @@ final class StageController: PetSpriteViewDelegate {
                 kindRaw: ix.kind.rawValue,
                 progress: CGFloat(p),
                 summary: ix.summary.isEmpty ? nil : ix.summary,
-                phaseProgress: CGFloat(p),
-                senderBurst: CGFloat(senderBurst),
-                receiverBurst: CGFloat(receiverBurst),
-                reduceMotion: reduceMotion
+                phaseProgress: CGFloat(timing.flightProgress),
+                senderBurst: CGFloat(timing.senderBurst),
+                receiverBurst: CGFloat(timing.receiverBurst),
+                receiverBurstPhase: CGFloat(timing.receiverBurstPhase),
+                reduceMotion: reduceMotion,
+                particlesEnabled: particlesEnabled
             ))
             let pairBox = CGRect(
-                x: min(fromPt.x, toPt.x) - 64.0,
-                y: min(fromPt.y, toPt.y) - 48.0,
-                width: abs(toPt.x - fromPt.x) + 128.0,
-                height: abs(toPt.y - fromPt.y) + 170.0
+                x: min(fromPt.x, toPt.x) - 88.0,
+                y: min(fromPt.y, toPt.y) - 64.0,
+                width: abs(toPt.x - fromPt.x) + 176.0,
+                height: abs(toPt.y - fromPt.y) + 196.0
             )
             unionRect = unionRect.map { $0.union(pairBox) } ?? pairBox
         }

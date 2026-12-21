@@ -749,4 +749,64 @@ struct ContractTests {
         #expect(decodedRes == result)
         #expect(decodedRes.connectionState == .pendingHandshake)
     }
+
+    @Test("v1.1 contracts: Event.summary, BubbleLineSanitizer, pixelParticlesEnabled, and InteractionSummary.replySummary")
+    func testV11ContractsAndSanitization() throws {
+        // 1. BubbleLineSanitizer redacts secrets, paths, markdown, code, and caps at 40 chars.
+        #expect(BubbleLineSanitizer.sanitize("  **修复**了 `auth` 模块的超时问题  ") == "修复了 模块的超时问题")
+        #expect(BubbleLineSanitizer.sanitize("Read /Users/alice/secret/token.txt") == "Read")
+        #expect(BubbleLineSanitizer.sanitize("Bearer sk-1234567890abcdef token=xyz") == nil)
+        #expect(BubbleLineSanitizer.sanitize("const x = { a: 1; b: 2 };") == nil)
+        let longLine = String(repeating: "测", count: 45)
+        let sanitizedLong = BubbleLineSanitizer.sanitize(longLine)
+        #expect(sanitizedLong?.count == 40)
+        #expect(sanitizedLong?.hasSuffix("…") == true)
+
+        // 2. Event v2 accepts sanitized summary and rejects non-string summary.
+        let v2Obj: [String: Any] = [
+            "v": 2,
+            "type": "agent.status",
+            "source": "hook",
+            "harness": "codex",
+            "event_id": "evt-sum-1",
+            "occurred_at_ms": 1_766_179_000_000,
+            "state": "done",
+            "summary": "完成单测与构建校验"
+        ]
+        let v2Data = try JSONSerialization.data(withJSONObject: v2Obj)
+        if case .success(let envelope) = EventDecoder.decode(v2Data, nowMs: 1_766_179_000_500),
+           case .agentStatus(let decoded) = envelope {
+            #expect(decoded.event.summary == "完成单测与构建校验")
+        } else {
+            Issue.record("Expected v2 event with summary to decode")
+        }
+
+        var badSummaryObj = v2Obj
+        badSummaryObj["summary"] = 123
+        let badData = try JSONSerialization.data(withJSONObject: badSummaryObj)
+        if case .failure(let err) = EventDecoder.decode(badData, nowMs: 1_766_179_000_500) {
+            #expect(err == .invalidFieldType("summary"))
+        } else {
+            Issue.record("Expected non-string summary in v2 to fail")
+        }
+
+        // 3. StageConfig.pixelParticlesEnabled defaults to true and decodes snake_case/camelCase.
+        #expect(StageConfig.default.pixelParticlesEnabled == true)
+        let legacyCfgData = Data(#"{"schemaVersion":2,"displayMode":"follow"}"#.utf8)
+        let legacyCfg = try JSONDecoder().decode(StageConfig.self, from: legacyCfgData)
+        #expect(legacyCfg.pixelParticlesEnabled == true)
+
+        let disabledCfgData = Data(#"{"schemaVersion":2,"pixel_particles_enabled":false}"#.utf8)
+        let disabledCfg = try JSONDecoder().decode(StageConfig.self, from: disabledCfgData)
+        #expect(disabledCfg.pixelParticlesEnabled == false)
+
+        let patchRes = StageConfigPatch.fromHTTPJSONObject(["pixel_particles_enabled": false], allowedPackIds: [])
+        #expect(!patchRes.hasRejections)
+        #expect(patchRes.patch.pixelParticlesEnabled == false)
+
+        // 4. InteractionSummary decodes reply_summary and camelCase replySummary with 40-char cap.
+        let ixData = Data(#"{"id":"ix-1","from_bot":"a","to_bot":"b","kind":"dispatch","summary":"派活","replySummary":"收到，我来接手处理这一步","started_at_ms":1000,"expires_at_ms":7000}"#.utf8)
+        let decodedIx = try JSONDecoder().decode(InteractionSummary.self, from: ixData)
+        #expect(decodedIx.replySummary == "收到，我来接手处理这一步")
+    }
 }

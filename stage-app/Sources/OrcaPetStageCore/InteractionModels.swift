@@ -7,6 +7,7 @@ public enum BotActivityKind: String, Codable, CaseIterable, Equatable, Hashable,
     case reading = "reading"
     case coding = "coding"
     case running_cmd = "running_cmd"
+    case running = "running"
     case searching = "searching"
     case compacting = "compacting"
     case asking = "asking"
@@ -14,11 +15,7 @@ public enum BotActivityKind: String, Codable, CaseIterable, Equatable, Hashable,
 
     public init?(fuzzy raw: String?) {
         guard let raw else { return nil }
-        let norm = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
+        let norm = Self.normalizeFuzzyToken(raw)
         guard !norm.isEmpty else { return nil }
 
         switch norm {
@@ -28,7 +25,9 @@ public enum BotActivityKind: String, Codable, CaseIterable, Equatable, Hashable,
             self = .reading
         case "coding", "writing", "write", "edit", "patch", "drawing", "draw":
             self = .coding
-        case "running_cmd", "running", "run", "bash", "shell", "exec", "command", "terminal":
+        case "running", "batch", "executing", "codemode", "processing":
+            self = .running
+        case "running_cmd", "run", "bash", "shell", "exec", "command", "terminal":
             self = .running_cmd
         case "searching", "search", "web", "browse", "fetch":
             self = .searching
@@ -43,40 +42,81 @@ public enum BotActivityKind: String, Codable, CaseIterable, Equatable, Hashable,
         }
     }
 
-    /// Maps tool names from Claude Code, Codex, Antigravity, Cursor, OpenCode, Gemini CLI, and DeepSeek Harness
-    /// into a fine-grained `BotActivityKind`.
-    public static func classify(toolName raw: String?) -> BotActivityKind? {
+    private static func normalizeFuzzyToken(_ raw: String) -> String {
+        let stripped = raw.unicodeScalars.filter { !BasenameSanitizer.isUnsafeControlScalar($0) }
+        return String(String.UnicodeScalarView(stripped))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+    }
+
+    /// Normalizes a tool name identically to the Orca TS plugin `normalizeToolLookup`:
+    /// 1) lowercase, trim, strip control/bidi chars;
+    /// 2) strip up to the last `:` prefix (e.g. `default_api:read` -> `read`);
+    /// 3) strip up to the last `.` prefix (e.g. `functions.exec_command` -> `exec_command`);
+    /// 4) replace `-`/space with `_`, then strip up to the last `__` prefix (e.g. `mcp__orca__ask` -> `ask`).
+    public static func normalizeToolLookup(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return nil }
-        if let direct = BotActivityKind(fuzzy: trimmed) {
+        let stripped = raw.unicodeScalars.filter { !BasenameSanitizer.isUnsafeControlScalar($0) }
+        var token = String(String.UnicodeScalarView(stripped))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !token.isEmpty else { return nil }
+
+        if let colon = token.lastIndex(of: ":") {
+            token = String(token[token.index(after: colon)...])
+        }
+        if let dot = token.lastIndex(of: ".") {
+            token = String(token[token.index(after: dot)...])
+        }
+        token = token
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        if let range = token.range(of: "__", options: .backwards) {
+            token = String(token[range.upperBound...])
+        }
+        let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Maps tool names from Claude Code, Codex, Antigravity, Cursor, OpenCode, Gemini CLI, Pi, and DeepSeek Harness
+    /// into a fine-grained `BotActivityKind` aligned 1:1 with `plugin/src/activity-classifier.ts`.
+    public static func classify(toolName raw: String?) -> BotActivityKind? {
+        guard let leaf = normalizeToolLookup(raw) else { return nil }
+        if let direct = BotActivityKind(fuzzy: leaf) {
             return direct
         }
 
-        let norm = trimmed
-            .replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: ".", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
-
-        switch norm {
-        case "askuserquestion", "ask_user_question", "ask_question", "request_permission",
-             "permission_request", "elicitation", "confirm":
+        switch leaf {
+        case "askuserquestion", "ask_user_question", "ask_question", "ask_user",
+             "request_user_input", "notify_user", "question", "permission",
+             "clarify", "exit_plan_mode", "elicitation", "request_approval",
+             "request_permission", "permission_request", "confirm":
             return .asking
-        case "compact", "compacting", "compress_context", "summarize_context", "context_compact":
+        case "compact", "compacting", "compress", "compress_context",
+             "summarize_context", "context_compact":
             return .compacting
         case "web_search", "websearch", "search_web", "web_fetch", "webfetch", "fetch_url",
-             "read_url", "read_url_content", "google_search", "browser", "browse", "open_url", "navigate":
+             "read_url", "read_url_content", "open_browser_url", "google_search",
+             "browser", "browse", "open_url", "navigate", "http_request":
             return .searching
-        case "grep", "grep_search", "ripgrep", "rg", "glob", "find_by_name", "codebase_search",
-             "read_file", "view_file", "view_file_outline", "view_code_item", "list_dir",
-             "ls", "cat", "read_resource", "list_resources", "file_search":
+        case "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+             "grep", "grep_search", "ripgrep", "rg", "glob", "find", "find_by_name",
+             "codebase_search", "code_search", "search_files", "file_search",
+             "list_dir", "ls", "cat", "read_resource", "list_resources":
             return .reading
-        case "edit_file", "write_file", "write_to_file", "replace_file_content",
-             "multi_replace_file_content", "apply_patch", "multiedit", "notebookedit",
-             "create_file", "delete_file", "str_replace", "str_replace_editor":
+        case "edit", "write", "edit_file", "write_file", "write_to_file",
+             "replace_file_content", "multi_replace_file_content", "apply_patch",
+             "multiedit", "notebook_edit", "notebookedit", "create_file",
+             "delete_file", "str_replace", "str_replace_editor", "generate_image":
             return .coding
-        case "run_command", "exec_command", "execute_command", "command_status",
-             "send_command_input", "powershell", "cmd", "manage_task":
+        case "codemode", "batch", "execute_script", "run_script", "run_tests", "build", "compile":
+            return .running
+        case "bash", "shell", "shell_command", "shell_exec", "exec_command",
+             "execute_command", "run_command", "run_shell_command", "write_stdin",
+             "command_status", "send_command_input", "powershell", "cmd",
+             "terminal", "manage_task":
             return .running_cmd
         case "task", "agent", "invoke_subagent", "spawn_agent", "delegate_task",
              "sequential_thinking", "todowrite", "todo_write", "plan":
@@ -85,33 +125,42 @@ public enum BotActivityKind: String, Codable, CaseIterable, Equatable, Hashable,
             break
         }
 
-        // Ordered fallback matching so code search (grep/codebase_search) maps to `.reading`, not `.searching`.
-        if norm.contains("ask") || norm.contains("permission") || norm.contains("elicitation") || norm.contains("approval") {
+        // Ordered fallback matching so code search (grep/codebase_search) maps to `.reading`, not `.searching`,
+        // and script/batch execution maps to `.running`, not `.running_cmd`.
+        if leaf.contains("ask") || leaf.contains("permission") || leaf.contains("elicitation")
+            || leaf.contains("approval") || leaf.contains("request_user_input")
+            || leaf.contains("notify_user") || leaf.contains("exit_plan_mode") {
             return .asking
         }
-        if norm.contains("compact") || norm.contains("compress") {
+        if leaf.contains("compact") || leaf.contains("compress") {
             return .compacting
         }
-        if norm.contains("grep") || norm.contains("glob") || norm.contains("codebase_search")
-            || norm.contains("read_file") || norm.contains("view_file") || norm.contains("list_dir")
-            || norm.contains("find_by_name") {
+        if leaf.contains("grep") || leaf.contains("glob") || leaf.contains("codebase_search")
+            || leaf.contains("code_search") || leaf.contains("search_files")
+            || leaf.contains("read_file") || leaf.contains("view_file") || leaf.contains("list_dir")
+            || leaf.contains("find_by_name") {
             return .reading
         }
-        if norm.contains("web") || norm.contains("fetch") || norm.contains("browse")
-            || norm.contains("browser") || norm.contains("search_web") || norm.contains("url") {
+        if leaf.hasPrefix("browser") || leaf.contains("web") || leaf.contains("fetch")
+            || leaf.contains("browse") || leaf.contains("browser") || leaf.contains("search_web")
+            || leaf.contains("url") || leaf.contains("http_request") {
             return .searching
         }
-        if norm.contains("edit") || norm.contains("write") || norm.contains("patch") || norm.contains("replace") {
+        if leaf.contains("edit") || leaf.contains("write") || leaf.contains("patch")
+            || leaf.contains("replace") || leaf.contains("generate_image") {
             return .coding
         }
-        if norm.contains("bash") || norm.contains("shell") || norm.contains("command")
-            || norm.contains("exec") || norm.contains("terminal") {
+        if leaf.contains("codemode") || leaf.contains("execute_script") || leaf.contains("run_script") {
+            return .running
+        }
+        if leaf.contains("bash") || leaf.contains("shell") || leaf.contains("command")
+            || leaf.contains("exec") || leaf.contains("terminal") {
             return .running_cmd
         }
-        if norm.contains("subagent") || norm.contains("delegate") || norm.contains("think") || norm.contains("reason") {
+        if leaf.contains("subagent") || leaf.contains("delegate") || leaf.contains("think") || leaf.contains("reason") {
             return .thinking
         }
-        if norm.contains("read") || norm.contains("view") || norm.contains("inspect") {
+        if leaf.contains("read") || leaf.contains("view") || leaf.contains("inspect") {
             return .reading
         }
         return nil
@@ -176,6 +225,51 @@ public enum BotInteractionKind: String, Codable, CaseIterable, Equatable, Hashab
         case .collab: return ""
         }
     }
+
+    public func naturalFromLabel(language: StageLanguage, seed: String? = nil) -> String {
+        let pool: [String]
+        switch (self, language) {
+        case (.handoff, .zh): pool = ["这个交给你啦", "交接给你跟进", "这边先转给你"]
+        case (.handoff, .en): pool = ["Handing this over", "Passing this to you", "Over to you"]
+        case (.dispatch, .zh): pool = ["派个活给你", "这项交给你跑", "帮我接一下这单"]
+        case (.dispatch, .en): pool = ["Dispatching this task", "Sending this your way", "Got a task for you"]
+        case (.question, .zh): pool = ["想跟你核对一下", "问个小问题", "帮我看眼这个"]
+        case (.question, .en): pool = ["Quick question for you", "Mind checking this?", "Need a quick check"]
+        case (.reply, .zh): pool = ["回复你啦", "给你同步一下", "这边有结论了"]
+        case (.reply, .en): pool = ["Replying back", "Here's an update", "Got an answer"]
+        case (.worker_done, .zh): pool = ["这边交差啦", "搞定了，汇报一下", "任务跑完啦"]
+        case (.worker_done, .en): pool = ["Task wrapped up", "Reporting back, done", "Finished my part"]
+        case (.collab, _): return ""
+        }
+        return Self.pickDeterministic(from: pool, salt: "from|\(rawValue)", seed: seed)
+    }
+
+    public func naturalToReplyLabel(language: StageLanguage, seed: String? = nil) -> String {
+        let pool: [String]
+        switch (self, language) {
+        case (.handoff, .zh): pool = ["收到，我来接手", "交给我吧，马上看", "好，我接着跟进"]
+        case (.handoff, .en): pool = ["Got it, taking over", "On it, picking this up", "Copy that, diving in"]
+        case (.dispatch, .zh): pool = ["好，这就开工", "收到派活，开始处理", "明白，立刻动手"]
+        case (.dispatch, .en): pool = ["On it right away", "Got the task, starting now", "Copy, getting to work"]
+        case (.question, .zh): pool = ["我来查一下", "稍等，我看看", "收到，这就核对"]
+        case (.question, .en): pool = ["Let me check", "Looking into it", "Checking right now"]
+        case (.reply, .zh): pool = ["收到回复，明白", "好，清楚了", "收到，继续推进"]
+        case (.reply, .en): pool = ["Got it, makes sense", "Thanks, continuing", "Copy, moving ahead"]
+        case (.worker_done, .zh): pool = ["收到结果，辛苦啦", "好，我来收口", "收到，验收一下"]
+        case (.worker_done, .en): pool = ["Got the results, thanks", "Nice, wrapping up", "Received, reviewing now"]
+        case (.collab, _): return ""
+        }
+        return Self.pickDeterministic(from: pool, salt: "to|\(rawValue)", seed: seed)
+    }
+
+    private static func pickDeterministic(from pool: [String], salt: String, seed: String?) -> String {
+        guard !pool.isEmpty else { return "" }
+        guard let seed, !seed.isEmpty, pool.count > 1 else {
+            return pool[0]
+        }
+        let idx = Int(StableHash.fnv1a64("\(salt)|\(seed)") % UInt64(pool.count))
+        return pool[idx]
+    }
 }
 
 public enum PeekEdge: String, Codable, Equatable, Hashable, Sendable {
@@ -196,15 +290,29 @@ public enum PeekEdge: String, Codable, Equatable, Hashable, Sendable {
 
 public struct StageInteraction: Codable, Equatable, Sendable {
     public static let maxSummaryLength: Int = 80
+    public static let maxReplySummaryLength: Int = 40
 
     public let id: String
     public let fromBot: String
     public let toBot: String
     public let kind: BotInteractionKind
     public let summary: String
+    public let replySummary: String
     public let startedAt: Double
     public let expiresAt: Double
     public let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case fromBot
+        case toBot
+        case kind
+        case summary
+        case replySummary = "reply_summary"
+        case startedAt
+        case expiresAt
+        case source
+    }
 
     public init(
         id: String,
@@ -212,6 +320,7 @@ public struct StageInteraction: Codable, Equatable, Sendable {
         toBot: String,
         kind: BotInteractionKind,
         summary: String,
+        replySummary: String = "",
         startedAt: Double,
         expiresAt: Double,
         source: String
@@ -221,9 +330,25 @@ public struct StageInteraction: Codable, Equatable, Sendable {
         self.toBot = toBot
         self.kind = kind
         self.summary = Self.sanitizeSummary(summary)
+        self.replySummary = BubbleLineSanitizer.sanitize(replySummary, maxLength: Self.maxReplySummaryLength) ?? ""
         self.startedAt = startedAt
         self.expiresAt = expiresAt
         self.source = source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            fromBot: try c.decode(String.self, forKey: .fromBot),
+            toBot: try c.decode(String.self, forKey: .toBot),
+            kind: try c.decode(BotInteractionKind.self, forKey: .kind),
+            summary: try c.decodeIfPresent(String.self, forKey: .summary) ?? "",
+            replySummary: try c.decodeIfPresent(String.self, forKey: .replySummary) ?? "",
+            startedAt: try c.decode(Double.self, forKey: .startedAt),
+            expiresAt: try c.decode(Double.self, forKey: .expiresAt),
+            source: try c.decode(String.self, forKey: .source)
+        )
     }
 
     /// Strips newlines and control characters, collapses repeated whitespace, and truncates to `maxLength` characters.
@@ -253,7 +378,7 @@ public struct StageInteraction: Codable, Equatable, Sendable {
     }
 
     public func jsonObject() -> [String: Any] {
-        [
+        var obj: [String: Any] = [
             "id": id,
             "from_bot": fromBot,
             "to_bot": toBot,
@@ -262,6 +387,10 @@ public struct StageInteraction: Codable, Equatable, Sendable {
             "started_at": startedAt,
             "expires_at": expiresAt
         ]
+        if !replySummary.isEmpty {
+            obj["reply_summary"] = replySummary
+        }
+        return obj
     }
 }
 
@@ -354,7 +483,7 @@ public enum InteractionRole: String, Equatable, Sendable {
     case receiver
 }
 
-/// Normalized choreography phase across a cross-bot interaction lifecycle.
+/// Normalized choreography phase across a cross-bot interaction lifecycle (v1.1 contract §1.3).
 public enum InteractionChoreographyPhase: String, Equatable, Sendable {
     case approach
     case send
@@ -364,8 +493,8 @@ public enum InteractionChoreographyPhase: String, Equatable, Sendable {
 
     public static func from(progress rawProgress: Double) -> InteractionChoreographyPhase {
         let p = min(max(rawProgress.isFinite ? rawProgress : 0.0, 0.0), 1.0)
-        if p < 0.18 { return .approach }
-        if p < 0.45 { return .send }
+        if p < 0.15 { return .approach }
+        if p < 0.38 { return .send }
         if p < 0.68 { return .inFlight }
         if p < 0.90 { return .receive }
         return .settle
@@ -373,7 +502,7 @@ public enum InteractionChoreographyPhase: String, Equatable, Sendable {
 
     public static func isTokenInFlight(progress rawProgress: Double) -> Bool {
         let p = min(max(rawProgress.isFinite ? rawProgress : 0.0, 0.0), 1.0)
-        return p >= 0.22 && p < 0.72
+        return p >= 0.38 && p < 0.68
     }
 }
 
@@ -421,41 +550,65 @@ public struct StageInteractionChoreographyCue: Equatable, Sendable {
         let tokenInFlight = InteractionChoreographyPhase.isTokenInFlight(progress: p)
 
         let baseAnimation: PetAnimationName
-        let preferredExtendedKey: String
+        let preferredExtendedKey: String?
         let fallbackBase: PetAnimationName
         let fallbackExtended: String?
 
-        switch kind {
-        case .handoff:
-            baseAnimation = .idle
-            preferredExtendedKey = "handoff"
-            fallbackBase = (role == .sender) ? .waving : .waiting
-            fallbackExtended = nil
-        case .dispatch:
-            baseAnimation = .idle
-            preferredExtendedKey = "dispatch"
-            fallbackBase = (role == .sender) ? .waving : .waiting
-            fallbackExtended = nil
-        case .worker_done:
-            baseAnimation = .idle
-            preferredExtendedKey = "worker_done"
-            fallbackBase = (role == .sender) ? .review : .waving
-            fallbackExtended = nil
-        case .question:
-            baseAnimation = .waiting
-            preferredExtendedKey = "question"
-            fallbackBase = .waiting
-            fallbackExtended = nil
-        case .reply:
-            baseAnimation = .waving
-            preferredExtendedKey = "reply"
-            fallbackBase = (role == .sender) ? .waving : .idle
-            fallbackExtended = nil
-        case .collab:
+        if kind == .collab {
             baseAnimation = .waving
             preferredExtendedKey = "collab"
             fallbackBase = .waving
             fallbackExtended = "handoff"
+        } else if role == .receiver {
+            // v1.1 two-stage receiver choreography:
+            // Stage 1 (approach / send / inFlight): ready wave preparing to catch the packet.
+            // Stage 2 (receive / settle, p >= 0.68): reply acknowledgement row 29 with legacy waving fallback.
+            baseAnimation = .waving
+            preferredExtendedKey = (phase == .receive || phase == .settle) ? "reply" : nil
+            fallbackBase = .waving
+            fallbackExtended = nil
+        } else {
+            // Sender: emit kind-specific throw pose through inFlight, then settle back to calm idle gaze.
+            let senderFinished = (phase == .receive || phase == .settle)
+            if senderFinished {
+                baseAnimation = .idle
+                preferredExtendedKey = nil
+                fallbackBase = .idle
+                fallbackExtended = nil
+            } else {
+                switch kind {
+                case .handoff:
+                    baseAnimation = .idle
+                    preferredExtendedKey = "handoff"
+                    fallbackBase = .waving
+                    fallbackExtended = nil
+                case .dispatch:
+                    baseAnimation = .idle
+                    preferredExtendedKey = "dispatch"
+                    fallbackBase = .waving
+                    fallbackExtended = nil
+                case .worker_done:
+                    baseAnimation = .idle
+                    preferredExtendedKey = "worker_done"
+                    fallbackBase = .review
+                    fallbackExtended = nil
+                case .question:
+                    baseAnimation = .waiting
+                    preferredExtendedKey = "question"
+                    fallbackBase = .waiting
+                    fallbackExtended = nil
+                case .reply:
+                    baseAnimation = .waving
+                    preferredExtendedKey = "reply"
+                    fallbackBase = .waving
+                    fallbackExtended = nil
+                case .collab:
+                    baseAnimation = .waving
+                    preferredExtendedKey = "collab"
+                    fallbackBase = .waving
+                    fallbackExtended = "handoff"
+                }
+            }
         }
 
         return StageInteractionChoreographyCue(
@@ -472,7 +625,33 @@ public struct StageInteractionChoreographyCue: Equatable, Sendable {
     }
 }
 
-/// Pure deterministic secondary micro-motion profile (bob, breath squash/stretch, tilt, spark tag).
+// MARK: - 16-bit Stage Pixel Particle Kinds (Contract §1.4)
+
+/// Discrete 16-bit pixel particle effects emitted per stage state and choreography phase.
+/// Covers every named particle in v1.1 spec §1.4 (19 explicit cases: 16 base/state + 3 collab phases).
+public enum StageParticleKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case walkDust = "walk_dust"
+    case dashDust = "dash"
+    case thought = "thought"
+    case reading = "reading"
+    case coding = "code"
+    case busy = "busy"
+    case terminal = "cmd"
+    case scan = "scan"
+    case compact = "compact"
+    case doze = "doze"
+    case zzz = "zzz"
+    case done = "done"
+    case proud = "proud"
+    case asking = "alert"
+    case waiting = "waiting"
+    case error = "error"
+    case collabSend = "collab_send"
+    case collabReady = "collab_ready"
+    case collabRecv = "collab_recv"
+}
+
+/// Pure deterministic secondary micro-motion profile (bob, breath squash/stretch, tilt, spark/particle tag).
 /// Always returns zeroed neutral values when `reduceMotion == true`.
 public struct StageSecondaryMotionProfile: Equatable, Sendable {
     public let bobY: Double
@@ -480,6 +659,7 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
     public let breathScaleY: Double
     public let tiltRad: Double
     public let sparkKind: String?
+    public let particleKind: StageParticleKind?
     public let isDozing: Bool
     public let isSleeping: Bool
 
@@ -489,6 +669,7 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
         breathScaleY: 1.0,
         tiltRad: 0.0,
         sparkKind: nil,
+        particleKind: nil,
         isDozing: false,
         isSleeping: false
     )
@@ -499,6 +680,7 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
         breathScaleY: Double,
         tiltRad: Double,
         sparkKind: String?,
+        particleKind: StageParticleKind? = nil,
         isDozing: Bool,
         isSleeping: Bool = false
     ) {
@@ -506,7 +688,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
         self.breathScaleX = breathScaleX
         self.breathScaleY = breathScaleY
         self.tiltRad = tiltRad
-        self.sparkKind = sparkKind
+        self.particleKind = particleKind ?? sparkKind.flatMap { StageParticleKind(rawValue: $0) }
+        self.sparkKind = sparkKind ?? self.particleKind?.rawValue
         self.isDozing = isDozing
         self.isSleeping = isSleeping
     }
@@ -519,7 +702,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
         interactionRole: InteractionRole?,
         interactionPhase: InteractionChoreographyPhase?,
         reduceMotion: Bool,
-        now: Double
+        now: Double,
+        isWaitingOnly: Bool = false
     ) -> StageSecondaryMotionProfile {
         if reduceMotion {
             return .neutral
@@ -533,7 +717,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                 breathScaleX: 1.02,
                 breathScaleY: 0.98,
                 tiltRad: 0.06,
-                sparkKind: "dash",
+                sparkKind: StageParticleKind.dashDust.rawValue,
+                particleKind: .dashDust,
                 isDozing: false,
                 isSleeping: false
             )
@@ -543,7 +728,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                 breathScaleX: 1.0,
                 breathScaleY: 1.0,
                 tiltRad: 0.0,
-                sparkKind: nil,
+                sparkKind: StageParticleKind.walkDust.rawValue,
+                particleKind: .walkDust,
                 isDozing: false,
                 isSleeping: false
             )
@@ -555,33 +741,62 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
             switch ixPhase {
             case .send:
                 let sign = (role == .sender) ? 1.0 : -1.0
+                let particle: StageParticleKind = (role == .sender) ? .collabSend : .collabReady
                 return StageSecondaryMotionProfile(
-                    bobY: (role == .sender ? 2.2 : 0.6),
+                    bobY: (role == .sender ? 2.2 : abs(sin(t * 7.0)) * 1.8),
                     breathScaleX: 1.0 + (role == .sender ? 0.02 : 0.0),
                     breathScaleY: 1.0 - (role == .sender ? 0.02 : 0.0),
                     tiltRad: 0.05 * sign,
-                    sparkKind: role == .sender ? "collab_send" : nil,
+                    sparkKind: particle.rawValue,
+                    particleKind: particle,
                     isDozing: false,
                     isSleeping: false
                 )
             case .receive:
                 let sign = (role == .receiver) ? 1.0 : -1.0
+                let particle: StageParticleKind? = (role == .receiver) ? .collabRecv : nil
                 return StageSecondaryMotionProfile(
                     bobY: (role == .receiver ? 1.8 : 0.4),
                     breathScaleX: 1.0,
                     breathScaleY: 1.0 + (role == .receiver ? 0.02 : 0.0),
                     tiltRad: 0.035 * sign,
-                    sparkKind: role == .receiver ? "collab_recv" : nil,
+                    sparkKind: particle?.rawValue,
+                    particleKind: particle,
                     isDozing: false,
                     isSleeping: false
                 )
-            case .approach, .inFlight, .settle:
+            case .approach:
+                let particle: StageParticleKind? = (role == .receiver) ? .collabReady : nil
                 return StageSecondaryMotionProfile(
                     bobY: abs(sin(t * 4.5)) * 0.8,
                     breathScaleX: 1.0,
                     breathScaleY: 1.0 + sin(t * 4.0) * 0.012,
                     tiltRad: (role == .sender ? 0.02 : -0.02),
-                    sparkKind: ixPhase == .inFlight ? "collab" : nil,
+                    sparkKind: particle?.rawValue,
+                    particleKind: particle,
+                    isDozing: false,
+                    isSleeping: false
+                )
+            case .inFlight:
+                let particle: StageParticleKind = (role == .receiver) ? .collabReady : .collabSend
+                return StageSecondaryMotionProfile(
+                    bobY: (role == .receiver ? abs(sin(t * 7.0)) * 1.8 : abs(sin(t * 4.5)) * 0.6),
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + sin(t * 4.0) * 0.012,
+                    tiltRad: (role == .sender ? 0.02 : -0.02),
+                    sparkKind: particle.rawValue,
+                    particleKind: particle,
+                    isDozing: false,
+                    isSleeping: false
+                )
+            case .settle:
+                return StageSecondaryMotionProfile(
+                    bobY: abs(sin(t * 4.5)) * 0.5,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + sin(t * 4.0) * 0.01,
+                    tiltRad: 0.0,
+                    sparkKind: nil,
+                    particleKind: nil,
                     isDozing: false,
                     isSleeping: false
                 )
@@ -598,7 +813,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0,
                     breathScaleY: 1.0 + w * 0.015,
                     tiltRad: 0.015,
-                    sparkKind: "code",
+                    sparkKind: StageParticleKind.coding.rawValue,
+                    particleKind: .coding,
                     isDozing: false
                 )
             case .running_cmd:
@@ -608,7 +824,19 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.015,
                     breathScaleY: 0.985,
                     tiltRad: w * 0.02,
-                    sparkKind: "cmd",
+                    sparkKind: StageParticleKind.terminal.rawValue,
+                    particleKind: .terminal,
+                    isDozing: false
+                )
+            case .running:
+                let w = sin(t * 8.0)
+                return StageSecondaryMotionProfile(
+                    bobY: abs(w) * 0.8,
+                    breathScaleX: 1.012,
+                    breathScaleY: 0.988,
+                    tiltRad: w * 0.018,
+                    sparkKind: StageParticleKind.busy.rawValue,
+                    particleKind: .busy,
                     isDozing: false
                 )
             case .thinking:
@@ -617,7 +845,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0,
                     breathScaleY: 1.0 + sin(t * 2.2) * 0.012,
                     tiltRad: sin(t * 2.2) * 0.03,
-                    sparkKind: "thought",
+                    sparkKind: StageParticleKind.thought.rawValue,
+                    particleKind: .thought,
                     isDozing: false
                 )
             case .searching:
@@ -626,7 +855,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0,
                     breathScaleY: 1.0,
                     tiltRad: sin(t * 3.5) * 0.035,
-                    sparkKind: "scan",
+                    sparkKind: StageParticleKind.scan.rawValue,
+                    particleKind: .scan,
                     isDozing: false
                 )
             case .compacting:
@@ -636,7 +866,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0 + w * 0.025,
                     breathScaleY: 1.0 - w * 0.025,
                     tiltRad: 0.0,
-                    sparkKind: "compact",
+                    sparkKind: StageParticleKind.compact.rawValue,
+                    particleKind: .compact,
                     isDozing: false
                 )
             case .reading:
@@ -646,7 +877,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0,
                     breathScaleY: 1.0 + w * 0.015,
                     tiltRad: 0.01,
-                    sparkKind: nil,
+                    sparkKind: StageParticleKind.reading.rawValue,
+                    particleKind: .reading,
                     isDozing: false
                 )
             case .asking:
@@ -655,7 +887,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0,
                     breathScaleY: 1.0 + abs(sin(t * 5.0)) * 0.02,
                     tiltRad: 0.0,
-                    sparkKind: "alert",
+                    sparkKind: StageParticleKind.asking.rawValue,
+                    particleKind: .asking,
                     isDozing: false
                 )
             case .proud:
@@ -664,7 +897,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.02,
                     breathScaleY: 1.02,
                     tiltRad: sin(t * 6.0) * 0.03,
-                    sparkKind: "proud",
+                    sparkKind: StageParticleKind.proud.rawValue,
+                    particleKind: .proud,
                     isDozing: false
                 )
             case nil:
@@ -675,16 +909,29 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleY: 1.0 + w * 0.018,
                     tiltRad: 0.0,
                     sparkKind: nil,
+                    particleKind: nil,
                     isDozing: false
                 )
             }
         case .waiting, .entering(next: .waiting):
+            if isWaitingOnly {
+                return StageSecondaryMotionProfile(
+                    bobY: abs(sin(t * 2.6)) * 0.7,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + sin(t * 2.4) * 0.012,
+                    tiltRad: 0.0,
+                    sparkKind: StageParticleKind.waiting.rawValue,
+                    particleKind: .waiting,
+                    isDozing: false
+                )
+            }
             return StageSecondaryMotionProfile(
                 bobY: abs(sin(t * 5.0)) * 1.6,
                 breathScaleX: 1.0,
                 breathScaleY: 1.0 + abs(sin(t * 5.0)) * 0.02,
                 tiltRad: sin(t * 2.5) * 0.02,
-                sparkKind: "alert",
+                sparkKind: StageParticleKind.asking.rawValue,
+                particleKind: .asking,
                 isDozing: false
             )
         case .failed, .entering(next: .failed):
@@ -693,17 +940,20 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                 breathScaleX: 1.02,
                 breathScaleY: 0.97,
                 tiltRad: sin(t * 18.0) * 0.04,
-                sparkKind: "error",
+                sparkKind: StageParticleKind.error.rawValue,
+                particleKind: .error,
                 isDozing: false
             )
         case .reviewing, .entering(next: .reviewing):
             let amp = (activity == .proud) ? 2.8 : 1.5
+            let particle: StageParticleKind = (activity == .proud) ? .proud : .done
             return StageSecondaryMotionProfile(
                 bobY: abs(sin(t * 6.0)) * amp,
                 breathScaleX: 1.01,
                 breathScaleY: 1.015,
                 tiltRad: sin(t * 4.0) * 0.025,
-                sparkKind: activity == .proud ? "proud" : "done",
+                sparkKind: particle.rawValue,
+                particleKind: particle,
                 isDozing: false
             )
         case .duty, .roaming, .entering(next: .duty), .entering(next: .roaming):
@@ -714,7 +964,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0 - w * 0.02,
                     breathScaleY: 1.0 + w * 0.03,
                     tiltRad: 0.04,
-                    sparkKind: "zzz",
+                    sparkKind: StageParticleKind.zzz.rawValue,
+                    particleKind: .zzz,
                     isDozing: false,
                     isSleeping: true
                 )
@@ -726,7 +977,8 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                     breathScaleX: 1.0 - w * 0.015,
                     breathScaleY: 1.0 + w * 0.022,
                     tiltRad: 0.025,
-                    sparkKind: "doze",
+                    sparkKind: StageParticleKind.doze.rawValue,
+                    particleKind: .doze,
                     isDozing: true,
                     isSleeping: false
                 )
@@ -738,6 +990,7 @@ public struct StageSecondaryMotionProfile: Equatable, Sendable {
                 breathScaleY: 1.0 + w * 0.012,
                 tiltRad: 0.0,
                 sparkKind: nil,
+                particleKind: nil,
                 isDozing: false,
                 isSleeping: false
             )
@@ -845,6 +1098,8 @@ public enum StageAnimationPolicy {
 
         if let ixKind = activeInteractionKind,
            phase != .leaving,
+           phase != .failed,
+           phase != .entering(next: .failed),
            activity != .asking,
            phase != .waiting,
            phase != .entering(next: .waiting) {
@@ -918,6 +1173,9 @@ public enum StageAnimationPolicy {
             if activity == .proud {
                 return AnimationSelection(baseAnimation: .review, preferredExtendedKey: "proud", movement: .stationary)
             }
+            if activity == .running {
+                return AnimationSelection(baseAnimation: .running, preferredExtendedKey: nil, movement: .stationary)
+            }
             if activity == .running_cmd {
                 return AnimationSelection(baseAnimation: .running, preferredExtendedKey: "running_cmd", movement: .stationary)
             }
@@ -927,7 +1185,7 @@ public enum StageAnimationPolicy {
                 movement: .stationary
             )
         case .waiting:
-            let extKey = (activity == .asking) ? "asking" : activity?.rawValue
+            let extKey = (activity == .asking) ? "asking" : nil
             return AnimationSelection(baseAnimation: .waiting, preferredExtendedKey: extKey, movement: .stationary)
         case .failed:
             return AnimationSelection(baseAnimation: .failed, preferredExtendedKey: nil, movement: .stationary)

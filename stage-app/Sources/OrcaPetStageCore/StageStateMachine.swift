@@ -63,6 +63,12 @@ public struct PetBubble: Equatable, Sendable {
     public var text: String
     public var kind: BubbleKind
     public var isFromTTS: Bool
+    /// `true` when this bubble is an agent-authored persona line (`bubble_source: "agent_say"`).
+    public var isAgentSay: Bool
+    /// `true` while the agent_say countdown is suspended waiting for the turn's `done`/`failed` event.
+    public var isAgentSayPendingDone: Bool
+    /// Event id that produced this agent_say line (identity for change detection / release watchdog).
+    public var agentSayEventId: String?
     /// `true` ONLY when this bubble was observed while TTS audio was actively streaming/playing.
     /// Fixed-duration bubbles (`playing: false`, demo, `/bubble`) keep `wasStreamingTTS = false`
     /// so their configured `durationSec` is never cut short to `ttsPostPlayHoldSec`.
@@ -83,6 +89,9 @@ public struct PetBubble: Equatable, Sendable {
         text: String,
         kind: BubbleKind,
         isFromTTS: Bool,
+        isAgentSay: Bool = false,
+        isAgentSayPendingDone: Bool = false,
+        agentSayEventId: String? = nil,
         wasStreamingTTS: Bool = false,
         source: String? = nil,
         ttsDedupKey: String? = nil,
@@ -96,6 +105,9 @@ public struct PetBubble: Equatable, Sendable {
         self.text = text
         self.kind = kind
         self.isFromTTS = isFromTTS
+        self.isAgentSay = isAgentSay
+        self.isAgentSayPendingDone = isAgentSayPendingDone
+        self.agentSayEventId = agentSayEventId
         self.wasStreamingTTS = wasStreamingTTS
         self.source = source
         self.ttsDedupKey = ttsDedupKey
@@ -250,6 +262,16 @@ public struct StageBotState: Equatable, Sendable {
     public var recallShowcaseUntil: Double? = nil
     /// True strictly for the ephemeral onboarding guide pet (`stage-guide`); never registered or persisted.
     public var isEphemeralGuide: Bool = false
+    /// P0-1: `true` when `urgency == .asking` came from non-asking `waiting`/`blocked` (renders Row 6 `waiting` instead of Row 14 `asking`).
+    public var isWaitingOnly: Bool = false
+    /// Goal 3: Timestamp until which incoming `working` events must NOT replace the receiver's interaction pose/bubble.
+    public var interactionProtectionUntil: Double? = nil
+    /// P1-6: Effective click hop duration synced to the active skin's `jumping` frame total duration.
+    public var effectiveClickHopDurationSec: Double = StageStateMachine.clickHopDurationSec
+    /// P1-1: Per-idle-period one-shot latch guaranteeing `transition_sleep_in` plays cleanly once when crossing 45s.
+    public var sleepInTransitionPlayed: Bool = false
+    /// Goal 2: Sanitized winning session summary line for bubble display.
+    public var winningSummary: String? = nil
 
     public var isAnchored: Bool {
         placement != nil
@@ -319,6 +341,7 @@ public struct StageBotState: Equatable, Sendable {
             "bubble_text": bubble?.text as Any? ?? NSNull(),
             "bubble_kind": bubble?.kind.rawValue as Any? ?? NSNull(),
             "bubble_from_tts": bubble?.isFromTTS ?? false,
+            "bubble_is_agent_say": bubble?.isAgentSay ?? false,
             "bubble_source": bubble?.source as Any? ?? NSNull(),
             "bubble_alpha": bubble.map { ($0.alpha * 100.0).rounded() / 100.0 } as Any? ?? NSNull()
         ]
@@ -378,6 +401,8 @@ public final class StageStateMachine: @unchecked Sendable {
     public static let activityMinDisplaySec: Double = 1.0
     public static let activityHoldAfterClearSec: Double = 5.0
     public static let idleAutoThinkingWindowSec: Double = 7.0
+    public static let idleAutoRunningWindowSec: Double = 4.0
+    public static let idleAutoTailRestSec: Double = 1.0
     public static let idleAutoRestWindowSec: Double = 3.0
     public static let idleAutoLeadRestSec: Double = 2.0
     public static let dozeAfterIdleSec: Double = 45.0
@@ -395,6 +420,8 @@ public final class StageStateMachine: @unchecked Sendable {
     public static let asyncAskWindowSec: Double = 5.0
     public static let interactionDefaultDurationSec: Double = 7.0
     public static let interactionReplyDelaySec: Double = 1.2
+    public static let interactionReplyProgressThreshold: Double = 0.66
+    public static let interactionReceiverProtectionSec: Double = 2.8
     public static let maxInteractionPairSpacingPt: Double = 240.0
     public static let collabDurationSec: Double = 4.5
     public static let collabPairWindowSec: Double = 4.0
@@ -407,11 +434,17 @@ public final class StageStateMachine: @unchecked Sendable {
     public static let clickSpeechRenewHoldSec: Double = 1.5
     public static let maxReviewHoldSec: Double = 14.0
     public static let maxBubbleHardTTLSec: Double = 14.0
+    /// Watchdog cap for a suspended `agent_say` bubble while the turn is still working (abnormal-disconnect release).
+    public static let agentSayPendingSafetyCapSec: Double = 120.0
+    /// Minimum post-`done` dwell for an `agent_say` bubble (aligned with the finished-output settle point).
+    public static let agentSayDoneMinDwellSec: Double = 8.0
+    /// Default dwell for a standalone `agent_say` (no active working turn / no following `done`).
+    public static let agentSayStandaloneDwellSec: Double = 8.0
     public static let externalActiveTTLSec: Double = 20.0 * 60.0
     public static let lateTTSUpgradeWindowSec: Double = 6.0
     public static let clickBubbleDurationSec: Double = 4.2
-    public static let clickReactionDurationSec: Double = 1.15
-    public static let clickHopDurationSec: Double = 0.42
+    public static let clickReactionDurationSec: Double = 1.61
+    public static let clickHopDurationSec: Double = 0.77
     public static let recallShowcaseDurationSec: Double = 6.0
 
     public private(set) var config: StageConfig
@@ -445,6 +478,7 @@ public final class StageStateMachine: @unchecked Sendable {
 
     private let stateStore: PetStateStore?
     private var frameDurationsProvider: (String, PetAnimationName) -> [Double]
+    private var extendedFrameDurationsProvider: (String, String) -> [Double]? = { _, _ in nil }
     private var shouldLoopProvider: (String, PetAnimationName, String?) -> Bool = { _, _, _ in true }
     private var hasExtendedAnimationProvider: (String, String?) -> Bool = { _, _ in false }
     private var strollCounter: UInt64 = 0
@@ -465,6 +499,9 @@ public final class StageStateMachine: @unchecked Sendable {
     private var askingEpisodeByBot: [String: String] = [:]
     private var soundEpisodeSeq: UInt64 = 0
     private var recentWorkEndByBot: [String: Double] = [:]
+    /// Last released (safety-capped or expired) `agent_say` bubble identity per bot, preventing the
+    /// same summary from re-appearing while its winning session is stuck in `working`.
+    private var releasedAgentSayByBot: [String: String] = [:]
     private var lastGlobalCollabAt: Double = -.greatestFiniteMagnitude
     private var lastPairCollabAt: [String: Double] = [:]
 
@@ -500,6 +537,10 @@ public final class StageStateMachine: @unchecked Sendable {
 
     public func setFrameDurationsProvider(_ provider: @escaping (String, PetAnimationName) -> [Double]) {
         self.frameDurationsProvider = provider
+    }
+
+    public func setExtendedFrameDurationsProvider(_ provider: @escaping (String, String) -> [Double]?) {
+        self.extendedFrameDurationsProvider = provider
     }
 
     public func setShouldLoopProvider(_ provider: @escaping (String, PetAnimationName, String?) -> Bool) {
@@ -572,7 +613,7 @@ public final class StageStateMachine: @unchecked Sendable {
 
     private static func isHoldableWorkActivity(_ activity: BotActivityKind) -> Bool {
         switch activity {
-        case .thinking, .reading, .coding, .running_cmd, .searching, .compacting:
+        case .thinking, .reading, .coding, .running, .running_cmd, .searching, .compacting:
             return true
         case .asking, .proud:
             return false
@@ -611,12 +652,21 @@ public final class StageStateMachine: @unchecked Sendable {
             }
             if state.phase == .working, !state.isMoving {
                 let elapsed = max(0.0, now - state.phaseEnteredAt)
-                let cycle = Self.idleAutoThinkingWindowSec + Self.idleAutoRestWindowSec
+                let cycle = Self.idleAutoLeadRestSec
+                    + Self.idleAutoThinkingWindowSec
+                    + Self.idleAutoRunningWindowSec
+                    + Self.idleAutoTailRestSec
                 let pos = elapsed.truncatingRemainder(dividingBy: cycle)
-                // 10s cycle: [0, 2) idle, [2, 9) thinking (7.0s), [9, 10) idle (total rest 3.0s).
-                let inThinking = (pos >= Self.idleAutoLeadRestSec)
-                    && (pos < Self.idleAutoLeadRestSec + Self.idleAutoThinkingWindowSec)
-                return inThinking ? .thinking : nil
+                // 14s cycle: [0, 2) idle, [2, 9) thinking (7.0s), [9, 13) running (4.0s), [13, 14) idle (total rest 3.0s).
+                if pos >= Self.idleAutoLeadRestSec
+                    && pos < Self.idleAutoLeadRestSec + Self.idleAutoThinkingWindowSec {
+                    return .thinking
+                }
+                if pos >= Self.idleAutoLeadRestSec + Self.idleAutoThinkingWindowSec
+                    && pos < Self.idleAutoLeadRestSec + Self.idleAutoThinkingWindowSec + Self.idleAutoRunningWindowSec {
+                    return .running
+                }
+                return nil
             }
             return nil
         }()
@@ -652,8 +702,13 @@ public final class StageStateMachine: @unchecked Sendable {
         now: Double = Date().timeIntervalSince1970
     ) -> StageSecondaryMotionProfile {
         guard let state = bots[botId] else { return .neutral }
+        let activityLevel = config.animationActivity
+        if activityLevel.isStaticOff {
+            return .neutral
+        }
         let idleDur = state.idleCalmSince.map { max(0.0, now - $0) } ?? 0.0
-        return StageSecondaryMotionProfile.resolve(
+        let cadence = max(0.25, activityLevel.cadenceScale)
+        let raw = StageSecondaryMotionProfile.resolve(
             phase: state.phase,
             activity: resolvedDisplayActivity(for: state, now: now),
             gait: state.locomotionGait,
@@ -661,7 +716,20 @@ public final class StageStateMachine: @unchecked Sendable {
             interactionRole: state.interactionRole,
             interactionPhase: state.interactionCue?.phase,
             reduceMotion: reduceMotion,
-            now: now
+            now: now * cadence,
+            isWaitingOnly: state.isWaitingOnly
+        )
+        let amp = activityLevel.motionAmplitudeScale
+        guard amp < 0.999 else { return raw }
+        return StageSecondaryMotionProfile(
+            bobY: raw.bobY * amp,
+            breathScaleX: 1.0 + (raw.breathScaleX - 1.0) * amp,
+            breathScaleY: 1.0 + (raw.breathScaleY - 1.0) * amp,
+            tiltRad: raw.tiltRad * amp,
+            sparkKind: raw.sparkKind,
+            particleKind: raw.particleKind,
+            isDozing: raw.isDozing,
+            isSleeping: raw.isSleeping
         )
     }
 
@@ -796,6 +864,9 @@ public final class StageStateMachine: @unchecked Sendable {
         if !isStageVisible {
             return false
         }
+        if config.animationActivity.isStaticOff {
+            return bots.values.contains { $0.isVisibleOnStage && $0.isDragging }
+        }
         if activeInteractionsById.values.contains(where: { record in
             guard now < record.interaction.expiresAt else { return false }
             let fromVisible = bots[record.interaction.fromBot]?.isVisibleOnStage ?? false
@@ -816,6 +887,7 @@ public final class StageStateMachine: @unchecked Sendable {
             }
             if let dropAt = state.lastDropAt, (now - dropAt) <= Self.landingSquashSec + 0.04 { return true }
             if let reactEnd = state.clickReactionEndsAt, now < reactEnd { return true }
+            if let pulse = transitionPulseByBot[state.botId], now < pulse.endsAt { return true }
             switch state.phase {
             case .entering, .leaving:
                 return true
@@ -920,6 +992,30 @@ public final class StageStateMachine: @unchecked Sendable {
 
         if !next.interactionEffectsEnabled {
             clearAllInteractions()
+        }
+
+        if next.animationActivity.isStaticOff {
+            for botId in Array(bots.keys) {
+                guard var state = bots[botId], !state.isDragging else { continue }
+                state.isMoving = false
+                state.lastDisplacementPt = 0.0
+                state.locomotionGait = .stationary
+                state.targetX = state.x
+                state.anchoredTargetX = state.anchoredX
+                state.clickReactionStartedAt = nil
+                state.clickReactionEndsAt = nil
+                state.dutyWaveEndsAt = nil
+                state.frameIndex = 0
+                state.frameElapsed = 0.0
+                if case .entering(let nextPhase) = state.phase {
+                    applySteadyPhase(&state, next: nextPhase, now: now)
+                } else if state.phase != .leaving {
+                    syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
+                }
+                state.frameIndex = 0
+                state.frameElapsed = 0.0
+                bots[botId] = state
+            }
         }
 
         if oldDuty != next.dutyBot {
@@ -1916,6 +2012,7 @@ public final class StageStateMachine: @unchecked Sendable {
         askingEpisodeByBot.removeAll()
         recentWorkEndByBot.removeAll()
         recentClickSpeechByBot.removeAll()
+        releasedAgentSayByBot.removeAll()
         lastSnapshot = nil
         lastDisplayDecision = nil
         lastOrcaSplitNamedBots = nil
@@ -2130,7 +2227,8 @@ public final class StageStateMachine: @unchecked Sendable {
             }
             let prevUrgency = lastProjectedUrgencyByEntity[desc.entityId]
             if !desc.isHidden && !isNestedSuppressed {
-                if desc.urgency == .asking {
+                let isExplicitAskingDesc = desc.winningSession.map { $0.state == .asking || desc.activity == .asking } ?? true
+                if desc.urgency == .asking && isExplicitAskingDesc {
                     let winner = desc.winningSession
                     let prevAsking = activeAskingSessionByEntity[desc.entityId]
                     let isSameEpisode: Bool = {
@@ -2218,12 +2316,27 @@ public final class StageStateMachine: @unchecked Sendable {
             if immediateExit {
                 lingerTracker.clear(entityId: desc.entityId)
             }
+            // Agent-output settle alignment: when this turn carries an `agent_say` persona bubble,
+            // the pet must linger at least as long as the bubble's post-`done` dwell so the pet
+            // never exits before the settled bubble finishes its full display window.
+            let baseLingerSeconds = behaviorPolicy.effectiveLingerSeconds(for: desc.entityId)
+            let hasAgentSayBubble: Bool = {
+                if let winner = effectiveWinner,
+                   winner.bubbleSource == .agentSay,
+                   winner.summary?.isEmpty == false {
+                    return true
+                }
+                return bots[desc.entityId]?.bubble?.isAgentSay == true
+            }()
+            let effectiveLingerSeconds = hasAgentSayBubble
+                ? max(baseLingerSeconds, Self.agentSayDoneMinDwellSec)
+                : baseLingerSeconds
             let lingerDecision: StageBotLingerTracker.Decision = immediateExit
                 ? .none
                 : lingerTracker.evaluate(
                     entityId: desc.entityId,
                     urgency: effectiveUrgency,
-                    lingerSeconds: behaviorPolicy.effectiveLingerSeconds(for: desc.entityId),
+                    lingerSeconds: effectiveLingerSeconds,
                     isHidden: desc.isHidden,
                     now: now
                 )
@@ -2357,12 +2470,21 @@ public final class StageStateMachine: @unchecked Sendable {
                     maxLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
                 )
             }
+            let isExplicitAsking: Bool = {
+                if effectiveUrgency != .asking { return false }
+                if let winner = effectiveWinner {
+                    return winner.state == .asking || effectiveActivity == .asking
+                }
+                return true
+            }()
+            let isWaitingOnly = (effectiveUrgency == .asking && !isExplicitAsking)
             let badgeSpec = SessionBadgeSpec.from(
                 count: effectiveBadgeCount,
                 hasAsking: effectiveUrgency == .asking
             )
             let resolvedActivity: BotActivityKind? = {
-                if effectiveUrgency == .asking { return .asking }
+                if isExplicitAsking { return .asking }
+                if isWaitingOnly { return nil }
                 if effectiveUrgency == .failed { return nil }
                 return effectiveActivity
             }()
@@ -2439,6 +2561,8 @@ public final class StageStateMachine: @unchecked Sendable {
             state.harness = desc.harness
             state.urgency = effectiveUrgency
             state.activity = resolvedActivity
+            state.isWaitingOnly = isWaitingOnly
+            state.winningSummary = effectiveWinner?.summary
             state.activeSessionCount = effectiveActiveCount
             state.badgeCount = effectiveBadgeCount
             state.badgeSpec = badgeSpec
@@ -2474,6 +2598,10 @@ public final class StageStateMachine: @unchecked Sendable {
             }
 
             // Transition phase cleanly without restarting entry walk or overwriting `asking`.
+            let inInteractionProtection = state.interactionProtectionUntil.map { now < $0 } ?? false
+            if effectiveUrgency == .asking || effectiveUrgency == .failed {
+                state.interactionProtectionUntil = nil
+            }
             if state.phase == .leaving {
                 state.phase = (state.isAnchored || !entityVisible || abs(state.targetX - state.x) <= StageAnimationPolicy.movementEpsilonPt)
                     ? .roaming
@@ -2487,12 +2615,18 @@ public final class StageStateMachine: @unchecked Sendable {
                     let wasCalm = (prevPhase == .roaming || prevPhase == .duty)
                     let wokeFromDoze = state.idleCalmSince.map { (now - $0) >= Self.dozeAfterIdleSec } ?? false
                     state.idleCalmSince = nil
+                    state.sleepInTransitionPlayed = false
+                    state.dutyWaveEndsAt = nil
                     state.phase = .working
                     state.savedReminderBubble = nil
-                    if wokeFromDoze {
-                        transitionPulseByBot[desc.entityId] = ("transition_wake_up", now + Self.transitionPulseDurationSec)
-                    } else if wasExisting && wasCalm && resolvedActivity == nil {
-                        transitionPulseByBot[desc.entityId] = ("transition_work_in", now + Self.transitionPulseDurationSec)
+                    if !inInteractionProtection && state.activeInteractionId == nil {
+                        if wokeFromDoze {
+                            let dur = transitionDurationSec(for: desc.entityId, key: "transition_wake_up")
+                            transitionPulseByBot[desc.entityId] = ("transition_wake_up", now + dur)
+                        } else if wasExisting && wasCalm && (resolvedActivity == nil || resolvedActivity == .thinking) {
+                            let dur = transitionDurationSec(for: desc.entityId, key: "transition_work_in")
+                            transitionPulseByBot[desc.entityId] = ("transition_work_in", now + dur)
+                        }
                     }
                     if prevStateUrgency != .working || state.taskStartedAt == nil {
                         state.taskStartedAt = now
@@ -2500,6 +2634,8 @@ public final class StageStateMachine: @unchecked Sendable {
                     }
                 case .waiting:
                     state.idleCalmSince = nil
+                    state.sleepInTransitionPlayed = false
+                    state.dutyWaveEndsAt = nil
                     state.phase = .waiting
                     if effectiveUrgency == .asking && state.activeInteractionId == nil && state.isAnchored {
                         state.anchoredTargetX = state.anchoredX
@@ -2509,6 +2645,8 @@ public final class StageStateMachine: @unchecked Sendable {
                     }
                 case .failed:
                     state.idleCalmSince = nil
+                    state.sleepInTransitionPlayed = false
+                    state.dutyWaveEndsAt = nil
                     state.phase = .failed
                     state.savedReminderBubble = nil
                     if prevStateUrgency != .failed {
@@ -2517,6 +2655,8 @@ public final class StageStateMachine: @unchecked Sendable {
                 case .reviewing:
                     activityHoldByBot.removeValue(forKey: desc.entityId)
                     state.idleCalmSince = nil
+                    state.sleepInTransitionPlayed = false
+                    state.dutyWaveEndsAt = nil
                     state.phase = .reviewing
                     state.savedReminderBubble = nil
                     if prevStateUrgency != .done {
@@ -2524,13 +2664,18 @@ public final class StageStateMachine: @unchecked Sendable {
                     }
                 case .roaming, .duty:
                     activityHoldByBot.removeValue(forKey: desc.entityId)
-                    if prevPhase == .working {
-                        transitionPulseByBot[desc.entityId] = ("transition_work_out", now + Self.transitionPulseDurationSec)
+                    if prevPhase == .working || prevPhase == .reviewing {
+                        let dur = transitionDurationSec(for: desc.entityId, key: "transition_work_out")
+                        transitionPulseByBot[desc.entityId] = ("transition_work_out", now + dur)
                     }
                     if state.idleCalmSince == nil {
                         state.idleCalmSince = now
+                        state.sleepInTransitionPlayed = false
                     }
                     state.phase = .roaming
+                    if state.isPinned && state.nextDutyWaveAt == nil {
+                        state.nextDutyWaveAt = now + 22.0
+                    }
                     state.savedReminderBubble = nil
                     if prevStateUrgency != .idle {
                         state.phaseEnteredAt = now
@@ -2550,21 +2695,40 @@ public final class StageStateMachine: @unchecked Sendable {
             // Project bubble safely: `asking` is strictly protected against done/proud/collab/TTS overwrites.
             let isTTSPlayingNow = isTTSPlaying(botId: state.botId, now: now)
                 || (state.bubble?.isFromTTS == true && (state.bubble?.effectiveExpiresAt ?? 0.0) > now)
-            state.speechSuppressedByAsking = (effectiveUrgency == .asking) && isTTSPlayingNow
+            state.speechSuppressedByAsking = (effectiveUrgency == .asking && !isWaitingOnly) && isTTSPlayingNow
+
+            // `agent_say` persona bubble inputs from the winning session summary latch.
+            let winnerAgentSayEventId = effectiveWinner?.summaryEventId ?? effectiveWinner?.lastEventId
+            let winnerAgentSayHoldsUntilDone = effectiveWinner?.agentSayHoldUntilDone ?? false
+            let agentSayText: String? = (effectiveWinner?.bubbleSource == .agentSay)
+                ? BubbleLineSanitizer.sanitize(
+                    effectiveWinner?.summary,
+                    maxLength: BubbleLineSanitizer.agentSayMaxLength
+                )
+                : nil
+            let agentSaySettleDwell = max(config.bubbleDurationSec, Self.agentSayDoneMinDwellSec)
 
             if effectiveUrgency == .asking {
+                let bubbleKind: BubbleKind = isWaitingOnly ? .waiting : .asking
+                let defaultWaitText = isWaitingOnly
+                    ? (snapshot.language == .zh ? "等待响应中" : "Waiting")
+                    : (snapshot.language == .zh ? "等你确认" : "Needs you")
                 let text = SessionStore.formatBubbleText(
                     urgency: .asking,
                     basename: safeBasename,
                     badgeCount: effectiveBadgeCount,
                     language: snapshot.language,
-                    maxBasenameLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
-                ) ?? (snapshot.language == .zh ? "等你确认" : "Needs you")
+                    maxBasenameLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength,
+                    summary: effectiveWinner?.summary,
+                    state: effectiveWinner?.state,
+                    activity: resolvedActivity,
+                    seed: effectiveWinner?.lastEventId
+                ) ?? defaultWaitText
                 if state.bubble?.source == "pet-click" {
-                    // User click stays briefly visible; `.asking` reminder is saved for automatic restoration.
+                    // User click stays briefly visible; `.asking` / `.waiting` reminder is saved for automatic restoration.
                     state.savedReminderBubble = PetBubble(
                         text: text,
-                        kind: .asking,
+                        kind: bubbleKind,
                         isFromTTS: false,
                         wasStreamingTTS: false,
                         createdAt: state.savedReminderBubble?.createdAt ?? now,
@@ -2575,10 +2739,10 @@ public final class StageStateMachine: @unchecked Sendable {
                         badgeLabel: badgeSpec?.label
                     )
                 } else {
-                    let preservedCreated = (state.bubble?.kind == .asking) ? (state.bubble?.createdAt ?? now) : now
+                    let preservedCreated = (state.bubble?.kind == bubbleKind) ? (state.bubble?.createdAt ?? now) : now
                     state.bubble = PetBubble(
                         text: text,
-                        kind: .asking,
+                        kind: bubbleKind,
                         isFromTTS: false,
                         wasStreamingTTS: false,
                         createdAt: preservedCreated,
@@ -2592,14 +2756,28 @@ public final class StageStateMachine: @unchecked Sendable {
                     state.activeTTSUtterance = nil
                 }
             } else if effectiveUrgency == .failed {
-                if state.bubble?.source != "pet-click" {
+                if var existing = state.bubble, existing.isAgentSay {
+                    if existing.isAgentSayPendingDone {
+                        let exp = now + agentSaySettleDwell
+                        existing.expiresAt = exp
+                        existing.hardExpiresAt = exp
+                        existing.isAgentSayPendingDone = false
+                    }
+                    existing.cwdBasename = safeBasename
+                    existing.badgeLabel = badgeSpec?.label
+                    state.bubble = existing
+                } else if state.bubble?.source != "pet-click" && !isTTSPlayingNow {
                     let text = SessionStore.formatBubbleText(
                         urgency: .failed,
                         basename: safeBasename,
                         badgeCount: effectiveBadgeCount,
                         language: snapshot.language,
-                        maxBasenameLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
-                    ) ?? (snapshot.language == .zh ? "出错了" : "Failed")
+                        maxBasenameLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength,
+                        summary: effectiveWinner?.summary,
+                        state: effectiveWinner?.state,
+                        activity: resolvedActivity,
+                        seed: effectiveWinner?.lastEventId
+                    ) ?? (snapshot.language == .zh ? "这边卡住了，看一眼？" : "Hit a snag here")
                     let exp = state.phaseEnteredAt + Self.failedHoldSec
                     state.bubble = PetBubble(
                         text: text,
@@ -2615,14 +2793,57 @@ public final class StageStateMachine: @unchecked Sendable {
                     )
                 }
             } else if effectiveUrgency == .done {
-                if state.bubble?.source != "pet-click" && state.bubble?.isFromTTS != true && state.bubble?.kind != .interaction {
+                if var existing = state.bubble, existing.isAgentSay {
+                    // Agent finished: NEVER overwrite the persona line with the generic done text.
+                    // Start the settle countdown from this `done` arrival (`now`) and keep it stable.
+                    if existing.isAgentSayPendingDone {
+                        let exp = now + agentSaySettleDwell
+                        existing.expiresAt = exp
+                        existing.hardExpiresAt = exp
+                        existing.isAgentSayPendingDone = false
+                        if let id = existing.agentSayEventId, releasedAgentSayByBot[state.botId] == id {
+                            releasedAgentSayByBot.removeValue(forKey: state.botId)
+                        }
+                    }
+                    existing.cwdBasename = safeBasename
+                    existing.badgeLabel = badgeSpec?.label
+                    state.bubble = existing
+                } else if let sayText = agentSayText,
+                          !isTTSPlayingNow,
+                          state.bubble?.kind != .interaction,
+                          state.bubble?.isFromTTS != true {
+                    // Latch survived a safety release (or bubble was cleared): settle a fresh post-done bubble.
+                    let exp = now + agentSaySettleDwell
+                    state.bubble = PetBubble(
+                        text: sayText,
+                        kind: .chat,
+                        isFromTTS: false,
+                        isAgentSay: true,
+                        isAgentSayPendingDone: false,
+                        agentSayEventId: winnerAgentSayEventId,
+                        source: "agent_say",
+                        createdAt: now,
+                        expiresAt: exp,
+                        hardExpiresAt: exp,
+                        alpha: 1.0,
+                        cwdBasename: safeBasename,
+                        badgeLabel: badgeSpec?.label
+                    )
+                    if let id = winnerAgentSayEventId, releasedAgentSayByBot[state.botId] == id {
+                        releasedAgentSayByBot.removeValue(forKey: state.botId)
+                    }
+                } else if state.bubble?.source != "pet-click" && !isTTSPlayingNow && state.bubble?.kind != .interaction {
                     let text = SessionStore.formatBubbleText(
                         urgency: .done,
                         basename: safeBasename,
                         badgeCount: effectiveBadgeCount,
                         language: snapshot.language,
-                        maxBasenameLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
-                    ) ?? (snapshot.language == .zh ? "完成" : "Done")
+                        maxBasenameLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength,
+                        summary: effectiveWinner?.summary,
+                        state: effectiveWinner?.state,
+                        activity: resolvedActivity,
+                        seed: effectiveWinner?.lastEventId
+                    ) ?? (snapshot.language == .zh ? "这一轮搞定了" : "All wrapped up")
                     let hold = (resolvedActivity == .proud)
                         ? max(config.bubbleDurationSec, Self.proudHoldSec)
                         : config.bubbleDurationSec
@@ -2641,14 +2862,79 @@ public final class StageStateMachine: @unchecked Sendable {
                     )
                 }
             } else if effectiveUrgency == .working {
-                // Calm working posture: clear stale asking/done/failed bubbles while preserving active click/TTS bubbles.
-                if let b = state.bubble, b.kind == .asking || b.kind == .waiting || b.kind == .done || b.kind == .failed {
-                    state.bubble = nil
-                }
-                if var b = state.bubble {
-                    b.cwdBasename = safeBasename
-                    b.badgeLabel = badgeSpec?.label
-                    state.bubble = b
+                let existingAgentSay = state.bubble?.isAgentSay == true
+                    && state.bubble?.agentSayEventId == winnerAgentSayEventId
+                    && (agentSayText == nil || state.bubble?.text == agentSayText)
+                if let sayText = agentSayText, winnerAgentSayHoldsUntilDone {
+                    // Primary persona bubble during the whole working turn: countdown suspended until `done`.
+                    if existingAgentSay, var bubble = state.bubble {
+                        bubble.isAgentSayPendingDone = true
+                        bubble.cwdBasename = safeBasename
+                        bubble.badgeLabel = badgeSpec?.label
+                        state.bubble = bubble
+                    } else if releasedAgentSayByBot[state.botId] != winnerAgentSayEventId {
+                        let cap = now + Self.agentSayPendingSafetyCapSec
+                        state.bubble = PetBubble(
+                            text: sayText,
+                            kind: .chat,
+                            isFromTTS: false,
+                            isAgentSay: true,
+                            isAgentSayPendingDone: true,
+                            agentSayEventId: winnerAgentSayEventId,
+                            source: "agent_say",
+                            createdAt: now,
+                            expiresAt: nil,
+                            hardExpiresAt: cap,
+                            alpha: 1.0,
+                            cwdBasename: safeBasename,
+                            badgeLabel: badgeSpec?.label
+                        )
+                        state.activeTTSUtterance = nil
+                        if let id = winnerAgentSayEventId, releasedAgentSayByBot[state.botId] == id {
+                            releasedAgentSayByBot.removeValue(forKey: state.botId)
+                        }
+                    }
+                } else if let sayText = agentSayText, !winnerAgentSayHoldsUntilDone {
+                    // Standalone agent_say (no active turn to wait for): fixed default dwell.
+                    if !existingAgentSay, releasedAgentSayByBot[state.botId] != winnerAgentSayEventId {
+                        let exp = now + Self.agentSayStandaloneDwellSec
+                        state.bubble = PetBubble(
+                            text: sayText,
+                            kind: .chat,
+                            isFromTTS: false,
+                            isAgentSay: true,
+                            isAgentSayPendingDone: false,
+                            agentSayEventId: winnerAgentSayEventId,
+                            source: "agent_say",
+                            createdAt: now,
+                            expiresAt: exp,
+                            hardExpiresAt: exp,
+                            alpha: 1.0,
+                            cwdBasename: safeBasename,
+                            badgeLabel: badgeSpec?.label
+                        )
+                    }
+                } else if state.bubble?.isAgentSay == true {
+                    // Keep a live persona bubble until its own expiry/release; just refresh metadata.
+                    if var b = state.bubble {
+                        b.cwdBasename = safeBasename
+                        b.badgeLabel = badgeSpec?.label
+                        state.bubble = b
+                    }
+                } else {
+                    // Calm working posture: clear stale asking/done/failed bubbles while preserving active click/TTS
+                    // and receiver interaction reply bubbles during the 2.8s protection window.
+                    if let b = state.bubble, b.kind == .asking || b.kind == .waiting || b.kind == .done || b.kind == .failed {
+                        state.bubble = nil
+                    }
+                    if !inInteractionProtection && state.activeInteractionId == nil, state.bubble?.kind == .interaction {
+                        state.bubble = nil
+                    }
+                    if var b = state.bubble {
+                        b.cwdBasename = safeBasename
+                        b.badgeLabel = badgeSpec?.label
+                        state.bubble = b
+                    }
                 }
             } else {
                 // Idle pinned entity: clear stale status bubbles while keeping active click/TTS/interaction bubbles.
@@ -3006,6 +3292,7 @@ public final class StageStateMachine: @unchecked Sendable {
                 toBot: toId,
                 kind: item.kind,
                 summary: item.summary,
+                replySummary: item.replySummary,
                 startedAt: Double(item.startedAtMs) / 1000.0,
                 expiresAt: Double(item.expiresAtMs) / 1000.0,
                 source: "snapshot"
@@ -3061,6 +3348,7 @@ public final class StageStateMachine: @unchecked Sendable {
         toDisplayName: String? = nil,
         kind: BotInteractionKind,
         summary: String? = nil,
+        replySummary: String? = nil,
         source: String = "orca",
         durationSec: Double = StageStateMachine.interactionDefaultDurationSec,
         summon: Bool = true,
@@ -3082,6 +3370,7 @@ public final class StageStateMachine: @unchecked Sendable {
         let origin = PetEventOrigin.parse(raw: source, defaultOrigin: .external)
         let cleanSource = PetEventOrigin.sanitizeSourceLabel(source, fallback: origin == .orca ? "orca" : "external")
         let cleanSummary = StageInteraction.sanitizeSummary(summary, maxLength: StageInteraction.maxSummaryLength)
+        let cleanReplySummary = BubbleLineSanitizer.sanitize(replySummary, maxLength: StageInteraction.maxReplySummaryLength) ?? ""
         let dur = min(max(durationSec.isFinite ? durationSec : Self.interactionDefaultDurationSec, 3.0), 15.0)
 
         registry.registerRuntimeBot(id: fromId, displayName: fromDisplayName)
@@ -3095,6 +3384,7 @@ public final class StageStateMachine: @unchecked Sendable {
             toBot: toId,
             kind: kind,
             summary: cleanSummary,
+            replySummary: cleanReplySummary,
             startedAt: now,
             expiresAt: now + dur,
             source: cleanSource
@@ -3190,6 +3480,7 @@ public final class StageStateMachine: @unchecked Sendable {
                 toBot: item.toBot,
                 kind: item.kind,
                 summary: item.summary,
+                replySummary: item.replySummary,
                 startedAt: now,
                 expiresAt: now + duration,
                 source: item.source
@@ -3238,7 +3529,7 @@ public final class StageStateMachine: @unchecked Sendable {
            !isFromSnapshot,
            !scheduledReplyInteractionIds.contains(ixId) {
             scheduledReplyInteractionIds.insert(ixId)
-            replyDueAt = now + Self.interactionReplyDelaySec
+            replyDueAt = now + (dur * Self.interactionReplyProgressThreshold)
         }
         activeInteractionsById[ixId] = ActiveInteractionRecord(
             interaction: interaction,
@@ -3377,11 +3668,18 @@ public final class StageStateMachine: @unchecked Sendable {
             fromState.interactionRole = .sender
             fromState.interactionCue = senderCue
             fromState.idleCalmSince = nil
+            fromState.sleepInTransitionPlayed = false
+            fromState.dutyWaveEndsAt = nil
+            transitionPulseByBot.removeValue(forKey: fromId)
             activityHoldByBot.removeValue(forKey: fromId)
             toState.activeInteractionId = ixId
             toState.interactionRole = .receiver
             toState.interactionCue = receiverCue
             toState.idleCalmSince = nil
+            toState.sleepInTransitionPlayed = false
+            toState.dutyWaveEndsAt = nil
+            transitionPulseByBot.removeValue(forKey: toId)
+            toState.interactionProtectionUntil = max(toState.interactionProtectionUntil ?? 0.0, interaction.expiresAt)
             activityHoldByBot.removeValue(forKey: toId)
             if fromState.peekEdge != .none {
                 fromState.peekRevealed = true
@@ -3404,6 +3702,9 @@ public final class StageStateMachine: @unchecked Sendable {
             fromState.interactionRole = .sender
             fromState.interactionCue = senderCue
             fromState.idleCalmSince = nil
+            fromState.sleepInTransitionPlayed = false
+            fromState.dutyWaveEndsAt = nil
+            transitionPulseByBot.removeValue(forKey: fromId)
             activityHoldByBot.removeValue(forKey: fromId)
             if fromState.peekEdge != .none { fromState.peekRevealed = true }
             if !fromState.isMoving {
@@ -3415,6 +3716,10 @@ public final class StageStateMachine: @unchecked Sendable {
             toState.interactionRole = .receiver
             toState.interactionCue = receiverCue
             toState.idleCalmSince = nil
+            toState.sleepInTransitionPlayed = false
+            toState.dutyWaveEndsAt = nil
+            transitionPulseByBot.removeValue(forKey: toId)
+            toState.interactionProtectionUntil = max(toState.interactionProtectionUntil ?? 0.0, interaction.expiresAt)
             activityHoldByBot.removeValue(forKey: toId)
             if toState.peekEdge != .none { toState.peekRevealed = true }
             if !toState.isMoving {
@@ -3423,11 +3728,11 @@ public final class StageStateMachine: @unchecked Sendable {
             bots[toId] = toState
         }
 
-        // Real interactions show concise from-bubble immediately and schedule restrained to-reply after 1.2s,
+        // Real interactions show concise from-bubble immediately and schedule receiver reply synchronously at p ≈ 0.66,
         // never overwriting asking, waiting reminder, or unexpired TTS bubbles.
         if kind != .collab && dur > 0.0 {
             if var fromState = bots[fromId], canShowInteractionBubble(on: fromState, now: now) {
-                let text = interaction.summary.isEmpty ? kind.defaultFromLabel(language: language) : interaction.summary
+                let text = interaction.summary.isEmpty ? kind.naturalFromLabel(language: language, seed: interaction.id) : interaction.summary
                 if !text.isEmpty {
                     let bubbleExp = min(interaction.expiresAt, now + dur)
                     fromState.bubble = PetBubble(
@@ -3600,35 +3905,47 @@ public final class StageStateMachine: @unchecked Sendable {
             if var fromState = bots[ix.fromBot], fromState.activeInteractionId == ixId {
                 fromState.interactionRole = .sender
                 fromState.interactionCue = StageInteractionChoreographyCue.resolve(kind: ix.kind, role: .sender, progress: progress)
+                if !fromState.isMoving {
+                    syncStationaryOrMovingAnimation(&fromState, deltaX: 0.0, now: now)
+                }
                 bots[ix.fromBot] = fromState
             }
             if var toState = bots[ix.toBot], toState.activeInteractionId == ixId {
                 toState.interactionRole = .receiver
                 toState.interactionCue = StageInteractionChoreographyCue.resolve(kind: ix.kind, role: .receiver, progress: progress)
+                if !toState.isMoving {
+                    syncStationaryOrMovingAnimation(&toState, deltaX: 0.0, now: now)
+                }
                 bots[ix.toBot] = toState
             }
-            if !record.replyDelivered, let dueAt = record.replyDueAt, now >= dueAt {
+            let replyReady = (progress >= Self.interactionReplyProgressThreshold)
+                || (record.replyDueAt.map { now >= $0 } ?? false)
+            if !record.replyDelivered, replyReady {
                 record.replyDelivered = true
                 activeInteractionsById[ixId] = record
-                if ix.kind != .collab,
-                   var toState = bots[ix.toBot],
-                   canShowInteractionBubble(on: toState, now: now) {
-                    let replyText = ix.kind.defaultToReplyLabel(language: config.language)
-                    if !replyText.isEmpty {
-                        let exp = min(ix.expiresAt, now + max(3.0, ix.expiresAt - now))
-                        toState.bubble = PetBubble(
-                            text: replyText,
-                            kind: .interaction,
-                            isFromTTS: false,
-                            wasStreamingTTS: false,
-                            source: ix.source,
-                            createdAt: now,
-                            expiresAt: exp,
-                            hardExpiresAt: exp,
-                            alpha: 1.0
-                        )
-                        bots[ix.toBot] = toState
+                if ix.kind != .collab, var toState = bots[ix.toBot] {
+                    let protectionEnd = now + Self.interactionReceiverProtectionSec
+                    toState.interactionProtectionUntil = max(toState.interactionProtectionUntil ?? 0.0, protectionEnd)
+                    if canShowInteractionBubble(on: toState, now: now) {
+                        let replyText = !ix.replySummary.isEmpty
+                            ? ix.replySummary
+                            : ix.kind.naturalToReplyLabel(language: config.language, seed: ix.id)
+                        if !replyText.isEmpty {
+                            let exp = max(ix.expiresAt, protectionEnd)
+                            toState.bubble = PetBubble(
+                                text: replyText,
+                                kind: .interaction,
+                                isFromTTS: false,
+                                wasStreamingTTS: false,
+                                source: ix.source,
+                                createdAt: now,
+                                expiresAt: exp,
+                                hardExpiresAt: exp,
+                                alpha: 1.0
+                            )
+                        }
                     }
+                    bots[ix.toBot] = toState
                 }
             }
         }
@@ -3967,6 +4284,7 @@ public final class StageStateMachine: @unchecked Sendable {
         state.peekAutoHideAfterAt = nil
         state.clickReactionStartedAt = nil
         state.clickReactionEndsAt = nil
+        state.interactionProtectionUntil = nil
         setAnimation(&state, .jumping)
         bots[botId] = state
     }
@@ -4094,9 +4412,15 @@ public final class StageStateMachine: @unchecked Sendable {
         }
 
         if allowVisual {
-            state.clickReactionStartedAt = now
-            state.clickReactionEndsAt = now + Self.clickReactionDurationSec
-            setAnimation(&state, .jumping)
+            if !config.animationActivity.isStaticOff {
+                let hopDur = clickHopDuration(for: botId)
+                let waveDur = clickWaveDuration(for: botId)
+                state.effectiveClickHopDurationSec = hopDur
+                state.clickReactionStartedAt = now
+                state.clickReactionEndsAt = now + hopDur + waveDur
+                state.interactionProtectionUntil = nil
+                setAnimation(&state, .jumping)
+            }
             if !keepExistingClickLine {
                 preserveWaitingReminderIfNeeded(&state)
                 let exp = now + Self.clickBubbleDurationSec
@@ -4469,6 +4793,65 @@ public final class StageStateMachine: @unchecked Sendable {
                 continue
             }
 
+            // 2.5. Animation Activity = Off (Static): freeze completely in place without roaming,
+            // hopping, click-reaction jumps, or frame stepping while preserving bubbles & phase lifecycle.
+            if config.animationActivity.isStaticOff {
+                state.clickReactionStartedAt = nil
+                state.clickReactionEndsAt = nil
+                state.dutyWaveEndsAt = nil
+                state.isMoving = false
+                state.lastDisplacementPt = 0.0
+                state.locomotionGait = .stationary
+                state.targetX = state.x
+                state.anchoredTargetX = state.anchoredX
+
+                if state.pendingLeaveAfterInteraction && !isUserInteractingWithBot(state, now: now) {
+                    if state.isProjectedFromSnapshot && state.urgency == .idle && !state.isPinned {
+                        toRemove.append(botId)
+                        continue
+                    }
+                    state.pendingLeaveAfterInteraction = false
+                }
+
+                switch state.phase {
+                case .entering(let next):
+                    if !state.isAnchored {
+                        state.x = state.targetX
+                    }
+                    applySteadyPhase(&state, next: next, now: now)
+                case .leaving:
+                    state.bubble = nil
+                    toRemove.append(botId)
+                    continue
+                case .failed:
+                    if !state.isProjectedFromSnapshot {
+                        let failedDone = bubbleExpired || (state.bubble == nil && (now - state.phaseEnteredAt >= Self.failedHoldSec))
+                        if failedDone {
+                            finishTransientPhase(&state, now: now)
+                        }
+                    }
+                case .reviewing:
+                    if !state.isProjectedFromSnapshot && state.activeInteractionId == nil {
+                        let lingerHold = behaviorPolicy.effectiveLingerSeconds(for: botId)
+                        let minHold = (state.activity == .proud)
+                            ? max(config.bubbleDurationSec, Self.proudHoldSec)
+                            : (state.isResident ? config.bubbleDurationSec : min(config.bubbleDurationSec, max(lingerHold, 1.0)))
+                        let reviewDone = bubbleExpired || (state.bubble == nil && (now - state.phaseEnteredAt >= minHold))
+                        if reviewDone {
+                            finishTransientPhase(&state, now: now)
+                        }
+                    }
+                default:
+                    break
+                }
+
+                syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
+                state.frameIndex = 0
+                state.frameElapsed = 0.0
+                bots[botId] = state
+                continue
+            }
+
             // 3. Handle temporary click reaction burst
             var inClickReaction = false
             if let reactionEnd = state.clickReactionEndsAt {
@@ -4478,7 +4861,7 @@ public final class StageStateMachine: @unchecked Sendable {
                 } else {
                     inClickReaction = true
                     let elapsed = now - (state.clickReactionStartedAt ?? now)
-                    setAnimation(&state, elapsed < Self.clickHopDurationSec ? .jumping : .waving)
+                    setAnimation(&state, elapsed < state.effectiveClickHopDurationSec ? .jumping : .waving)
                     state.preferredExtendedKey = nil
                 }
             }
@@ -4742,24 +5125,46 @@ public final class StageStateMachine: @unchecked Sendable {
             case .duty:
                 if state.idleCalmSince == nil {
                     state.idleCalmSince = now
-                } else if let calmAt = state.idleCalmSince,
-                          (now - calmAt) >= Self.dozeAfterIdleSec,
-                          (now - calmAt) < Self.dozeAfterIdleSec + max(safeDt, 0.25),
-                          transitionPulseByBot[botId] == nil {
-                    transitionPulseByBot[botId] = ("transition_sleep_in", now + Self.transitionPulseDurationSec)
+                    state.sleepInTransitionPlayed = false
                 }
-                tickGentleStrollOrWave(&state, dt: safeDt, now: now, inClickReaction: inClickReaction, allowStroll: state.isAnchored)
+                let idleDur = state.idleCalmSince.map { max(0.0, now - $0) } ?? 0.0
+                let isDozingOrSleeping = idleDur >= Self.dozeAfterIdleSec
+                if isDozingOrSleeping
+                    && !state.sleepInTransitionPlayed
+                    && transitionPulseByBot[botId] == nil
+                    && state.activeInteractionId == nil
+                    && !inClickReaction
+                    && !state.isMoving {
+                    state.sleepInTransitionPlayed = true
+                    let dur = transitionDurationSec(for: botId, key: "transition_sleep_in")
+                    transitionPulseByBot[botId] = ("transition_sleep_in", now + dur)
+                }
+                if isDozingOrSleeping {
+                    state.dutyWaveEndsAt = nil
+                }
+                tickGentleStrollOrWave(&state, dt: safeDt, now: now, inClickReaction: inClickReaction, allowStroll: state.isAnchored && !isDozingOrSleeping)
 
             case .roaming:
                 if state.idleCalmSince == nil {
                     state.idleCalmSince = now
-                } else if let calmAt = state.idleCalmSince,
-                          (now - calmAt) >= Self.dozeAfterIdleSec,
-                          (now - calmAt) < Self.dozeAfterIdleSec + max(safeDt, 0.25),
-                          transitionPulseByBot[botId] == nil {
-                    transitionPulseByBot[botId] = ("transition_sleep_in", now + Self.transitionPulseDurationSec)
+                    state.sleepInTransitionPlayed = false
                 }
-                tickGentleStrollOrWave(&state, dt: safeDt, now: now, inClickReaction: inClickReaction, allowStroll: true)
+                let idleDur = state.idleCalmSince.map { max(0.0, now - $0) } ?? 0.0
+                let isDozingOrSleeping = idleDur >= Self.dozeAfterIdleSec
+                if isDozingOrSleeping
+                    && !state.sleepInTransitionPlayed
+                    && transitionPulseByBot[botId] == nil
+                    && state.activeInteractionId == nil
+                    && !inClickReaction
+                    && !state.isMoving {
+                    state.sleepInTransitionPlayed = true
+                    let dur = transitionDurationSec(for: botId, key: "transition_sleep_in")
+                    transitionPulseByBot[botId] = ("transition_sleep_in", now + dur)
+                }
+                if isDozingOrSleeping {
+                    state.dutyWaveEndsAt = nil
+                }
+                tickGentleStrollOrWave(&state, dt: safeDt, now: now, inClickReaction: inClickReaction, allowStroll: !isDozingOrSleeping)
             }
 
             advanceAnimationFrame(&state, dt: safeDt)
@@ -4876,6 +5281,9 @@ public final class StageStateMachine: @unchecked Sendable {
 
         let remaining = effectiveExpiry - now
         if remaining <= 0.0 {
+            if bubble.isAgentSay {
+                releasedAgentSayByBot[state.botId] = bubble.agentSayEventId ?? bubble.text
+            }
             if let key = bubble.ttsDedupKey {
                 ttsMatcher.markConsumedKey(key, now: now)
             }
@@ -4917,8 +5325,9 @@ public final class StageStateMachine: @unchecked Sendable {
         let pauseFor: (String) -> Double = { botId in
             activeWorkRhythm ? self.activeStrollPauseSec(for: botId) : self.nextStrollPauseSec(for: botId)
         }
-        let maxPauseCap = activeWorkRhythm ? 16.0 : 50.0
-        if allowStroll {
+        let pauseMult = config.animationActivity.isStaticOff ? 1.0 : config.animationActivity.strollPauseMultiplier
+        let maxPauseCap = (activeWorkRhythm ? 16.0 : 50.0) * pauseMult
+        if allowStroll && !config.animationActivity.isStaticOff {
             if let placement = state.placement {
                 let boundingRect: CGRect
                 if placement.isRelativeToOrca == true, let orca = orcaAppKitFrame {
@@ -4966,12 +5375,11 @@ public final class StageStateMachine: @unchecked Sendable {
                     state.locomotionStateEnteredAt = now
                 }
                 if now >= state.nextStrollAt && !inClickReaction && (range.hi - range.lo) >= 16.0 {
-                    state.anchoredTargetX = pickSeparatedStrollTarget(
+                    state.anchoredTargetX = pickStrollTarget(
                         for: state,
                         current: state.anchoredX,
                         lo: range.lo,
-                        hi: range.hi,
-                        isGlobalX: true
+                        hi: range.hi
                     )
                     state.nextStrollAt = now + pauseFor(state.botId)
                     syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
@@ -5016,12 +5424,11 @@ public final class StageStateMachine: @unchecked Sendable {
                     state.locomotionStateEnteredAt = now
                 }
                 if now >= state.nextStrollAt && !inClickReaction && (localHi - localLo) >= 16.0 {
-                    state.targetX = pickSeparatedStrollTarget(
+                    state.targetX = pickStrollTarget(
                         for: state,
                         current: state.x,
                         lo: localLo,
-                        hi: localHi,
-                        isGlobalX: false
+                        hi: localHi
                     )
                     state.nextStrollAt = now + pauseFor(state.botId)
                     syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
@@ -5032,10 +5439,20 @@ public final class StageStateMachine: @unchecked Sendable {
 
         if inClickReaction { return }
 
+        let idleDur = state.idleCalmSince.map { max(0.0, now - $0) } ?? 0.0
+        let isAwakeResident = (idleDur < Self.dozeAfterIdleSec)
+            && (state.phase == .duty || (state.phase == .roaming && (state.isResident || state.isPinned)))
+        if !isAwakeResident {
+            state.dutyWaveEndsAt = nil
+            syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
+            return
+        }
+
         if let waveEnd = state.dutyWaveEndsAt {
             if now >= waveEnd {
                 state.dutyWaveEndsAt = nil
-                state.nextDutyWaveAt = now + 28.0
+                let wavePause = 28.0 * (config.animationActivity.isStaticOff ? 1.0 : config.animationActivity.strollPauseMultiplier)
+                state.nextDutyWaveAt = now + wavePause
                 syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
             } else {
                 setAnimation(&state, .waving)
@@ -5044,95 +5461,54 @@ public final class StageStateMachine: @unchecked Sendable {
         } else {
             syncStationaryOrMovingAnimation(&state, deltaX: 0.0, now: now)
             if let nextWave = state.nextDutyWaveAt, now >= nextWave {
-                state.dutyWaveEndsAt = now + 1.15
+                let waveDur = clickWaveDuration(for: state.botId)
+                state.dutyWaveEndsAt = now + waveDur
                 setAnimation(&state, .waving)
                 state.preferredExtendedKey = nil
             }
         }
     }
 
-    /// Picks a calm stroll destination while staying outside the `SlotAllocator` 128pt collision threshold.
-    private func pickSeparatedStrollTarget(
+    /// Picks a calm stroll destination within `[lo, hi]` without bot-to-bot avoidance.
+    private func pickStrollTarget(
         for state: StageBotState,
         current: Double,
         lo: Double,
-        hi: Double,
-        isGlobalX: Bool
+        hi: Double
     ) -> Double {
-        let minSep = max(spriteWidth * 1.375, 132.0)
-        let orcaMinX = Double(orcaAppKitFrame?.minX ?? 0.0)
-        let ownY: Double = {
-            if state.isAnchored { return state.anchoredY }
-            if let orca = orcaAppKitFrame {
-                return SlotAllocator.freeRoamBaselineY(
-                    orcaAppKitFrame: orca,
-                    spriteHeight: spriteHeight,
-                    dockEdge: config.dockEdge,
-                    bottomSafeInset: config.bottomSafeInset
-                )
-            }
-            return 0.0
-        }()
-
-        var peerXs: [Double] = []
-        for (otherId, other) in bots where otherId != state.botId && other.phase != .leaving {
-            let otherY: Double = {
-                if other.isAnchored { return other.anchoredY }
-                if let orca = orcaAppKitFrame {
-                    return SlotAllocator.freeRoamBaselineY(
-                        orcaAppKitFrame: orca,
-                        spriteHeight: spriteHeight,
-                        dockEdge: config.dockEdge,
-                        bottomSafeInset: config.bottomSafeInset
-                    )
-                }
-                return 0.0
-            }()
-            guard abs(otherY - ownY) < spriteHeight * 0.70 else { continue }
-            let otherGlobalX = other.isAnchored ? other.anchoredTargetX : (orcaMinX + other.targetX)
-            peerXs.append(isGlobalX ? otherGlobalX : (otherGlobalX - orcaMinX))
+        strollCounter &+= 1
+        let hash = StableHash.fnv1a64("\(state.botId)|stroll|\(strollCounter)")
+        let frac = Double(hash % 1000) / 999.0
+        var candidate = (lo + (hi - lo) * frac).rounded()
+        if abs(candidate - current) < 10.0 {
+            let mid = (lo + hi) * 0.5
+            candidate = (current <= mid ? hi : lo).rounded()
         }
-
-        let currentMinDist = peerXs.map { abs($0 - current) }.min() ?? Double.greatestFiniteMagnitude
-        var bestCandidate = current
-        var bestScore = -Double.greatestFiniteMagnitude
-        for _ in 0..<5 {
-            strollCounter &+= 1
-            let hash = StableHash.fnv1a64("\(state.botId)|stroll|\(strollCounter)")
-            let frac = Double(hash % 1000) / 999.0
-            var candidate = (lo + (hi - lo) * frac).rounded()
-            if abs(candidate - current) < 10.0 {
-                let mid = (lo + hi) * 0.5
-                candidate = (current <= mid ? hi : lo).rounded()
-            }
-            let minDist = peerXs.map { abs($0 - candidate) }.min() ?? Double.greatestFiniteMagnitude
-            if minDist >= minSep {
-                return candidate
-            }
-            if minDist > bestScore {
-                bestScore = minDist
-                bestCandidate = candidate
-            }
-        }
-        if currentMinDist < minSep && bestScore > currentMinDist + 4.0 {
-            return bestCandidate
-        }
-        return current
+        return min(max(candidate, lo), hi)
     }
 
     private func nextStrollPauseSec(for botId: String) -> Double {
         strollCounter &+= 1
         let hash = StableHash.fnv1a64("\(botId)|pause|\(strollCounter)")
-        return 18.0 + Double(hash % 271) / 10.0 // 18.0s – 45.0s calm rhythm
+        let base = 18.0 + Double(hash % 161) / 10.0 // 18.0s – 34.0s base (~22.5s – 42.5s at default medium)
+        let mult = config.animationActivity.isStaticOff ? 1.85 : config.animationActivity.strollPauseMultiplier
+        return base * mult
     }
 
     private func activeStrollPauseSec(for botId: String) -> Double {
         strollCounter &+= 1
         let hash = StableHash.fnv1a64("\(botId)|active-pause|\(strollCounter)")
-        return 6.0 + Double(hash % 81) / 10.0 // 6.0s – 14.0s active work rhythm
+        let base = 9.0 + Double(hash % 111) / 10.0 // 9.0s – 20.0s base (~11.3s – 25.0s at default medium)
+        let mult = config.animationActivity.isStaticOff ? 1.85 : config.animationActivity.strollPauseMultiplier
+        return base * mult
     }
 
     private func advanceAnimationFrame(_ state: inout StageBotState, dt: Double) {
+        if config.animationActivity.isStaticOff {
+            state.frameIndex = 0
+            state.frameElapsed = 0.0
+            return
+        }
         let durations = frameDurationsProvider(state.botId, state.animation)
         guard !durations.isEmpty else { return }
         let extKey: String? = state.isMoving
@@ -5147,7 +5523,9 @@ public final class StageStateMachine: @unchecked Sendable {
         }
         let hasNativeWalkExt = (state.locomotionGait == .walking)
             && hasExtendedAnimationProvider(state.botId, extKey)
-        let scale: Double = hasNativeWalkExt ? 1.0 : max(0.25, state.locomotionGait.frameDurationScale)
+        let gaitScale: Double = hasNativeWalkExt ? 1.0 : max(0.25, state.locomotionGait.frameDurationScale)
+        let activityScale: Double = state.isMoving ? 1.0 : max(0.5, config.animationActivity.frameDurationScale)
+        let scale: Double = gaitScale * activityScale
         state.frameElapsed += dt
         var safety = 0
         while safety < 8 {
@@ -5887,6 +6265,21 @@ public final class StageStateMachine: @unchecked Sendable {
                 continue
             }
 
+            // Optional TTS + `agent_say` mutual exclusion:
+            // - Same line: treat the persona bubble as already showing it (no stacked duplicate subtitle).
+            // - Suspended persona bubble: never let TTS hijack the primary bubble before the turn finishes.
+            if let agentSayBubble = state.bubble, agentSayBubble.isAgentSay {
+                let sayNorm = normalizedClickPhrase(agentSayBubble.text)
+                let uttNorm = normalizedClickPhrase(utt.text)
+                if !sayNorm.isEmpty, sayNorm == uttNorm {
+                    ttsMatcher.markConsumed(utt, now: now)
+                    continue
+                }
+                if agentSayBubble.isAgentSayPendingDone {
+                    continue
+                }
+            }
+
             let hold = min(hardTTL, preferredDurationByBot[botId] ?? utt.durationSec ?? config.bubbleDurationSec)
 
             // Same-dedupKey renewal (e.g. synthesizing -> playing): re-anchor the existing bubble's
@@ -5947,7 +6340,9 @@ public final class StageStateMachine: @unchecked Sendable {
                 }
                 let withinUpgradeWindow = (now - state.phaseEnteredAt) <= Self.lateTTSUpgradeWindowSec
                 let isDifferentTTS = state.bubble?.ttsDedupKey != utt.dedupKey
-                if (state.bubble?.isFromTTS != true && withinUpgradeWindow) || (isDifferentTTS && (utt.isPlaying || utt.isPushed)) {
+                let isAgentSaySettled = state.bubble?.isAgentSay == true
+                if (state.bubble?.isFromTTS != true && withinUpgradeWindow && !isAgentSaySettled)
+                    || (isDifferentTTS && (utt.isPlaying || utt.isPushed)) {
                     let cappedHard = anchoredTTSHardEnd(for: utt, phaseCapBase: state.phaseEnteredAt, now: now)
                     if cappedHard > now {
                         state.activeTTSUtterance = utt
@@ -6133,6 +6528,40 @@ public final class StageStateMachine: @unchecked Sendable {
         return moved
     }
 
+    private func transitionDurationSec(for botId: String, key: String) -> Double {
+        if let durs = extendedFrameDurationsProvider(botId, key), !durs.isEmpty {
+            let sum = durs.filter { $0.isFinite && $0 > 0.0 }.reduce(0.0, +)
+            if sum > 0.0 {
+                return min(max(sum, 0.12), 3.0)
+            }
+        }
+        switch key {
+        case "transition_work_in": return 0.36
+        case "transition_work_out": return 0.60
+        case "transition_sleep_in": return 0.90
+        case "transition_wake_up": return 0.47
+        default: return Self.transitionPulseDurationSec
+        }
+    }
+
+    private func clickHopDuration(for botId: String) -> Double {
+        let durs = frameDurationsProvider(botId, .jumping)
+        let sum = durs.filter { $0.isFinite && $0 > 0.0 }.reduce(0.0, +)
+        if sum > 0.0 {
+            return min(max(sum, 0.20), 2.0)
+        }
+        return Self.clickHopDurationSec
+    }
+
+    private func clickWaveDuration(for botId: String) -> Double {
+        let durs = frameDurationsProvider(botId, .waving)
+        let sum = durs.filter { $0.isFinite && $0 > 0.0 }.reduce(0.0, +)
+        if sum > 0.0 {
+            return min(max(sum, 0.20), 2.0)
+        }
+        return 0.84
+    }
+
     private func syncStationaryOrMovingAnimation(
         _ state: inout StageBotState,
         deltaX: Double,
@@ -6161,7 +6590,7 @@ public final class StageStateMachine: @unchecked Sendable {
             isDragging: state.isDragging,
             inClickReaction: inClickReaction,
             clickElapsed: clickElapsed,
-            clickHopDurationSec: Self.clickHopDurationSec,
+            clickHopDurationSec: state.effectiveClickHopDurationSec,
             inDutyWave: (state.dutyWaveEndsAt.map { now < $0 } ?? false),
             activeInteractionKind: ixKind,
             interactionRole: state.interactionRole,

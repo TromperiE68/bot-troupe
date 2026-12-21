@@ -8,6 +8,8 @@
 
 > 兼容说明：应用显示名为 **AI Pet Stage**。包名（`OrcaPetStage.app`）、Bundle ID（`com.local.orca-pet-stage`）、配置目录（`~/.config/orca-pet-stage/`）和数据目录（`~/.local/share/orca-pet-stage/`）保持不变，避免影响已有安装。
 
+当前开源版本：**v1.1.0**（见 [CHANGELOG.md](./CHANGELOG.md)）。
+
 ## 快速开始
 
 环境要求：macOS 13+（Apple Silicon 或 Intel）。源码编译需要 Xcode Command Line Tools（`swift` 5.9+；跑 `swift test` 需 Swift 6 / Xcode 16+）。使用预编译包 `--app-bundle <path>` 安装时无需 Command Line Tools。**不依赖 Orca**。
@@ -53,6 +55,13 @@ python3 ./scripts/integrate-tools.py install all
 # 连同配置、状态、令牌、日志和备份一并删除
 ./scripts/uninstall.sh --purge
 ```
+
+## Stage v1.1 更新亮点
+
+- **31 行动作与状态规范**：主图 19 行 / 113 帧，并可选追加第二张图最多 12 行（合计 31 行 / 167 帧）；拆出独立 `waiting` 与 `running` 语义，由皮肤真实逐帧时长（`frameDurationsMs`）驱动，扩展动作缺失时逐级降级兼容。
+- **无需 TTS 的内建人格气泡**：`StageHelper say`、`notify-stage.sh --say` 与零依赖 stdio MCP 工具 `stage_say`（`StageHelper mcp`），让任意 Bot 说出简短自然的角色台词。TTS 保持纯可选扩展；`done`/`failed` 到达后才起算气泡停留（`max(bubbleDurationSec, 8s)`）与退场时间，且不会覆盖人格台词。
+- **26 枚原创内嵌舞台 VFX**：星露谷风格透明表情气泡、工作道具、移动尘土、命中爆散，以及 4 枚跨 Bot 协作主道具（火漆信笺、丝带卷轴、翡翠印章、黄金公会勋章）。跨 Bot 演出为双向流程：发送方起手、道具飞行、68% 命中双段星芒爆散与接收方 `reply` 回应。
+- **行为设置**：新增 **舞台特效（`Stage Effects`）**（全局特效开关，遵循系统减弱动态效果）与 **动画活跃度（`Animation Activity`）**（`关闭静止` / `低` / `中` / `高`）。
 
 ## 支持的 AI 工具与宿主应用
 
@@ -108,7 +117,9 @@ Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugi
     2. 出场与停留：全局同时可见唯一桌宠上限（`1–20`，默认 `3`）、工作时出场方式（默认按需出场，可选工作时持续显示）以及任务结束后停留时长（`0–300` 秒，支持 `0` 秒立即退场与小数秒，默认 `6` 秒）；每个 Bot 与工具均可在行内弹层中单独覆盖或恢复「跟随全局」。
     3. 提示音：需要我时提醒（默认开）/ 完成时也提醒（默认关）。`44.1kHz` 16-bit 单声道 PCM 在内存中合成，不带外部音频文件。
     4. 语音：关 / 系统语音（`AVSpeechSynthesizer`）/ 自定义…（本机回环 HTTP URL 或需本地确认的无 shell 直传参数命令）。
-    5. 登录时启动：macOS 13+ `SMAppService.mainApp`。
+    5. 动画活跃度：`关闭静止` / `低` / `中`（默认）/ `高`，按档位缩放漫步间隔、微动幅度、帧时长与特效节拍；关闭静止会冻结位移与帧动画并暂停全部舞台特效。
+    6. 舞台特效：全局开关（默认开），控制星露谷风格状态气泡、工作道具与协作星光特效；系统减弱动态效果时自动停用，动画活跃度为关闭静止时临时暂停并保留原开关状态。
+    7. 登录时启动：macOS 13+ `SMAppService.mainApp`。
     - 桌宠对话气泡统一采用暖橙像素气泡样式（覆盖全部 Bot 与工具，兼容明暗外观并保留 `待答`、红框 `出错`、`协作`、`语音` 状态区分；旧版 `config.json` 中的 `bubbleStyle` 字段保持兼容并统一解析为暖橙）。
   - 高级（5 行）：打开 `config.json`（附内建 v2 字段说明）、打开素材目录、复制脱敏诊断信息、卸载全部 Hook、重置状态。
 - 多会话聚合与 TTL 看门狗：
@@ -126,7 +137,8 @@ Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugi
 
 - 内建程序像素宠物：代码内 CoreGraphics 生成 7 款抽象剪影，无需任何外部素材。
 - 用户自定义 `.codex-pet` 素材包：自动扫描 `~/.config/orca-pet-stage/pets`（以及本地 `petsDirs` 和已有的 Orca 自定义 sidekick 目录）。禁止用户包冒用保留 Harness ID 或覆盖预装包。
-- 独立可选 `model-pets` 共享皮肤：运行时动态扫描 `OrcaPetStage.app/Contents/Resources/model-pets/<asset-id>/`（上限 `128` 项），读取 `pet.json` 与静态无损 `spritesheet.webp`（`19` 行 / `113` 帧，逻辑尺寸 `64×70`、`3×` 缩放即 `192×210` 物理像素）。任意工具均可通过 `model:<asset-id>` 选用同一套皮肤。
+- 独立可选 `model-pets` 共享皮肤：运行时动态扫描 `OrcaPetStage.app/Contents/Resources/model-pets/<asset-id>/`（上限 `128` 项），读取 `pet.json` 与静态无损 `spritesheet.webp`（主图 `19` 行 / `113` 帧，逻辑尺寸 `64×70`、`3×` 缩放即 `192×210` 物理像素）。可选的 `spritesheet_extra.webp` 可再提供最多 12 行动画（合计 31 行 / 167 帧），并支持逐帧 `frameDurationsMs` 真实时长驱动。任意工具均可通过 `model:<asset-id>` 选用同一套皮肤。
+- 内嵌舞台特效：26 枚原创透明 PNG（表情气泡、协作主道具、高亮/睡眠、尘土/爆散/星芒与工作道具）同时随 SwiftPM 资源与二进制内嵌载荷分发，即使只复制可执行文件也能正常渲染。
 
 正式打包脚本 `scripts/package-release.sh` 对 `assets/model-pets/manifest.json` 执行 fail-closed 校验（核对 SHA-256、approved/public/未撤回状态与非 NC 许可）。缺少素材包时默认回退到内建程序像素形象；传入 `--require-model-pets` 时直接报错退出。
 
@@ -152,6 +164,11 @@ python3 ./scripts/integrate-tools.py uninstall all
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --state working --activity coding --cwd-basename my-repo
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --bubble "等待查看" --duration 6
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --handoff agent-a agent-b handoff "移交检查"
+
+# 内建人格气泡（无需 TTS）与零依赖 stdio MCP 服务
+~/.local/share/orca-pet-stage/bin/StageHelper say --text "收到，这就去处理。" --bot my-agent --session sess-01
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --say "收到，这就去处理。"
+~/.local/share/orca-pet-stage/bin/StageHelper mcp   # JSON-RPC 2.0 stdio，提供 stage_say 工具
 ```
 
 交接摘要截断至 `80` 字符以内并剥离控制字符。手动 CLI 调用不能触发 Hook 握手验证。
@@ -189,6 +206,7 @@ bash ./scripts/test-docs.sh
 | [docs/hosts.md](./docs/hosts.md) | 宿主预设、进程核验与双击激活 |
 | [docs/pets.md](./docs/pets.md) | 皮肤发现、`model-pets` 规范与安全校验 |
 | [docs/settings.md](./docs/settings.md) | 原生 3 页签设置窗与 TTS 信任确认 |
+| [docs/stage-v1.1.md](./docs/stage-v1.1.md) | Stage v1.1 31 行规范、人格气泡/MCP、26 枚 VFX、协作演出与设置 |
 | [docs/menu.md](./docs/menu.md) | 菜单栏图标、统一菜单、单实例与登录项 |
 | [docs/stage.md](./docs/stage.md) | 舞台投影、行走与静止姿态分离、叫回恢复 |
 | [docs/orca.md](./docs/orca.md) | 可选 Orca 桥接插件协议与错误诊断 |

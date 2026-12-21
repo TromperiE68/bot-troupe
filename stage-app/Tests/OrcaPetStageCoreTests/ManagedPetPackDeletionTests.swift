@@ -187,7 +187,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Stable identity and exact resolver distinguish same-name packs and include offline bots and tools")
     func testExactBindingsAndStableIdentity() throws {
-        let root = try makeTempRoot("managed-pack-bindings")
+        let root = try makeTempRoot("stage060-bindings")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let external = root.appendingPathComponent("external", isDirectory: true)
@@ -243,7 +243,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Ambiguous raw token is rejected instead of guessing which same-id pack is bound")
     func testAmbiguousBindingsRejected() throws {
-        let root = try makeTempRoot("managed-pack-ambiguous")
+        let root = try makeTempRoot("stage060-ambiguous")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let external = root.appendingPathComponent("external", isDirectory: true)
@@ -286,7 +286,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Trash moves the whole pack with original files, rejects replacement, and restore preserves content")
     func testTrashReplacementAndRestore() throws {
-        let root = try makeTempRoot("managed-pack-trash")
+        let root = try makeTempRoot("stage060-trash")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -329,7 +329,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Rejects symlinks, links inside packs, hardlinks, unsafe permissions and traversal without touching targets")
     func testFilesystemRejections() throws {
-        let root = try makeTempRoot("managed-pack-reject")
+        let root = try makeTempRoot("stage060-reject")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let outside = root.appendingPathComponent("outside", isDirectory: true)
@@ -403,7 +403,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Managed root rejects untrusted ancestor symlinks while macOS standard /var and /tmp aliases remain usable")
     func testManagedRootAncestorSymlinkPolicy() throws {
-        let root = try makeTempRoot("managed-pack-root-symlink")
+        let root = try makeTempRoot("stage060-root-symlink")
         defer { try? FileManager.default.removeItem(at: root) }
         let real = root.appendingPathComponent("real", isDirectory: true)
         let managed = real.appendingPathComponent("pets", isDirectory: true)
@@ -414,7 +414,7 @@ struct ManagedPetPackDeletionTests {
         // Standard /var/folders temp path (FileManager.default.temporaryDirectory) and /tmp aliases
         // are accepted through the root-owned standard symlink allowlist.
         _ = try PetAssetLoader.makeManagedPetPackIdentity(pack: pack, managedRootURL: managed)
-        let slashTmpRoot = URL(fileURLWithPath: "/tmp/managed-pack-root-alias-\(UUID().uuidString)", isDirectory: true)
+        let slashTmpRoot = URL(fileURLWithPath: "/tmp/stage060-root-alias-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: slashTmpRoot) }
         let slashTmpManaged = slashTmpRoot.appendingPathComponent("pets", isDirectory: true)
         try FileManager.default.createDirectory(at: slashTmpManaged, withIntermediateDirectories: true)
@@ -459,7 +459,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Replacement between final verification and staging reports only the verified original location")
     func testReplacementAfterFinalVerificationIsNotTrashed() throws {
-        let root = try makeTempRoot("managed-pack-toctou")
+        let root = try makeTempRoot("stage060-toctou")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -512,7 +512,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Descriptor-relative Trash move preserves original name, avoids collision overwrite, and leaves original replacement untouched")
     func testTrashUsesSystemDirectoryAndOriginalName() throws {
-        let root = try makeTempRoot("managed-pack-staging-path")
+        let root = try makeTempRoot("stage060-staging-path")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -548,7 +548,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Restore refuses an empty-directory conflict created after precheck and keeps the Trash copy")
     func testRestoreExclusiveRenameRefusesEmptyDirectoryRace() throws {
-        let root = try makeTempRoot("managed-pack-restore-race")
+        let root = try makeTempRoot("stage060-restore-race")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -591,7 +591,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Last-moment staging-parent replacement cannot redirect the descriptor-relative Trash move")
     func testStagingParentReplacementDoesNotRedirectTrashMove() throws {
-        let root = try makeTempRoot("managed-pack-staging-parent-replace")
+        let root = try makeTempRoot("stage060-staging-parent-replace")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -633,7 +633,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Replacing the staged pack after verification never reports success and keeps a recoverable copy")
     func testStagedPackReplacementAfterVerificationIsRecoverable() throws {
-        let root = try makeTempRoot("managed-pack-staged-pack-replace")
+        let root = try makeTempRoot("stage060-staged-pack-replace")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -686,7 +686,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Legacy test hook returning the wrong object is rejected and restores the staged pack")
     func testLegacyHookReturningWrongObjectDoesNotSucceed() throws {
-        let root = try makeTempRoot("managed-pack-wrong-return")
+        let root = try makeTempRoot("stage060-wrong-return")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -721,7 +721,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Replacement with unavailable Trash reports verified original and preserves both objects")
     func testReplacementWithUnavailableTrashPreservesBoth() throws {
-        let root = try makeTempRoot("managed-pack-replace-no-trash")
+        let root = try makeTempRoot("stage060-replace-no-trash")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -775,7 +775,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Config rollback locates renamed Trash original and leaves same-name replacement untouched")
     func testConfigRollbackAfterTrashRenameAndSameNameReplacement() throws {
-        let root = try makeTempRoot("managed-pack-rollback-renamed-trash")
+        let root = try makeTempRoot("stage060-rollback-renamed-trash")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -833,7 +833,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Rollback reports distinct unconfirmed original state when original cannot be located")
     func testRollbackOriginalUnlocatableReportsUnconfirmedState() throws {
-        let root = try makeTempRoot("managed-pack-rollback-unlocatable")
+        let root = try makeTempRoot("stage060-rollback-unlocatable")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -884,7 +884,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Trash move failure with occupied original maps to recoveryRequired, preserves binding and location")
     func testSystemTrashMoveFailureMapsToRecoveryRequired() throws {
-        let root = try makeTempRoot("managed-pack-move-failure-recovery")
+        let root = try makeTempRoot("stage060-move-failure-recovery")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -949,7 +949,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Restore refuses a replaced Trash entry object without overwriting or clearing anything")
     func testRestoreRefusesReplacedTrashEntry() throws {
-        let root = try makeTempRoot("managed-pack-restore-replaced-trash")
+        let root = try makeTempRoot("stage060-restore-replaced-trash")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -983,7 +983,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Staged Trash failure keeps a findable private copy when the original path is occupied")
     func testStagedTrashFailurePreservesRecoverableLocation() throws {
-        let root = try makeTempRoot("managed-pack-staging-recovery")
+        let root = try makeTempRoot("stage060-staging-recovery")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -1016,7 +1016,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Built-in and user candidates both count toward binding ambiguity; built-in-only is unambiguous")
     func testBuiltInCandidatesParticipateInAmbiguity() throws {
-        let root = try makeTempRoot("managed-pack-builtin-ambiguity")
+        let root = try makeTempRoot("stage060-builtin-ambiguity")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -1088,7 +1088,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Service clears exact bindings on success and keeps unrelated bindings/config intact")
     func testServiceSuccess() throws {
-        let root = try makeTempRoot("managed-pack-service-success")
+        let root = try makeTempRoot("stage060-service-success")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -1127,7 +1127,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Config write failure rolls the pack back from Trash with all original files intact")
     func testWriteFailureRollsBack() throws {
-        let root = try makeTempRoot("managed-pack-rollback")
+        let root = try makeTempRoot("stage060-rollback")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -1171,7 +1171,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Unrecoverable rollback keeps Trash location and reports recovery required")
     func testRollbackFailureRequiresRecovery() throws {
-        let root = try makeTempRoot("managed-pack-recovery")
+        let root = try makeTempRoot("stage060-recovery")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)
@@ -1219,7 +1219,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Config revision or snapshot changes reject before touching the pack")
     func testConfigSnapshotMismatchRejectsBeforeTrash() throws {
-        let root = try makeTempRoot("managed-pack-cas")
+        let root = try makeTempRoot("stage060-cas")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
@@ -1253,7 +1253,7 @@ struct ManagedPetPackDeletionTests {
 
     @Test("Concurrent deletion attempts serialize: exactly one moves the pack and the second is rejected")
     func testConcurrentDeletionSerializes() throws {
-        let root = try makeTempRoot("managed-pack-concurrent")
+        let root = try makeTempRoot("stage060-concurrent")
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = root.appendingPathComponent("managed", isDirectory: true)
         let bots = root.appendingPathComponent("bots", isDirectory: true)

@@ -18,8 +18,8 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DISPLAY_NAME="AI Pet Stage"
 APP_BUNDLE_NAME="OrcaPetStage.app"
 DEFAULT_BUNDLE_ID="com.local.orca-pet-stage"
-DEFAULT_VERSION="1.0.0"
-DEFAULT_BUILD_NUMBER="6"
+DEFAULT_VERSION="1.1.0"
+DEFAULT_BUILD_NUMBER="7"
 
 MODE="dev"
 ARCH="universal"
@@ -51,8 +51,8 @@ Options:
   --arch <universal|native|arm64|x86_64>
                                Target architecture (default: universal; release requires universal)
   --output-dir <dir>           Output directory for .app, archive, .sha256, and release-report.json
-  --version <ver>              CFBundleShortVersionString (default: 1.0.0)
-  --build-number <num>         CFBundleVersion (default: 6)
+  --version <ver>              CFBundleShortVersionString (default: 1.1.0)
+  --build-number <num>         CFBundleVersion (default: 7)
   --bundle-id <id>             CFBundleIdentifier (default: com.local.orca-pet-stage)
   --sign-identity <identity>   Developer ID Application identity (or env DEVELOPER_ID_APPLICATION)
   --notary-profile <profile>   notarytool keychain profile (or env NOTARYTOOL_KEYCHAIN_PROFILE)

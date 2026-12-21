@@ -226,7 +226,7 @@ public enum PetContextMenuModel {
         }
         if isAnchored {
             items.append(.action(
-                title: language == .zh ? "自由走动" : "Free Roam",
+                title: language == .zh ? "恢复默认位置" : "Reset Position",
                 action: .freeRoam(botId: botId)
             ))
         }
@@ -999,7 +999,7 @@ public enum UnifiedMenuModel {
         if harness.anchored {
             items.append(.action(
                 id: "free-roam:\(target.identifier)",
-                title: lang == .zh ? "自由走动" : "Free Roam",
+                title: lang == .zh ? "恢复默认位置" : "Reset Position",
                 action: .freeRoam(target: target)
             ))
         }
@@ -1008,8 +1008,8 @@ public enum UnifiedMenuModel {
         items.append(.action(
             id: "pin:\(target.identifier)",
             title: harness.pinnedAlwaysVisible
-                ? (lang == .zh ? "取消固定" : "Unpin Always Visible")
-                : (lang == .zh ? "固定在桌面" : "Pin Always Visible"),
+                ? (lang == .zh ? "取消常驻桌面" : "Stop Staying Always")
+                : (lang == .zh ? "空闲时常驻桌面" : "Always Stay on Desktop"),
             action: .setPinnedAlwaysVisible(target: target, pinned: !harness.pinnedAlwaysVisible),
             isChecked: harness.pinnedAlwaysVisible
         ))
@@ -1135,7 +1135,7 @@ public enum UnifiedMenuModel {
         if bot.anchored {
             items.append(.action(
                 id: "free-roam:\(target.identifier)",
-                title: lang == .zh ? "自由走动" : "Free Roam",
+                title: lang == .zh ? "恢复默认位置" : "Reset Position",
                 action: .freeRoam(target: target)
             ))
         }
@@ -1145,8 +1145,8 @@ public enum UnifiedMenuModel {
             items.append(.action(
                 id: "pin:\(target.identifier)",
                 title: isPinned
-                    ? (lang == .zh ? "取消固定" : "Unpin Always Visible")
-                    : (lang == .zh ? "固定在桌面" : "Pin Always Visible"),
+                    ? (lang == .zh ? "取消常驻桌面" : "Stop Staying Always")
+                    : (lang == .zh ? "空闲时常驻桌面" : "Always Stay on Desktop"),
                 action: .setPinnedAlwaysVisible(target: target, pinned: !isPinned),
                 isChecked: isPinned
             ))
@@ -1719,6 +1719,7 @@ public enum UnifiedMenuModel {
             case .thinking: return language == .zh ? "思考中" : "Thinking"
             case .reading: return language == .zh ? "阅读中" : "Reading"
             case .coding: return language == .zh ? "编码中" : "Coding"
+            case .running: return language == .zh ? "运行中" : "Running"
             case .running_cmd: return language == .zh ? "执行命令" : "Running cmd"
             case .searching: return language == .zh ? "搜索中" : "Searching"
             case .compacting: return language == .zh ? "整理上下文" : "Compacting"

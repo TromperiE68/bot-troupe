@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import OrcaPetStageCore
 
 /// Visual representation of an active cross-bot interaction arc in global screen coordinates.
 public struct InteractionVisualLink: Equatable, Sendable {
@@ -13,7 +14,9 @@ public struct InteractionVisualLink: Equatable, Sendable {
     public let phaseProgress: CGFloat
     public let senderBurst: CGFloat
     public let receiverBurst: CGFloat
+    public let receiverBurstPhase: CGFloat
     public let reduceMotion: Bool
+    public let particlesEnabled: Bool
 
     public init(
         id: String,
@@ -25,7 +28,9 @@ public struct InteractionVisualLink: Equatable, Sendable {
         phaseProgress: CGFloat? = nil,
         senderBurst: CGFloat = 0.0,
         receiverBurst: CGFloat = 0.0,
-        reduceMotion: Bool = false
+        receiverBurstPhase: CGFloat = 0.0,
+        reduceMotion: Bool = false,
+        particlesEnabled: Bool = true
     ) {
         self.id = id
         self.fromPoint = fromPoint
@@ -37,11 +42,14 @@ public struct InteractionVisualLink: Equatable, Sendable {
         self.phaseProgress = min(max(phaseProgress ?? clamped, 0.0), 1.0)
         self.senderBurst = min(max(senderBurst, 0.0), 1.0)
         self.receiverBurst = min(max(receiverBurst, 0.0), 1.0)
+        self.receiverBurstPhase = min(max(receiverBurstPhase, 0.0), 1.0)
         self.reduceMotion = reduceMotion
+        self.particlesEnabled = particlesEnabled
     }
 }
 
-/// Transparent click-through view rendering pixel dashed arcs and flying 16-bit interaction tokens.
+/// Transparent click-through view rendering Stardew Valley style flying sealed letters/scrolls,
+/// starlight flight trails, and two-stage 68% arrival starburst blooms.
 public final class InteractionOverlayView: NSView {
     private enum VisualKind {
         case handoff
@@ -73,6 +81,28 @@ public final class InteractionOverlayView: NSView {
                 self = .handoff
             }
         }
+
+        var heroAsset: StardewVFXAssetKey {
+            switch self {
+            case .handoff: return .collabLetter
+            case .dispatch: return .collabScroll
+            case .question: return .emoteAsking
+            case .reply: return .collabReplySeal
+            case .workerDone: return .collabMedal
+            case .collab: return .fxStarMote
+            }
+        }
+
+        var heroSizePt: CGFloat {
+            switch self {
+            case .handoff: return 38.0
+            case .dispatch: return 40.0
+            case .question: return 34.0
+            case .reply: return 34.0
+            case .workerDone: return 36.0
+            case .collab: return 28.0
+            }
+        }
     }
 
     private struct RGB {
@@ -91,7 +121,6 @@ public final class InteractionOverlayView: NSView {
         }
     }
 
-    private let px: CGFloat = 2.0
     private var links: [InteractionVisualLink] = []
     private var screenOrigin: CGPoint = .zero
     private var darkMode: Bool = false
@@ -122,8 +151,8 @@ public final class InteractionOverlayView: NSView {
         ctx.clear(bounds)
         guard !links.isEmpty else { return }
 
-        ctx.interpolationQuality = .none
-        ctx.setShouldAntialias(false)
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
 
         for link in links {
             drawLink(link, in: ctx)
@@ -131,7 +160,7 @@ public final class InteractionOverlayView: NSView {
     }
 
     private func drawLink(_ link: InteractionVisualLink, in ctx: CGContext) {
-        let progress = min(max(link.phaseProgress, 0.0), 1.0)
+        let timing = StardewInteractionTiming.evaluate(overallProgress: Double(link.progress))
         let from = CGPoint(x: link.fromPoint.x - screenOrigin.x, y: link.fromPoint.y - screenOrigin.y)
         let to = CGPoint(x: link.toPoint.x - screenOrigin.x, y: link.toPoint.y - screenOrigin.y)
         let kind = VisualKind(raw: link.kindRaw)
@@ -139,140 +168,191 @@ public final class InteractionOverlayView: NSView {
         let dx = to.x - from.x
         let dy = to.y - from.y
         let dist = hypot(dx, dy)
-        let arcHeight = min(max(dist * 0.22, 24.0), 96.0)
+        let arcHeight = min(max(dist * 0.24, 30.0), 108.0)
         let control = CGPoint(x: (from.x + to.x) * 0.5, y: max(from.y, to.y) + arcHeight)
 
-        let envelopeAlpha = link.reduceMotion ? 0.90 : fadeEnvelope(for: progress)
+        let envelopeAlpha: CGFloat = link.reduceMotion ? 0.94 : fadeEnvelope(for: link.progress)
         guard envelopeAlpha > 0.01 else { return }
 
         if kind == .collab {
-            drawCollabSparkles(from: from, control: control, to: to, progress: link.reduceMotion ? 0.5 : progress, alpha: envelopeAlpha, in: ctx)
+            drawCollabSparkles(
+                from: from,
+                control: control,
+                to: to,
+                progress: link.reduceMotion ? 0.5 : link.progress,
+                alpha: envelopeAlpha,
+                particlesEnabled: link.particlesEnabled,
+                in: ctx
+            )
             return
         }
 
-        let arcColor: RGB = {
+        let glowGold = darkMode ? RGB(0xFFE07D) : RGB(0xF5B935)
+        let glowSky = darkMode ? RGB(0x78DDF7) : RGB(0x3BA6D9)
+        let accentGlow: RGB = {
             switch kind {
-            case .handoff: return darkMode ? RGB(0xF6C945) : RGB(0xC98B14)
-            case .dispatch: return darkMode ? RGB(0x7DA3F5) : RGB(0x4569B8)
-            case .question: return darkMode ? RGB(0x6ED4F5) : RGB(0x1E87B5)
-            case .reply: return darkMode ? RGB(0x6BE099) : RGB(0x289E5C)
-            case .workerDone: return darkMode ? RGB(0xF6C945) : RGB(0x34A866)
-            case .collab: return darkMode ? RGB(0xB8A6F5) : RGB(0x7664B5)
+            case .handoff, .workerDone: return glowGold
+            case .dispatch, .question: return glowSky
+            case .reply: return darkMode ? RGB(0x73E8A4) : RGB(0x2EA664)
+            case .collab: return glowGold
             }
         }()
 
-        // Dashed pixel arc flowing gently along progress (static under reduceMotion).
-        let dotCount = max(8, min(32, Int((dist / 16.0).rounded())))
-        let phaseShift: CGFloat = link.reduceMotion ? 0.0 : progress * 0.35
-        for i in 0...dotCount {
-            let baseT = CGFloat(i) / CGFloat(dotCount)
-            let t = (baseT + phaseShift).truncatingRemainder(dividingBy: 1.0)
-            guard (i % 2 == 0) else { continue }
-            let pt = quadBezier(from: from, control: control, to: to, t: t)
-            let edgeFade = sin(t * .pi)
-            let dotAlpha = envelopeAlpha * (0.20 + 0.45 * edgeFade)
-            let size = (i % 4 == 0) ? (px * 2.0) : px
-            fillPixelRect(in: ctx, center: pt, width: size, height: size, color: arcColor, alpha: dotAlpha)
-        }
-
-        // Smooth ease-in-out travel along the arc (pinned at midpoint when reduceMotion == true).
-        let easedT: CGFloat = link.reduceMotion ? 0.5 : easeInOutCubic(progress)
-        let currentPt = quadBezier(from: from, control: control, to: to, t: easedT)
-
-        if !link.reduceMotion {
-            let trailSteps = (kind == .dispatch) ? 4 : 2
-            for step in 1...trailSteps {
-                let trailT = max(0.0, easedT - CGFloat(step) * (kind == .dispatch ? 0.045 : 0.05))
-                let trailPt = quadBezier(from: from, control: control, to: to, t: trailT)
-                let trailAlpha = envelopeAlpha * max(0.14, 0.62 - CGFloat(step) * 0.14)
-                let trailSize = (kind == .dispatch && step == 1) ? (px * 2.0) : (px * 1.5)
-                fillPixelRect(in: ctx, center: trailPt, width: trailSize, height: trailSize, color: arcColor, alpha: trailAlpha)
-            }
-            if link.senderBurst > 0.02 {
-                drawBurstRing(center: from, strength: link.senderBurst, color: arcColor, isArrival: false, alpha: envelopeAlpha, in: ctx)
-            }
-            if link.receiverBurst > 0.02 {
-                drawBurstRing(center: to, strength: link.receiverBurst, color: arcColor, isArrival: true, alpha: envelopeAlpha, in: ctx)
+        // Warm starlight arc guide dots (subtle & crisp, static under reduceMotion).
+        if link.particlesEnabled {
+            let dotCount = max(7, min(26, Int((dist / 22.0).rounded())))
+            let phaseShift: CGFloat = link.reduceMotion ? 0.0 : link.progress * 0.42
+            for i in 0...dotCount where i % 2 == 0 {
+                let baseT = CGFloat(i) / CGFloat(dotCount)
+                let t = (baseT + phaseShift).truncatingRemainder(dividingBy: 1.0)
+                let pt = quadBezier(from: from, control: control, to: to, t: t)
+                let edgeFade = sin(t * .pi)
+                let dotAlpha = envelopeAlpha * (0.22 + 0.44 * edgeFade) * CGFloat(max(0.35, timing.parcelAlpha))
+                let color = (i % 4 == 0) ? glowGold : accentGlow
+                let r: CGFloat = (i % 4 == 0) ? 2.4 : 1.7
+                ctx.setFillColor(color.cgColor(alpha: dotAlpha))
+                ctx.fillEllipse(in: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2.0, height: r * 2.0))
             }
         }
 
-        switch kind {
-        case .handoff:
-            drawEnvelopeToken(center: currentPt, waxColor: RGB(0xE89B1E), alpha: envelopeAlpha, in: ctx)
-        case .dispatch:
-            drawEnvelopeToken(center: currentPt, waxColor: RGB(0x4D78D6), alpha: envelopeAlpha, in: ctx)
-        case .question:
-            if !link.reduceMotion {
-                let pulse = 0.25 + 0.35 * abs(sin(progress * .pi * 4.0))
-                fillPixelRect(in: ctx, center: currentPt, width: px * 11, height: px * 13, color: RGB(0x6ED4F5), alpha: envelopeAlpha * pulse * 0.45)
+        let flightT: CGFloat = link.reduceMotion ? 0.5 : easeInOutCubic(CGFloat(timing.flightProgress))
+        let currentPt = quadBezier(from: from, control: control, to: to, t: flightT)
+        let tangent = quadBezierTangent(from: from, control: control, to: to, t: flightT)
+        let rawBank = atan2(tangent.y, tangent.x)
+        let bankAngle: CGFloat = {
+            if link.reduceMotion { return 0.0 }
+            switch kind {
+            case .handoff, .dispatch:
+                return max(-0.34, min(0.34, rawBank * 0.28))
+            default:
+                return sin(flightT * .pi * 2.0) * 0.08
             }
-            drawQuestionToken(center: currentPt, alpha: envelopeAlpha, in: ctx)
-        case .reply:
-            drawCheckToken(center: currentPt, alpha: envelopeAlpha, in: ctx)
-            if !link.reduceMotion && progress > 0.65 {
-                drawCrossStar(center: CGPoint(x: currentPt.x + 12.0, y: currentPt.y + 8.0), armLength: 1, color: RGB(0x7AEBA6), alpha: envelopeAlpha * 0.85, in: ctx)
+        }()
+
+        // Sender launch flourish + Starlight flight trail + 68% Receiver arrival starburst
+        if !link.reduceMotion && link.particlesEnabled {
+            let parcelAlpha = CGFloat(timing.parcelAlpha)
+            if parcelAlpha > 0.05 {
+                let trailSteps = (kind == .handoff || kind == .dispatch) ? 4 : 3
+                for step in 1...trailSteps {
+                    let trailT = max(0.0, flightT - CGFloat(step) * 0.068)
+                    guard trailT > 0.01 else { continue }
+                    let trailPt = quadBezier(from: from, control: control, to: to, t: trailT)
+                    let trailAlpha = envelopeAlpha * parcelAlpha * max(0.18, 0.85 - CGFloat(step) * 0.17)
+                    let trailSize = max(12.0, 24.0 - CGFloat(step) * 3.0)
+                    let rot = CGFloat(step) * 0.45 + flightT * 2.4
+                    drawVFXSprite(
+                        .fxStarMote,
+                        center: trailPt,
+                        size: trailSize,
+                        alpha: trailAlpha,
+                        rotationRad: rot,
+                        in: ctx
+                    )
+                }
             }
-        case .workerDone:
-            drawMedalToken(center: currentPt, alpha: envelopeAlpha, in: ctx)
-            if !link.reduceMotion {
-                let arm = (sin(progress * .pi * 3.0) > 0.0) ? 2 : 1
-                drawCrossStar(center: CGPoint(x: currentPt.x - 14.0, y: currentPt.y + 10.0), armLength: arm, color: RGB(0xF6D96B), alpha: envelopeAlpha * 0.9, in: ctx)
-                drawCrossStar(center: CGPoint(x: currentPt.x + 14.0, y: currentPt.y + 8.0), armLength: 1, color: RGB(0x7AEBA6), alpha: envelopeAlpha * 0.9, in: ctx)
+
+            let effectiveSenderBurst = max(link.senderBurst, CGFloat(timing.senderBurst))
+            if effectiveSenderBurst > 0.02 {
+                let launchScale = 0.72 + (1.0 - effectiveSenderBurst) * 0.45
+                drawSoftHalo(center: from, radius: 22.0 * launchScale, color: glowGold, alpha: envelopeAlpha * effectiveSenderBurst * 0.34, in: ctx)
+                drawVFXSprite(
+                    .fxImpactBurst1,
+                    center: from,
+                    size: 34.0 * launchScale,
+                    alpha: envelopeAlpha * effectiveSenderBurst * 0.86,
+                    rotationRad: (1.0 - effectiveSenderBurst) * 0.45,
+                    in: ctx
+                )
             }
-        case .collab:
-            break
+
+            let effectiveReceiverBurst = max(link.receiverBurst, CGFloat(timing.receiverBurst))
+            let effectiveBurstPhase = link.receiverBurstPhase > 0.001 ? link.receiverBurstPhase : CGFloat(timing.receiverBurstPhase)
+            if effectiveReceiverBurst > 0.02 {
+                drawArrivalStarburst(
+                    center: to,
+                    strength: effectiveReceiverBurst,
+                    phase: effectiveBurstPhase,
+                    haloColor: accentGlow,
+                    alpha: envelopeAlpha,
+                    in: ctx
+                )
+            }
+        }
+
+        // Flying Stardew Valley hero parcel/emblem
+        let parcelAlpha = link.reduceMotion ? envelopeAlpha : (envelopeAlpha * CGFloat(timing.parcelAlpha))
+        if parcelAlpha > 0.02 {
+            let popScale: CGFloat = link.reduceMotion
+                ? 1.0
+                : (0.86 + 0.18 * sin(min(flightT, 1.0) * .pi))
+            let heroSize = kind.heroSizePt * popScale
+
+            // Warm subtle aura behind the flying letter/scroll so it pops on any wallpaper
+            drawSoftHalo(
+                center: currentPt,
+                radius: heroSize * 0.56,
+                color: accentGlow,
+                alpha: parcelAlpha * (darkMode ? 0.32 : 0.24),
+                in: ctx
+            )
+
+            drawVFXSprite(
+                kind.heroAsset,
+                center: currentPt,
+                size: heroSize,
+                alpha: parcelAlpha,
+                rotationRad: bankAngle,
+                in: ctx
+            )
+
+            if kind == .workerDone && !link.reduceMotion && link.particlesEnabled {
+                let orbit = flightT * .pi * 2.0
+                let sparkA = CGPoint(x: currentPt.x + cos(orbit) * 18.0, y: currentPt.y + sin(orbit) * 14.0)
+                drawVFXSprite(.fxStarMote, center: sparkA, size: 17.0, alpha: parcelAlpha * 0.9, rotationRad: orbit * 0.5, in: ctx)
+            }
         }
     }
 
-    private func drawBurstRing(
+    /// Two-stage Stardew Valley arrival magic starburst blooming on receiver at 68% arrival.
+    private func drawArrivalStarburst(
         center: CGPoint,
         strength: CGFloat,
-        color: RGB,
-        isArrival: Bool,
+        phase: CGFloat,
+        haloColor: RGB,
         alpha: CGFloat,
         in ctx: CGContext
     ) {
-        let spread = (isArrival ? 12.0 : 8.0) + (1.0 - strength) * (isArrival ? 18.0 : 12.0)
-        let burstAlpha = alpha * strength * 0.9
-        let angles: [CGFloat] = isArrival ? [0.25, 0.75, 1.25, 1.75] : [0.0, 0.5, 1.0, 1.5]
-        for a in angles {
-            let rad = a * .pi
-            let pt = CGPoint(x: center.x + cos(rad) * spread, y: center.y + sin(rad) * spread)
-            if isArrival {
-                drawCrossStar(center: pt, armLength: 1, color: color, alpha: burstAlpha, in: ctx)
-            } else {
-                fillPixelRect(in: ctx, center: pt, width: px * 1.5, height: px * 1.5, color: color, alpha: burstAlpha)
-            }
-        }
-    }
+        let burstAlpha = alpha * strength
+        let expansion = 0.72 + phase * 0.62
+        let ringSize = 46.0 * expansion
 
-    /// 11x11 gold-rimmed green completion medal for `worker_done`.
-    private func drawMedalToken(center: CGPoint, alpha: CGFloat, in ctx: CGContext) {
-        let size = 11
-        let ox = snap(center.x - CGFloat(size) * px * 0.5)
-        let oy = snap(center.y - CGFloat(size) * px * 0.5)
-        let gold = RGB(0xF6C945)
-        let goldDark = RGB(0xB87E0E)
-        let fill = RGB(0x31B56B)
-        let check = RGB(0xFFFDF2)
+        drawSoftHalo(center: center, radius: ringSize * 0.52, color: haloColor, alpha: burstAlpha * 0.36, in: ctx)
 
-        func p(_ x: Int, _ y: Int, _ c: RGB) {
-            ctx.setFillColor(c.cgColor(alpha: alpha))
-            ctx.fill(CGRect(x: ox + CGFloat(x) * px, y: oy + CGFloat(y) * px, width: px, height: px))
-        }
+        // Stage 1 -> Stage 2 crossfade between inner compact ring and wide radiant starburst ring
+        let primaryKey: StardewVFXAssetKey = phase < 0.48 ? .fxImpactBurst1 : .fxImpactBurst2
+        drawVFXSprite(
+            primaryKey,
+            center: center,
+            size: ringSize,
+            alpha: burstAlpha * 0.96,
+            rotationRad: phase * 0.55,
+            in: ctx
+        )
 
-        for y in 0..<size {
-            for x in 0..<size {
-                let isCorner = (x == 0 || x == size - 1) && (y == 0 || y == size - 1)
-                if isCorner { continue }
-                let isOuter = (x == 0 || x == size - 1 || y == 0 || y == size - 1)
-                let isInnerGold = (x == 1 || x == size - 2 || y == 1 || y == size - 2)
-                p(x, y, isOuter ? goldDark : (isInnerGold ? gold : fill))
-            }
-        }
-        let checkCoords: [(Int, Int)] = [(3, 5), (4, 4), (5, 3), (6, 4), (7, 5), (8, 6)]
-        for (cx, cy) in checkCoords {
-            p(cx, cy, check)
+        // Two orbiting golden/sky-blue starlight motes radiating outward
+        let spread = 16.0 + phase * 18.0
+        for idx in 0..<2 {
+            let angle = (idx == 0 ? 0.32 : 1.32) * .pi + phase * 0.85
+            let pt = CGPoint(x: center.x + cos(angle) * spread, y: center.y + sin(angle) * spread)
+            drawVFXSprite(
+                .fxStarMote,
+                center: pt,
+                size: 18.0 * (1.0 - phase * 0.25),
+                alpha: burstAlpha * 0.92,
+                rotationRad: -phase * 1.1,
+                in: ctx
+            )
         }
     }
 
@@ -282,179 +362,72 @@ public final class InteractionOverlayView: NSView {
         to: CGPoint,
         progress: CGFloat,
         alpha: CGFloat,
+        particlesEnabled: Bool,
         in ctx: CGContext
     ) {
-        let starGold = darkMode ? RGB(0xF6D96B) : RGB(0xD99B16)
-        let starCyan = darkMode ? RGB(0x7CE6EC) : RGB(0x289AB8)
         let pulse = sin(progress * .pi)
         guard pulse > 0.02 else { return }
 
-        // Very subtle dotted suggestion near the middle only (never heavy lines)
-        for t: CGFloat in [0.34, 0.42, 0.58, 0.66] {
-            let pt = quadBezier(from: from, control: control, to: to, t: t)
-            fillPixelRect(in: ctx, center: pt, width: px, height: px, color: starCyan, alpha: alpha * 0.26 * pulse)
-        }
-
         let mid = quadBezier(from: from, control: control, to: to, t: 0.5)
-        let drift = (progress - 0.5) * 10.0
-        let leftStar = CGPoint(x: mid.x - 10.0 + drift * 0.4, y: mid.y + 4.0 * pulse)
-        let rightStar = CGPoint(x: mid.x + 10.0 - drift * 0.4, y: mid.y - 3.0 * pulse)
+        let drift = (progress - 0.5) * 14.0
+        let leftStar = CGPoint(x: mid.x - 14.0 + drift * 0.4, y: mid.y + 5.0 * pulse)
+        let rightStar = CGPoint(x: mid.x + 14.0 - drift * 0.4, y: mid.y - 4.0 * pulse)
 
-        drawCrossStar(center: leftStar, armLength: pulse > 0.45 ? 2 : 1, color: starGold, alpha: alpha * (0.45 + 0.5 * pulse), in: ctx)
-        drawCrossStar(center: rightStar, armLength: pulse > 0.55 ? 2 : 1, color: starCyan, alpha: alpha * (0.45 + 0.5 * pulse), in: ctx)
+        if particlesEnabled {
+            drawSoftHalo(center: mid, radius: 26.0, color: darkMode ? RGB(0xFFE07D) : RGB(0xF5B935), alpha: alpha * pulse * 0.24, in: ctx)
+            drawVFXSprite(.highlightDone, center: leftStar, size: 24.0 * (0.85 + 0.25 * pulse), alpha: alpha * (0.45 + 0.55 * pulse), rotationRad: drift * 0.02, in: ctx)
+            drawVFXSprite(.fxStarMote, center: rightStar, size: 22.0 * (0.85 + 0.25 * pulse), alpha: alpha * (0.45 + 0.55 * pulse), rotationRad: -drift * 0.02, in: ctx)
+        } else {
+            drawVFXSprite(.fxStarMote, center: mid, size: 22.0, alpha: alpha * pulse * 0.85, rotationRad: 0.0, in: ctx)
+        }
     }
 
-    private func drawCrossStar(
+    private func drawSoftHalo(
         center: CGPoint,
-        armLength: Int,
+        radius: CGFloat,
         color: RGB,
         alpha: CGFloat,
         in ctx: CGContext
     ) {
-        let cx = snap(center.x)
-        let cy = snap(center.y)
-        ctx.setFillColor(RGB(0xFFFFFF).cgColor(alpha: alpha))
-        ctx.fill(CGRect(x: cx, y: cy, width: px, height: px))
-        ctx.setFillColor(color.cgColor(alpha: alpha))
-        for i in 1...armLength {
-            let offset = CGFloat(i) * px
-            ctx.fill(CGRect(x: cx - offset, y: cy, width: px, height: px))
-            ctx.fill(CGRect(x: cx + offset, y: cy, width: px, height: px))
-            ctx.fill(CGRect(x: cx, y: cy - offset, width: px, height: px))
-            ctx.fill(CGRect(x: cx, y: cy + offset, width: px, height: px))
+        guard alpha > 0.01, radius > 1.0 else { return }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colors = [color.cgColor(alpha: alpha), color.cgColor(alpha: 0.0)] as CFArray
+        let locations: [CGFloat] = [0.0, 1.0]
+        guard let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) else {
+            return
         }
+        ctx.saveGState()
+        ctx.drawRadialGradient(
+            gradient,
+            startCenter: center,
+            startRadius: 0.0,
+            endCenter: center,
+            endRadius: radius,
+            options: []
+        )
+        ctx.restoreGState()
     }
 
-    /// 11x8 logical pixel envelope/parcel with crisp dark outline and colored wax seal.
-    private func drawEnvelopeToken(center: CGPoint, waxColor: RGB, alpha: CGFloat, in ctx: CGContext) {
-        let w = 11
-        let h = 8
-        let ox = snap(center.x - CGFloat(w) * px * 0.5)
-        let oy = snap(center.y - CGFloat(h) * px * 0.5)
-        let ink = RGB(0x241E30)
-        let paper = RGB(0xFFFBF0)
-        let shade = RGB(0xC4B08B)
-
-        func p(_ x: Int, _ y: Int, _ c: RGB) {
-            ctx.setFillColor(c.cgColor(alpha: alpha))
-            ctx.fill(CGRect(x: ox + CGFloat(x) * px, y: oy + CGFloat(y) * px, width: px, height: px))
-        }
-
-        // Shadow offset
-        ctx.setFillColor(RGB(0x140E21).cgColor(alpha: alpha * 0.28))
-        ctx.fill(CGRect(x: ox + px, y: oy - px, width: CGFloat(w) * px, height: CGFloat(h) * px))
-
-        // Body & outline
-        for y in 0..<h {
-            for x in 0..<w {
-                let isBorder = (x == 0 || x == w - 1 || y == 0 || y == h - 1)
-                p(x, y, isBorder ? ink : (y == 1 ? shade : paper))
-            }
-        }
-
-        // Envelope V-flap lines
-        let flapCoords: [(Int, Int)] = [
-            (1, 6), (2, 5), (3, 4), (4, 3),
-            (9, 6), (8, 5), (7, 4), (6, 3),
-            (5, 2)
-        ]
-        for (fx, fy) in flapCoords {
-            p(fx, fy, shade)
-        }
-
-        // Center wax seal
-        p(5, 3, waxColor)
-        p(5, 4, waxColor)
-        p(4, 3, waxColor)
-        p(6, 3, waxColor)
-    }
-
-    /// 9x11 logical pixel rounded question badge (blue/gold accent).
-    private func drawQuestionToken(center: CGPoint, alpha: CGFloat, in ctx: CGContext) {
-        let w = 9
-        let h = 11
-        let ox = snap(center.x - CGFloat(w) * px * 0.5)
-        let oy = snap(center.y - CGFloat(h) * px * 0.5)
-        let ink = darkMode ? RGB(0x6ED4F5) : RGB(0x1B5E80)
-        let bg = darkMode ? RGB(0x1E3342) : RGB(0xFFF6D6)
-        let glyph = darkMode ? RGB(0xFFE07D) : RGB(0xB86406)
-
-        func p(_ x: Int, _ y: Int, _ c: RGB) {
-            ctx.setFillColor(c.cgColor(alpha: alpha))
-            ctx.fill(CGRect(x: ox + CGFloat(x) * px, y: oy + CGFloat(y) * px, width: px, height: px))
-        }
-
-        for y in 0..<h {
-            for x in 0..<w {
-                let isCorner = (x == 0 || x == w - 1) && (y == 0 || y == h - 1)
-                if isCorner { continue }
-                let isBorder = (x == 0 || x == w - 1 || y == 0 || y == h - 1)
-                p(x, y, isBorder ? ink : bg)
-            }
-        }
-
-        // Crisp `?`
-        let qCoords: [(Int, Int)] = [
-            (3, 8), (4, 8), (5, 8),
-            (2, 7), (6, 7),
-            (5, 6),
-            (4, 5),
-            (4, 4),
-            (4, 2)
-        ]
-        for (qx, qy) in qCoords {
-            p(qx, qy, glyph)
-        }
-    }
-
-    /// 10x10 logical pixel green confirmation badge with white checkmark.
-    private func drawCheckToken(center: CGPoint, alpha: CGFloat, in ctx: CGContext) {
-        let size = 10
-        let ox = snap(center.x - CGFloat(size) * px * 0.5)
-        let oy = snap(center.y - CGFloat(size) * px * 0.5)
-        let border = RGB(0x1D663D)
-        let fill = RGB(0x41BF75)
-        let hi = RGB(0x7AEBA6)
-        let check = RGB(0xFFFFFF)
-
-        func p(_ x: Int, _ y: Int, _ c: RGB) {
-            ctx.setFillColor(c.cgColor(alpha: alpha))
-            ctx.fill(CGRect(x: ox + CGFloat(x) * px, y: oy + CGFloat(y) * px, width: px, height: px))
-        }
-
-        for y in 0..<size {
-            for x in 0..<size {
-                let isCorner = (x == 0 || x == size - 1) && (y == 0 || y == size - 1)
-                if isCorner { continue }
-                let isBorder = (x == 0 || x == size - 1 || y == 0 || y == size - 1)
-                p(x, y, isBorder ? border : (y == size - 2 ? hi : fill))
-            }
-        }
-
-        let checkCoords: [(Int, Int)] = [
-            (2, 4), (3, 3), (4, 2),
-            (5, 3), (6, 4), (7, 5), (7, 6)
-        ]
-        for (cx, cy) in checkCoords {
-            p(cx, cy, check)
-        }
-    }
-
-    private func fillPixelRect(
-        in ctx: CGContext,
+    private func drawVFXSprite(
+        _ key: StardewVFXAssetKey,
         center: CGPoint,
-        width: CGFloat,
-        height: CGFloat,
-        color: RGB,
-        alpha: CGFloat
+        size: CGFloat,
+        alpha: CGFloat,
+        rotationRad: CGFloat,
+        in ctx: CGContext
     ) {
-        ctx.setFillColor(color.cgColor(alpha: alpha))
-        ctx.fill(CGRect(
-            x: snap(center.x - width * 0.5),
-            y: snap(center.y - height * 0.5),
-            width: width,
-            height: height
-        ))
+        guard alpha > 0.01, size > 1.0, let img = StardewVFXAssetStore.shared.image(for: key) else {
+            return
+        }
+        ctx.saveGState()
+        ctx.setAlpha(alpha)
+        ctx.translateBy(x: center.x, y: center.y)
+        if abs(rotationRad) > 0.002 {
+            ctx.rotate(by: rotationRad)
+        }
+        let rect = CGRect(x: -size * 0.5, y: -size * 0.5, width: size, height: size)
+        ctx.draw(img, in: rect)
+        ctx.restoreGState()
     }
 
     private func quadBezier(from: CGPoint, control: CGPoint, to: CGPoint, t: CGFloat) -> CGPoint {
@@ -462,6 +435,14 @@ public final class InteractionOverlayView: NSView {
         return CGPoint(
             x: u * u * from.x + 2.0 * u * t * control.x + t * t * to.x,
             y: u * u * from.y + 2.0 * u * t * control.y + t * t * to.y
+        )
+    }
+
+    private func quadBezierTangent(from: CGPoint, control: CGPoint, to: CGPoint, t: CGFloat) -> CGPoint {
+        let u = 1.0 - t
+        return CGPoint(
+            x: 2.0 * u * (control.x - from.x) + 2.0 * t * (to.x - control.x),
+            y: 2.0 * u * (control.y - from.y) + 2.0 * t * (to.y - control.y)
         )
     }
 
@@ -474,17 +455,13 @@ public final class InteractionOverlayView: NSView {
     }
 
     private func fadeEnvelope(for progress: CGFloat) -> CGFloat {
-        if progress < 0.12 {
-            return progress / 0.12
+        if progress < 0.08 {
+            return progress / 0.08
         }
-        if progress > 0.82 {
-            return max(0.0, (1.0 - progress) / 0.18)
+        if progress > 0.90 {
+            return max(0.0, (1.0 - progress) / 0.10)
         }
         return 1.0
-    }
-
-    private func snap(_ value: CGFloat) -> CGFloat {
-        (value / px).rounded() * px
     }
 }
 
@@ -525,6 +502,10 @@ public final class InteractionOverlayPanel: NSPanel {
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
 
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     public func update(links: [InteractionVisualLink], screenFrame: CGRect, darkMode: Bool) {
         guard !links.isEmpty else {
             overlayView.update(links: [], origin: .zero, darkMode: darkMode)
@@ -539,11 +520,12 @@ public final class InteractionOverlayPanel: NSPanel {
             abs(frame.size.width - screenFrame.size.width) > 0.5 ||
             abs(frame.size.height - screenFrame.size.height) > 0.5 {
             setFrame(screenFrame, display: false)
-            overlayView.frame = NSRect(origin: .zero, size: screenFrame.size)
+            overlayView.frame = NSRect(origin: .zero, size: self.frame.size)
         }
 
-        overlayView.update(links: links, origin: screenFrame.origin, darkMode: darkMode)
+        overlayView.update(links: links, origin: self.frame.origin, darkMode: darkMode)
         if !isVisible {
+            overlayView.displayIfNeeded()
             orderFrontRegardless()
         }
     }

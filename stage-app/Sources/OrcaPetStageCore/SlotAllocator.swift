@@ -327,7 +327,7 @@ public enum SlotAllocator {
     }
 
     public static func offscreenEntryX(targetX: Double, stageWidth: Double, spriteWidth: Double) -> Double {
-        let offscreenMargin = spriteWidth * 0.5 + 14.0
+        let offscreenMargin = spriteWidth * 0.5 + 36.0
         let distLeft = targetX
         let distRight = stageWidth - targetX
         return (distLeft <= distRight) ? -offscreenMargin : (stageWidth + offscreenMargin)
@@ -362,10 +362,7 @@ public enum SlotAllocator {
         }
     }
 
-    /// Non-destructively separates visible stationary pet windows whose rendered screen rects would overlap
-    /// (for example when neighboring saved anchors or transitioning pets collide on the same baseline),
-    /// preserving each bot's persisted anchor in `state.json` while preventing click-target stealing.
-    /// Actively dragged pets (`isDragging == true`) are excluded so dragging never displaces stationary pets.
+    /// Preserves each pet's screen position as-is (runtime bot-to-bot collision avoidance is disabled).
     public static func resolveNonOverlappingScreenPositions(
         candidates: [ScreenPlacementCandidate],
         windowWidth: CGFloat,
@@ -374,116 +371,15 @@ public enum SlotAllocator {
         screenFrames: [CGRect]
     ) -> [String: CGPoint] {
         var result: [String: CGPoint] = [:]
-        var stationaryCandidates: [ScreenPlacementCandidate] = []
-        stationaryCandidates.reserveCapacity(candidates.count)
-
+        result.reserveCapacity(candidates.count)
         for item in candidates {
-            if item.isDragging {
-                result[item.botId] = item.position
-            } else {
-                stationaryCandidates.append(item)
-            }
-        }
-
-        guard stationaryCandidates.count > 1 else {
-            for item in stationaryCandidates {
-                result[item.botId] = item.position
-            }
-            return result
-        }
-
-        let safeWidth = max(1.0, windowWidth)
-        let safeHeight = max(1.0, windowHeight)
-        let minCenterDistance = safeWidth + max(0.0, minHorizontalGap)
-        let verticalOverlapThreshold = safeHeight * 0.85
-
-        // Stable deterministic priority: peeking first, then higher priorityRank, then canonical botId.
-        let ordered = stationaryCandidates.sorted { lhs, rhs in
-            if lhs.isPeeking != rhs.isPeeking { return lhs.isPeeking }
-            if lhs.priorityRank != rhs.priorityRank { return lhs.priorityRank > rhs.priorityRank }
-            return lhs.botId < rhs.botId
-        }
-
-        var placed: [(botId: String, pos: CGPoint)] = []
-        placed.reserveCapacity(ordered.count)
-
-        func collides(_ candidatePos: CGPoint) -> Bool {
-            for existing in placed {
-                if abs(existing.pos.y - candidatePos.y) < verticalOverlapThreshold
-                    && abs(existing.pos.x - candidatePos.x) < minCenterDistance {
-                    return true
-                }
-            }
-            return false
-        }
-
-        for item in ordered {
-            if item.isPeeking || !collides(item.position) {
-                placed.append((item.botId, item.position))
-                continue
-            }
-
-            let targetScreen = PetGeometry.bestScreenFrame(
-                for: item.position,
-                frames: screenFrames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : screenFrames
-            )
-            let halfW = safeWidth * 0.5
-            let loX = targetScreen.minX + halfW + 4.0
-            let hiX = max(loX, targetScreen.maxX - halfW - 4.0)
-            let originX = min(max(item.position.x, loX), hiX)
-
-            var chosenX: CGFloat? = nil
-            var bestDistance = CGFloat.greatestFiniteMagnitude
-            let maxSteps = max(4, Int(ceil((hiX - loX) / max(1.0, minCenterDistance))) + 2)
-            for step in 1...maxSteps {
-                let offset = CGFloat(step) * minCenterDistance
-                for sign in [CGFloat(1.0), CGFloat(-1.0)] {
-                    let candX = min(max((originX + sign * offset).rounded(), loX), hiX)
-                    let candPos = CGPoint(x: candX, y: item.position.y)
-                    if !collides(candPos) {
-                        let dist = abs(candX - originX)
-                        if dist < bestDistance {
-                            bestDistance = dist
-                            chosenX = candX
-                        }
-                    }
-                }
-                if chosenX != nil {
-                    break
-                }
-            }
-
-            // Fallback scan if dense edge clamping prevented exact step placement: pick position maximizing min clearance.
-            if chosenX == nil {
-                var bestFallbackX = originX
-                var bestMinClearance: CGFloat = -1.0
-                for idx in 0...48 {
-                    let frac = CGFloat(idx) / 48.0
-                    let candX = (loX + (hiX - loX) * frac).rounded()
-                    let minClear = placed
-                        .filter { abs($0.pos.y - item.position.y) < verticalOverlapThreshold }
-                        .map { abs($0.pos.x - candX) }
-                        .min() ?? CGFloat.greatestFiniteMagnitude
-                    if minClear > bestMinClearance {
-                        bestMinClearance = minClear
-                        bestFallbackX = candX
-                    }
-                }
-                chosenX = bestFallbackX
-            }
-
-            placed.append((item.botId, CGPoint(x: chosenX ?? originX, y: item.position.y)))
-        }
-
-        for entry in placed {
-            result[entry.botId] = entry.pos
+            result[item.botId] = item.position
         }
         return result
     }
 
-    /// Resolves a newly dropped pet's position against fixed stationary pets.
-    /// Stationary pets are never moved; if the drop position collides, only the dropped pet is
-    /// nudged to the nearest non-overlapping point within the target screen bounds.
+    /// Clamps a newly dropped pet's position within the target screen (or `boundingRect`) bounds
+    /// without nudging it away from stationary pets (runtime bot-to-bot avoidance is disabled).
     public static func resolveDropPosition(
         droppedPosition: CGPoint,
         stationaryPositions: [CGPoint],
@@ -498,72 +394,10 @@ public enum SlotAllocator {
             frames: screenFrames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : screenFrames
         )
         let safeWidth = max(1.0, windowWidth)
-        let safeHeight = max(1.0, windowHeight)
-        let minCenterDistance = safeWidth + max(0.0, minHorizontalGap)
-        let verticalOverlapThreshold = safeHeight * 0.85
         let halfW = safeWidth * 0.5
         let loX = targetScreen.minX + halfW + 4.0
         let hiX = max(loX, targetScreen.maxX - halfW - 4.0)
         let clampedX = min(max(droppedPosition.x, loX), hiX)
-        let clampedDrop = CGPoint(x: clampedX, y: droppedPosition.y)
-
-        func collides(_ pos: CGPoint) -> Bool {
-            for existing in stationaryPositions {
-                if abs(existing.y - pos.y) < verticalOverlapThreshold
-                    && abs(existing.x - pos.x) < minCenterDistance {
-                    return true
-                }
-            }
-            return false
-        }
-
-        if !collides(clampedDrop) {
-            return clampedDrop
-        }
-
-        let originX = clampedX.rounded()
-        let maxOffset = Int(ceil(hiX - loX))
-        if maxOffset >= 1 {
-            for step in 1...maxOffset {
-                let offset = CGFloat(step)
-                let rightX = originX + offset
-                let leftX = originX - offset
-                let rightValid = rightX <= hiX && !collides(CGPoint(x: rightX, y: droppedPosition.y))
-                let leftValid = leftX >= loX && !collides(CGPoint(x: leftX, y: droppedPosition.y))
-                if rightValid && leftValid {
-                    // Deterministic tie-breaker: prefer side closer to screen horizontal center
-                    let screenMidX = targetScreen.midX
-                    let chosenX = abs(rightX - screenMidX) <= abs(leftX - screenMidX) ? rightX : leftX
-                    return CGPoint(x: chosenX, y: droppedPosition.y)
-                }
-                if rightValid {
-                    return CGPoint(x: rightX, y: droppedPosition.y)
-                }
-                if leftValid {
-                    return CGPoint(x: leftX, y: droppedPosition.y)
-                }
-            }
-        }
-
-        // Crowded edge fallback: pick in-bounds X maximizing clearance from same-band stationary pets.
-        var bestFallbackX = originX
-        var bestMinClearance: CGFloat = -1.0
-        var bestDistFromOrigin = CGFloat.greatestFiniteMagnitude
-        for idx in 0...64 {
-            let frac = CGFloat(idx) / 64.0
-            let candX = (loX + (hiX - loX) * frac).rounded()
-            let minClear = stationaryPositions
-                .filter { abs($0.y - droppedPosition.y) < verticalOverlapThreshold }
-                .map { abs($0.x - candX) }
-                .min() ?? CGFloat.greatestFiniteMagnitude
-            let dist = abs(candX - originX)
-            if minClear > bestMinClearance + 0.5
-                || (abs(minClear - bestMinClearance) <= 0.5 && dist < bestDistFromOrigin) {
-                bestMinClearance = minClear
-                bestDistFromOrigin = dist
-                bestFallbackX = candX
-            }
-        }
-        return CGPoint(x: bestFallbackX, y: droppedPosition.y)
+        return CGPoint(x: clampedX, y: droppedPosition.y)
     }
 }

@@ -52,7 +52,8 @@ const V2_ALLOWED_KEYS = new Set([
   'display_name',
   'outcome',
   'tool_count',
-  'big_task'
+  'big_task',
+  'summary'
 ])
 
 const FORBIDDEN_SENSITIVE_AND_CONFIG_KEYS = new Set([
@@ -339,7 +340,7 @@ test('manifest enforces minimal read-only permissions, four pass hooks, no old c
     autoApprove?: unknown
   }
 
-  assert.equal(manifest.version, '1.0.0')
+  assert.equal(manifest.version, '1.1.0')
   assert.deepEqual(
     manifest.capabilities.map((c) => c.kind),
     ['workspace:read', 'agent:read']
@@ -1333,13 +1334,14 @@ test('does not clear provisional asking session and suppresses startup-grace and
     mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow - 120_000 }
   })
 
-  // Provisional asking session MUST NOT be closed by a subsequent real session working event on same terminal.
+  // Provisional asking session MUST migrate onto the real explicit sessionId and close cleanly
+  // (no orphan provisional session causing x2 badges, and no downgrade to bare working).
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
     workspaceId: 'ws-alpha',
     terminalId: 't-ask',
     tool: 'ask_question',
-    input: {}
+    input: { question: 'Proceed with release?' }
   })
   await flushAsyncWork()
   await worker.emit('agent.status.changed', {
@@ -1356,12 +1358,20 @@ test('does not clear provisional asking session and suppresses startup-grace and
   assert.equal(stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-stale').at(-1)?.body?.state, 'idle')
   assert.equal(
     stage.calls.some((c) => c.path === '/event' && c.body?.session_id === 't-ask' && c.body?.state === 'idle'),
-    false
+    true
   )
   assert.equal(
     stage.calls.some((c) => c.path === '/event' && c.body?.session_id === 't-ask' && c.body?.state === 'asking'),
     true
   )
+  const migratedAsking = stage.calls
+    .filter((c) => c.path === '/event' && c.body?.session_id === 'sess-ask-real')
+    .map((c) => c.body!)
+  assert.equal(migratedAsking.at(-1)?.state, 'asking')
+  assert.equal(migratedAsking.at(-1)?.activity, 'asking')
+  assert.equal(migratedAsking.at(-1)?.tool_count, 1)
+  assert.equal(migratedAsking.at(-1)?.summary, 'Proceed with release?')
+  assert.equal(migratedAsking.some((e) => e.state === 'working'), false)
 
   await worker.deactivate()
 })
@@ -1430,7 +1440,7 @@ test('terminal.send reads decorated Orca mail headers and long payload senders',
   const worker = await mountWorker(main, { host })
   const mail = [
     '────',
-    '──── From: ORCA_SESSION_ID:0A1B2C3D-0000-4000-8000-000000000001 (orca_session_id:0a1b2c3d-0000-4000-8000-000000000001) (handoff) ────',
+    '──── From: ORCA_SESSION_ID:98876077-7DC3-48FF-95B1-A863AC8F63AC (orca_session_id:98876077-7dc3-48ff-95b1-a863ac8f63ac) (handoff) ────',
     'x'.repeat(2000),
     '[Payload: {"requestId":"req-1","botRequest":{"from":"Relay","type":"handoff","subject":"Ship it"}}]',
     '────'
@@ -1566,7 +1576,7 @@ test('receiver side reads decorated Orca mail headers and long-payload senders',
   // ORCA_SESSION_ID handle plus a `[Payload: ...]` block far beyond the 1024-char header
   // window: only the real payload sender is trusted.
   const longPrompt = orchestrationMail(
-    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:0A1B2C3D-0000-4000-8000-000000000001 (orca_session_id:0a1b2c3d-0000-4000-8000-000000000001) (handoff) \u2500\u2500\u2500\u2500',
+    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:98876077-7DC3-48FF-95B1-A863AC8F63AC (orca_session_id:98876077-7dc3-48ff-95b1-a863ac8f63ac) (handoff) \u2500\u2500\u2500\u2500',
     {
       body: 'x'.repeat(2000),
       payload: { requestId: 'req-1', botRequest: { from: 'Relay', type: 'handoff', subject: 'Ship it' } }
@@ -1594,7 +1604,7 @@ test('receiver side reads decorated Orca mail headers and long-payload senders',
 
   // Unresolvable ORCA_SESSION_ID prefers null over guessing; the resolver can supply it.
   const sessionOnly = orchestrationMail(
-    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:0A1B2C3D-0000-4000-8000-000000000001 (orca_session_id:0a1b2c3d-0000-4000-8000-000000000001) (question) \u2500\u2500\u2500\u2500',
+    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:98876077-7DC3-48FF-95B1-A863AC8F63AC (orca_session_id:98876077-7dc3-48ff-95b1-a863ac8f63ac) (question) \u2500\u2500\u2500\u2500',
     { body: 'body' }
   )
   assert.equal(
@@ -1606,7 +1616,7 @@ test('receiver side reads decorated Orca mail headers and long-payload senders',
       prompt: sessionOnly,
       inputKind: 'orchestration',
       recipientBot: 'alpha',
-      resolveSessionBot: (id) => (id.toLowerCase().startsWith('0a1b2c3d') ? 'relay' : null)
+      resolveSessionBot: (id) => (id.toLowerCase().startsWith('98876077') ? 'relay' : null)
     }),
     { fromBot: 'relay', toBot: 'alpha', kind: 'question' }
   )
@@ -1694,12 +1704,12 @@ test('only the footer payload names the sender, never a body-quoted example', ()
 })
 
 test('session id comparison tolerates an optional orca_session_id prefix', () => {
-  assert.equal(main.normalizeSessionIdForCompare('orca_session_id:0a1b2c3d'), '0a1b2c3d')
-  assert.equal(main.normalizeSessionIdForCompare('ORCA_SESSION_ID:0a1b2c3d'), '0a1b2c3d')
-  assert.equal(main.normalizeSessionIdForCompare(' 0a1b2c3d '), '0a1b2c3d')
+  assert.equal(main.normalizeSessionIdForCompare('orca_session_id:98876077'), '98876077')
+  assert.equal(main.normalizeSessionIdForCompare('ORCA_SESSION_ID:98876077'), '98876077')
+  assert.equal(main.normalizeSessionIdForCompare(' 98876077 '), '98876077')
   assert.equal(
-    main.normalizeSessionIdForCompare('orca_session_id:0a1b2c3d'),
-    main.normalizeSessionIdForCompare('0a1b2c3d')
+    main.normalizeSessionIdForCompare('orca_session_id:98876077'),
+    main.normalizeSessionIdForCompare('98876077')
   )
   assert.equal(main.normalizeSessionIdForCompare(''), '')
   // A plain uuid-shaped id keeps its own text, and only the prefix form is stripped once.
@@ -2105,4 +2115,706 @@ test('aligns emitted session_id verbatim with ORCA_AGENT_SESSION_ID UUID and ORC
   assert.equal(v2Events.some((c) => typeof c.body?.session_id === 'string' && c.body.session_id.startsWith('term:')), false)
 
   await main.deactivate()
+})
+
+test('single active session across prompt/tool/terminal.send/status/sync never splits into ghost badge sessions', async () => {
+  let fakeNow = 950_000
+  main.setClockForTesting(() => fakeNow)
+  const rawUuid = 'A1B2C3D4-E5F6-4789-ABCD-0123456789EF'
+  const canonicalUuid = rawUuid.toLowerCase()
+  const prefixedUuid = `ORCA_SESSION_ID:${rawUuid}`
+  let agentsListPayload: Array<Record<string, unknown>> = []
+
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-single' })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [{ id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-alpha',
+        branch: '',
+        displayName: 'Alpha',
+        terminals: [{ id: 'term-1' }]
+      },
+      'agents.list': () => ({ agents: agentsListPayload })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  // 1) Prompt compact & tool call arrive before any sessionId is known (only terminalId).
+  await worker.hooks.fire('agent.prompt.before', {
+    agent: 'codex',
+    terminalId: 'term-1',
+    prompt: '/compact',
+    inputKind: 'driving'
+  })
+  await flushAsyncWork()
+
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-alpha',
+    terminalId: 'term-1',
+    tool: 'Bash',
+    input: { command: 'ls' },
+    callId: 'c-1'
+  })
+  await flushAsyncWork()
+
+  await worker.hooks.fire('terminal.send', {
+    terminalId: 'term-1',
+    text: '/compact',
+    enter: true,
+    inputKind: 'driving'
+  })
+  await flushAsyncWork()
+
+  // 2) agent.status.changed fires with paneKey only (no terminalId, no sessionId).
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'pane-main',
+    state: 'working',
+    receivedAt: (fakeNow += 50)
+  })
+  await flushAsyncWork()
+
+  // 3) agent.status.changed fires with prefixed uppercase sessionId + terminalId.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'pane-main',
+    terminalId: 'term-1',
+    sessionId: prefixedUuid,
+    state: 'working',
+    receivedAt: (fakeNow += 50)
+  })
+  await flushAsyncWork()
+
+  // 4) Subsequent tool call (without sessionId) + sync reconcile.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-alpha',
+    terminalId: 'term-1',
+    tool: 'Read',
+    input: {},
+    callId: 'c-2'
+  })
+  agentsListPayload = [
+    { terminalId: 'term-1', title: 'Alpha', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawUuid }
+  ]
+  fakeNow += 10_500
+  // Trigger an online-transition reconcile sync via stage.status.
+  stage.setStateOverride(() => new Response(null, { status: 503 }))
+  await worker.request('stage.status')
+  stage.setStateOverride(null)
+  await worker.request('stage.status')
+  await flushAsyncWork(60)
+
+  // Compute active non-closed session IDs for alpha from emitted v2 events.
+  const activeBySession = new Map<string, string>()
+  for (const call of stage.calls) {
+    if (call.path !== '/event' || call.body?.v !== 2 || call.body?.bot !== 'alpha') continue
+    const sid = call.body?.session_id
+    const st = call.body?.state
+    if (typeof sid !== 'string' || typeof st !== 'string') continue
+    if (st === 'idle' || st === 'done' || st === 'failed') {
+      activeBySession.delete(sid)
+    } else {
+      activeBySession.set(sid, st)
+    }
+  }
+
+  assert.equal(
+    activeBySession.size,
+    1,
+    `Expected strictly 1 active session, got: ${Array.from(activeBySession.keys()).join(', ')}; calls=${JSON.stringify(stage.calls.map((c) => ({ p: c.path, t: c.body?.type, b: c.body?.bot, s: c.body?.session_id, st: c.body?.state })))}`
+  )
+  assert.equal(activeBySession.has(canonicalUuid), true)
+
+  // Verify sync entries also carry the canonical normalized session_id.
+  const syncCalls = stage.calls.filter((c) => c.path === '/event' && c.body?.type === 'sync')
+  const lastSync = syncCalls[syncCalls.length - 1]
+  const syncBots = Array.isArray(lastSync?.body?.bots) ? lastSync.body.bots : []
+  assert.equal(syncBots.length, 1)
+  assert.equal(syncBots[0]?.session_id, canonicalUuid)
+
+  await worker.deactivate()
+})
+
+test('Relay live repro: single active session across missing terminalId, paneKey-only, workspaceListId aliases, and sync never splits into x2', async () => {
+  let fakeNow = 1_200_000
+  main.setClockForTesting(() => fakeNow)
+  const rawSoyoUuid = '98876077-7DC3-48FF-95B1-A863AC8F63AC'
+  const canonicalSoyoUuid = rawSoyoUuid.toLowerCase()
+  let agentsListPayload: Array<Record<string, unknown>> = []
+
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-relay' })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-list-relay',
+            kind: 'folder',
+            name: 'Relay',
+            path: '/virtual/.orca/bots/relay',
+            branch: null,
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: fakeNow }
+          }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-list-relay',
+        branch: '',
+        displayName: 'Relay',
+        terminals: [{ id: 'term-relay-1' }]
+      },
+      'agents.list': () => ({ agents: agentsListPayload })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  const activeBySession = (): Map<string, string> => {
+    const map = new Map<string, string>()
+    for (const call of stage.calls) {
+      if (call.path !== '/event' || call.body?.v !== 2 || call.body?.bot !== 'relay') continue
+      const sid = call.body?.session_id
+      const st = call.body?.state
+      if (typeof sid !== 'string' || typeof st !== 'string') continue
+      if (st === 'idle' || st === 'done' || st === 'failed') map.delete(sid)
+      else map.set(sid, st)
+    }
+    return map
+  }
+
+  // 1) Alias mapping established via workspace.created (workspaceId !== workspaceListId).
+  await worker.emit('workspace.created', {
+    workspaceId: 'ws-raw-relay',
+    workspaceListId: 'ws-list-relay',
+    kind: 'folder',
+    path: '/virtual/.orca/bots/relay',
+    branch: ''
+  })
+
+  // 2) Tool call arrives first with alias workspaceId and NO terminalId -> creates ws: provisional.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'pi',
+    workspaceId: 'ws-raw-relay',
+    tool: 'codemode',
+    input: {},
+    callId: 'c-pre'
+  })
+  await flushAsyncWork()
+
+  // 3) Provisional paneKey-only status arrives without terminalId or sessionId.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-raw-relay',
+    workspaceListId: 'ws-list-relay',
+    paneKey: 'pane-relay-old',
+    state: 'working',
+    receivedAt: (fakeNow += 10)
+  })
+  await flushAsyncWork()
+
+  // 4) Real explicit sessionId arrives omitting terminalId -> must absorb ws: and pane: provisionals.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-raw-relay',
+    workspaceListId: 'ws-list-relay',
+    paneKey: 'pane-relay-new',
+    sessionId: rawSoyoUuid,
+    state: 'working',
+    receivedAt: (fakeNow += 20)
+  })
+  await flushAsyncWork()
+  assert.deepEqual(Array.from(activeBySession().keys()), [canonicalSoyoUuid])
+
+  // Verify codemode activity migrated cleanly onto the explicit session.
+  const migratedEvents = stage.calls
+    .filter((c) => c.path === '/event' && c.body?.session_id === canonicalSoyoUuid)
+    .map((c) => c.body!)
+  assert.equal(migratedEvents.some((e) => e.activity === 'running' && e.tool_count === 1), true)
+
+  // 5) Repeated hooks without terminalId, paneKey-only status, and prompt/terminal /compact
+  //    while Relay has a single explicit active session must NEVER fork a 2nd session.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-raw-relay',
+    tool: 'functions.exec_command',
+    input: { command: 'ls' },
+    callId: 'c-post-1'
+  })
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-list-relay',
+    terminalId: 'term-relay-1',
+    tool: 'functions.apply_patch',
+    input: {},
+    callId: 'c-post-2'
+  })
+  await worker.hooks.fire('agent.prompt.before', {
+    agent: 'codex',
+    terminalId: 'term-relay-1',
+    prompt: '/compact',
+    inputKind: 'driving'
+  })
+  await worker.hooks.fire('terminal.send', {
+    terminalId: 'term-relay-1',
+    text: '/compact',
+    enter: true,
+    inputKind: 'driving'
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-raw-relay',
+    workspaceListId: 'ws-list-relay',
+    paneKey: 'pane-relay-another',
+    state: 'working',
+    receivedAt: (fakeNow += 20)
+  })
+  await flushAsyncWork()
+  assert.deepEqual(Array.from(activeBySession().keys()), [canonicalSoyoUuid])
+
+  // 6) Simulate an orphan ghost terminal provisional turn + sync reporting only the real session
+  //    (once with terminalId: null, once with missing sessionId). Must clean up ghost and keep 1 entry.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-list-relay',
+    terminalId: 'term-ghost',
+    tool: 'find',
+    input: {},
+    callId: 'c-ghost'
+  })
+  await flushAsyncWork()
+
+  agentsListPayload = [
+    { terminalId: 'term-relay-1', title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawSoyoUuid },
+    { terminalId: 'term-relay-1', title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow }
+  ]
+  fakeNow += 10_500
+  stage.setStateOverride(() => new Response(null, { status: 503 }))
+  await worker.request('stage.status')
+  stage.setStateOverride(null)
+  await worker.request('stage.status')
+  await flushAsyncWork(60)
+
+  assert.deepEqual(Array.from(activeBySession().keys()), [canonicalSoyoUuid])
+  assert.equal(
+    stage.calls.some((c) => c.path === '/event' && c.body?.session_id === 'term-ghost' && c.body?.state === 'idle'),
+    true
+  )
+
+  const syncCalls = stage.calls.filter((c) => c.path === '/event' && c.body?.type === 'sync')
+  const lastSyncBots = (syncCalls.at(-1)?.body?.bots as Array<Record<string, unknown>>) ?? []
+  assert.equal(lastSyncBots.every((b) => b.session_id === canonicalSoyoUuid), true)
+
+  // Also test terminalSessionIdMap cleanup when the explicit session finishes cleanly.
+  agentsListPayload = [
+    { terminalId: null, title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawSoyoUuid }
+  ]
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-list-relay',
+    workspaceListId: 'ws-list-relay',
+    terminalId: 'term-relay-1',
+    paneKey: 'pane-relay-new',
+    sessionId: rawSoyoUuid,
+    state: 'done',
+    receivedAt: (fakeNow += 5000),
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow - 10 }
+  })
+  await flushAsyncWork()
+  assert.equal(activeBySession().size, 0)
+
+  // A new tool event on term-relay-1 after done starts a fresh provisional session rather than reusing the dead UUID.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-list-relay',
+    terminalId: 'term-relay-1',
+    tool: 'read',
+    input: {},
+    callId: 'c-next-turn'
+  })
+  await flushAsyncWork()
+  assert.deepEqual(Array.from(activeBySession().keys()), ['term-relay-1'])
+
+  await worker.deactivate()
+})
+
+test('routes no-to reply, worker_done, escalation, ask, and worker-start via bounded TTL maps and clears on deactivate', async () => {
+  let fakeNow = 2_000_000
+  main.setClockForTesting(() => fakeNow)
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-ix' })
+
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-coord', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' },
+          { id: 'ws-worker', kind: 'folder', name: 'Relay', path: '/virtual/.orca/bots/relay', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-coord',
+        branch: '',
+        displayName: 'Alpha',
+        terminals: [{ id: 't-coord' }]
+      },
+      'agents.list': ({ workspaceId }: { workspaceId?: string }) => {
+        if (workspaceId === 'ws-worker') {
+          return {
+            agents: [
+              { terminalId: 't-worker', title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-relay-1' }
+            ]
+          }
+        }
+        return {
+          agents: [
+            { terminalId: 't-coord', title: 'Alpha', agent: 'claude', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-alpha-1' }
+          ]
+        }
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  // 1) Coordinator runs worker-start with worktree pointing to Relay and tool.after returns dispatch/task/message IDs.
+  await worker.hooks.fire('agent.tool.after', {
+    agent: 'claude',
+    workspaceId: 'ws-coord',
+    terminalId: 't-coord',
+    tool: 'functions.exec_command',
+    input: { command: 'orca orchestration worker-start --worktree relay --spec "Implement parser. Update tests."' },
+    output: JSON.stringify({
+      messageId: 'msg_from_sakiko',
+      dispatchId: 'ctx_wp2',
+      taskId: 'task_wp2',
+      workerSessionId: 'sess-relay-1'
+    })
+  })
+  await flushAsyncWork()
+
+  // 2) Worker receives orchestration mail footer recording msg_mail_1 -> alpha.
+  await worker.hooks.fire('terminal.send', {
+    terminalId: 't-worker',
+    text: [
+      'From: ALPHA (alpha) (dispatch)',
+      'Your task ID is: task_wp2',
+      '[Payload: {"dispatchId":"ctx_wp2","botRequest":{"from":"Alpha","type":"dispatch"}}]',
+      '[Reply: orca orchestration reply --id msg_mail_1 --body ok]'
+    ].join('\n'),
+    enter: true,
+    inputKind: 'orchestration'
+  })
+  await flushAsyncWork()
+
+  // 3) Worker calls reply --id msg_mail_1 (no --to).
+  fakeNow += 4000
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-worker',
+    terminalId: 't-worker',
+    tool: 'shell_command',
+    input: { command: 'orca orchestration reply --id msg_mail_1 --body "Looks clean. Merging soon."' }
+  })
+  // 4) Worker calls send --type worker_done --dispatch-id ctx_wp2 (no --to).
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-worker',
+    terminalId: 't-worker',
+    tool: 'shell_command',
+    input: { command: 'orca orchestration send --type worker_done --dispatch-id ctx_wp2 --subject "WP-2 finished"' }
+  })
+  // 5) Worker calls send --type escalation --dispatch-id ctx_wp2 (no --to).
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-worker',
+    terminalId: 't-worker',
+    tool: 'shell_command',
+    input: { command: 'orca orchestration send --type escalation --dispatch-id ctx_wp2 --subject "Need schema sign-off"' }
+  })
+  // 6) Worker calls ask --from orca_session_id:sess-relay-1 --question "..." (no --to).
+  fakeNow += 4000
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-worker',
+    terminalId: 't-worker',
+    tool: 'shell_command',
+    input: { command: 'orca orchestration ask --from orca_session_id:sess-relay-1 --question "Keep retry limit? Or raise it."' }
+  })
+  await flushAsyncWork()
+
+  const ixCalls = stage.calls.filter((c) => c.path === '/interaction').map((c) => c.body!)
+  assert.equal(
+    ixCalls.some((b) => b.from_bot === 'alpha' && b.to_bot === 'relay' && b.kind === 'dispatch' && b.summary === 'Implement parser'),
+    true,
+    `missing dispatch: ${JSON.stringify(ixCalls)}`
+  )
+  assert.equal(
+    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'reply' && b.summary === 'Looks clean'),
+    true,
+    `missing reply: ${JSON.stringify(ixCalls)}`
+  )
+  assert.equal(
+    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'worker_done' && b.summary === 'WP-2 finished'),
+    true,
+    `missing worker_done: ${JSON.stringify(ixCalls)}`
+  )
+  assert.equal(
+    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'question' && b.summary === 'Need schema sign-off'),
+    true,
+    `missing escalation: ${JSON.stringify(ixCalls)}`
+  )
+  assert.equal(
+    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'question' && b.summary === 'Keep retry limit?'),
+    true,
+    `missing ask: ${JSON.stringify(ixCalls)}`
+  )
+
+  // 7) After 30min TTL expires, no-to reply stops resolving.
+  const countBeforeExpiry = ixCalls.length
+  fakeNow += 31 * 60_000
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-worker',
+    terminalId: 't-worker',
+    tool: 'shell_command',
+    input: { command: 'orca orchestration reply --id msg_mail_1 --body "Late reply"' }
+  })
+  await flushAsyncWork()
+  assert.equal(stage.calls.filter((c) => c.path === '/interaction').length, countBeforeExpiry)
+
+  await worker.deactivate()
+})
+
+test('workspace.list includeStatus permission emits asking, falls back on legacy hosts, and does not fabricate asking on plain waiting', async () => {
+  let fakeNow = 3_000_000
+  main.setClockForTesting(() => fakeNow)
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-perm' })
+
+  let wsStatusState: 'permission' | 'working' = 'permission'
+  let agentsPayload: Array<Record<string, unknown>> = []
+  let includeStatusCalls = 0
+  let noArgCalls = 0
+  let rejectIncludeStatus = false
+
+  const host = mockHost({
+    results: {
+      'workspace.list': (params?: { includeStatus?: boolean }) => {
+        if (params && 'includeStatus' in params) {
+          includeStatusCalls += 1
+          if (rejectIncludeStatus) {
+            throw new Error('unknown param includeStatus')
+          }
+        } else {
+          noArgCalls += 1
+        }
+        return {
+          workspaces: [
+            {
+              id: 'ws-perm',
+              kind: 'folder',
+              name: 'Alpha',
+              path: '/virtual/.orca/bots/alpha',
+              branch: null,
+              hostId: 'local',
+              status: { state: wsStatusState, unread: false, terminalCount: 1, lastActivityAt: fakeNow }
+            }
+          ],
+          truncated: false
+        }
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-perm',
+        branch: '',
+        displayName: 'Alpha',
+        terminals: [{ id: 't-perm' }]
+      },
+      'agents.list': () => ({ agents: agentsPayload })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  await flushAsyncWork()
+
+  assert.ok(includeStatusCalls >= 1)
+  const permAsking = stage.calls.filter((c) => c.path === '/event' && c.body?.state === 'asking' && c.body?.activity === 'asking')
+  assert.equal(permAsking.length, 1)
+  assert.equal(permAsking[0].body?.session_id, 'ws:ws-perm')
+
+  // When permission clears, synthetic ws:ws-perm turn closes cleanly as idle.
+  wsStatusState = 'working'
+  agentsPayload = [
+    { terminalId: 't-perm', title: 'Alpha', agent: 'codex', state: 'waiting', stateStartedAt: fakeNow, sessionId: 'sess-wait', task: { title: 'Run release checklist' } }
+  ]
+  fakeNow += 5000
+  stage.setStateOverride(() => new Response(null, { status: 503 }))
+  await worker.request('stage.status')
+  stage.setStateOverride(null)
+  await worker.request('stage.status')
+  await flushAsyncWork(60)
+  assert.equal(
+    stage.calls.some((c) => c.path === '/event' && c.body?.session_id === 'ws:ws-perm' && c.body?.state === 'idle'),
+    true
+  )
+
+  // Plain waiting/blocked status event does NOT fabricate activity: 'asking'.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-perm',
+    paneKey: 'p-wait',
+    terminalId: 't-perm',
+    sessionId: 'sess-wait',
+    state: 'waiting',
+    receivedAt: (fakeNow += 100)
+  })
+  await flushAsyncWork()
+  const waitEv = stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-wait' && c.body?.state === 'waiting').at(-1)
+  assert.ok(waitEv)
+  assert.equal('activity' in (waitEv.body ?? {}), false)
+
+  // Clean non-generic title flows to done summary; generic title or path is dropped.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-perm',
+    paneKey: 'p-wait',
+    terminalId: 't-perm',
+    sessionId: 'sess-wait',
+    state: 'done',
+    title: 'Alpha',
+    receivedAt: (fakeNow += 500),
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow - 10 }
+  })
+  await flushAsyncWork()
+  const doneEv = stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-wait' && c.body?.state === 'done').at(-1)
+  assert.equal(doneEv?.body?.summary, 'Run release checklist')
+
+  // Host rejecting includeStatus falls back cleanly to no-arg workspace.list().
+  rejectIncludeStatus = true
+  await worker.emit('workspace.created', {
+    workspaceId: 'ws-perm',
+    kind: 'folder',
+    path: '/virtual/.orca/bots/alpha',
+    branch: ''
+  })
+  assert.ok(noArgCalls >= 1)
+
+  // notify_user emits asking with sanitized short summary and drops paths/secrets; bare working preserves asking.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'antigravity',
+    workspaceId: 'ws-perm',
+    terminalId: 't-perm',
+    tool: 'notify_user',
+    input: { message: '请确认是否发布新版本？' }
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-perm',
+    paneKey: 'p-nu',
+    terminalId: 't-perm',
+    sessionId: 'sess-nu',
+    state: 'working',
+    receivedAt: (fakeNow += 5000)
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-perm',
+    paneKey: 'p-nu',
+    terminalId: 't-perm',
+    sessionId: 'sess-nu',
+    state: 'working',
+    receivedAt: (fakeNow += 100)
+  })
+  await flushAsyncWork()
+  const nuEvents = stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-nu').map((c) => c.body!)
+  assert.equal(nuEvents.every((e) => e.state === 'asking' && e.activity === 'asking'), true)
+  assert.equal(nuEvents[0]?.summary, '请确认是否发布新版本？')
+
+  await worker.deactivate()
+})
+
+test('done is emitted only on terminal agent.status.changed, never between tool end and streamed answer completion', async () => {
+  let fakeNow = 600_000
+  main.setClockForTesting(() => fakeNow)
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-stream' })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-stream', kind: 'folder', name: 'DeepSeek', path: '/virtual/.orca/bots/deepseek', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-stream',
+        branch: '',
+        displayName: 'DeepSeek',
+        terminals: [{ id: 't-ds', title: 'DeepSeek' }]
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  fakeNow += 4000
+
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-stream',
+    paneKey: 'p-ds',
+    terminalId: 't-ds',
+    sessionId: 'sess-stream',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  // Last tool finishes right before the agent starts streaming its final answer.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'deepseek-harness',
+    workspaceId: 'ws-stream',
+    terminalId: 't-ds',
+    tool: 'edit_file',
+    input: {}
+  })
+  await worker.hooks.fire('agent.tool.after', {
+    agent: 'deepseek-harness',
+    workspaceId: 'ws-stream',
+    terminalId: 't-ds',
+    tool: 'edit_file',
+    input: {},
+    output: {}
+  })
+  await flushAsyncWork()
+  for (let i = 0; i < 3; i += 1) {
+    fakeNow += 5000
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-stream',
+      paneKey: 'p-ds',
+      terminalId: 't-ds',
+      sessionId: 'sess-stream',
+      state: 'working',
+      receivedAt: fakeNow
+    })
+  }
+  await flushAsyncWork()
+  const streamEvents = stage.calls
+    .filter((c) => c.path === '/event' && c.body?.session_id === 'sess-stream')
+    .map((c) => c.body!)
+  assert.ok(streamEvents.length > 0)
+  assert.equal(streamEvents.some((e) => e.state === 'done' || e.state === 'idle'), false)
+
+  // Only the true terminal transition emits done (never prematurely while streaming).
+  fakeNow += 5000
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-stream',
+    paneKey: 'p-ds',
+    terminalId: 't-ds',
+    sessionId: 'sess-stream',
+    state: 'done',
+    receivedAt: fakeNow,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow }
+  })
+  await flushAsyncWork()
+  const doneEvents = stage.calls.filter(
+    (c) => c.path === '/event' && c.body?.session_id === 'sess-stream' && c.body?.state === 'done'
+  )
+  assert.equal(doneEvents.length, 1)
+  await worker.deactivate()
 })

@@ -231,6 +231,85 @@ public enum DisplayMode: String, Codable, Equatable, Sendable, CaseIterable {
     }
 }
 
+/// Global animation & VFX activity tier.
+/// - `off`: Completely static in place (no roaming, no hopping, frozen frame 0, all stage VFX particles off).
+/// - `low`: Minimal, extra-calm rhythm and sparse VFX motion.
+/// - `medium`: Default restrained & comfortable cadence.
+/// - `high`: Lively full-tempo companion cadence.
+public enum AnimationActivityLevel: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case off = "off"
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+
+    public init?(fuzzy raw: String?) {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "static", "none", "disabled", "0":
+            self = .off
+        case "low", "calm", "quiet", "minimal", "1":
+            self = .low
+        case "medium", "normal", "default", "standard", "balanced", "2":
+            self = .medium
+        case "high", "lively", "active", "full", "3":
+            self = .high
+        default:
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        let raw = try single.decode(String.self)
+        self = AnimationActivityLevel(fuzzy: raw) ?? .medium
+    }
+
+    /// True when all animations, strolling, hopping, and stage VFX are disabled (static in place).
+    public var isStaticOff: Bool {
+        self == .off
+    }
+
+    /// Multiplier applied to stroll/wave pause intervals (higher = calmer / less frequent strolling).
+    public var strollPauseMultiplier: Double {
+        switch self {
+        case .off: return .infinity
+        case .low: return 1.85
+        case .medium: return 1.25
+        case .high: return 0.85
+        }
+    }
+
+    /// Multiplier applied to secondary micro-motion amplitude (bob, breath, tilt).
+    public var motionAmplitudeScale: Double {
+        switch self {
+        case .off: return 0.0
+        case .low: return 0.50
+        case .medium: return 0.72
+        case .high: return 1.0
+        }
+    }
+
+    /// Multiplier applied to animation/VFX cadence frequency (lower = calmer rhythm).
+    public var cadenceScale: Double {
+        switch self {
+        case .off: return 0.0
+        case .low: return 0.55
+        case .medium: return 0.75
+        case .high: return 1.0
+        }
+    }
+
+    /// Multiplier applied to sprite frame durations (higher = calmer frame playback; `.off` freezes frame 0).
+    public var frameDurationScale: Double {
+        switch self {
+        case .off: return .infinity
+        case .low: return 1.35
+        case .medium: return 1.15
+        case .high: return 1.0
+        }
+    }
+}
+
 /// Global speech bubble visual style.
 /// Unified to `.orange`; `.default` is retained solely for source/config compatibility and always resolves to `.orange`.
 public enum BubbleStyle: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
@@ -1396,6 +1475,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var doneSoundEnabled: Bool
     /// Show cross-bot handoff/collab animations, links, and facing choreography.
     public var interactionEffectsEnabled: Bool
+    /// Show 16-bit stage pixel particle effects (always gated by system Reduce Motion).
+    public var pixelParticlesEnabled: Bool
+    /// Global animation activity tier (`off` = static in place, `low`, `medium` default calm, `high`).
+    public var animationActivity: AnimationActivityLevel
     /// Optional read-only listener for CrossPet state files (local `config.json` only).
     public var crosspetBridgeEnabled: Bool
     /// CrossPet state directory path (local `config.json` only; validated non-symlink directory).
@@ -1457,6 +1540,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         "askingSoundEnabled", "asking_sound_enabled",
         "doneSoundEnabled", "done_sound_enabled",
         "interactionEffectsEnabled", "interaction_effects_enabled",
+        "pixelParticlesEnabled", "pixel_particles_enabled",
+        "animationActivity", "animation_activity",
         "crosspetBridgeEnabled", "crosspet_bridge_enabled",
         "crosspetStateDir", "crosspet_state_dir"
     ]
@@ -1509,6 +1594,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         case askingSoundEnabled
         case doneSoundEnabled
         case interactionEffectsEnabled
+        case pixelParticlesEnabled
+        case animationActivity
         case crosspetBridgeEnabled
         case crosspetStateDir
     }
@@ -1571,6 +1658,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         askingSoundEnabled: true,
         doneSoundEnabled: false,
         interactionEffectsEnabled: true,
+        pixelParticlesEnabled: true,
+        animationActivity: .medium,
         crosspetBridgeEnabled: false,
         crosspetStateDir: defaultCrosspetStateDir
     )
@@ -1624,6 +1713,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         askingSoundEnabled: Bool = true,
         doneSoundEnabled: Bool = false,
         interactionEffectsEnabled: Bool = true,
+        pixelParticlesEnabled: Bool = true,
+        animationActivity: AnimationActivityLevel = .medium,
         crosspetBridgeEnabled: Bool = false,
         crosspetStateDir: String = StageConfig.defaultCrosspetStateDir
     ) {
@@ -1733,6 +1824,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.askingSoundEnabled = askingSoundEnabled
         self.doneSoundEnabled = doneSoundEnabled
         self.interactionEffectsEnabled = interactionEffectsEnabled
+        self.pixelParticlesEnabled = pixelParticlesEnabled
+        self.animationActivity = animationActivity
         self.crosspetBridgeEnabled = crosspetBridgeEnabled
         let trimmedCrosspetDir = crosspetStateDir.trimmingCharacters(in: .whitespacesAndNewlines)
         self.crosspetStateDir = trimmedCrosspetDir.isEmpty ? Self.defaultCrosspetStateDir : trimmedCrosspetDir
@@ -1851,6 +1944,21 @@ public struct StageConfig: Codable, Equatable, Sendable {
             return d.botLingerSeconds
         }()
 
+        let decodedPixelParticlesEnabled: Bool = {
+            if case .bool(let b)? = decodeJSONValue(keys: ["pixelParticlesEnabled", "pixel_particles_enabled"]) {
+                return b
+            }
+            return d.pixelParticlesEnabled
+        }()
+
+        let decodedAnimationActivity: AnimationActivityLevel = {
+            if case .string(let s)? = decodeJSONValue(keys: ["animationActivity", "animation_activity"]),
+               let parsed = AnimationActivityLevel(fuzzy: s) {
+                return parsed
+            }
+            return d.animationActivity
+        }()
+
         self.init(
             schemaVersion: decodedSchema < 2 ? Self.currentSchemaVersion : decodedSchema,
             displayMode: decodedDisplayMode,
@@ -1899,6 +2007,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
             askingSoundEnabled: try c.decodeIfPresent(Bool.self, forKey: .askingSoundEnabled) ?? d.askingSoundEnabled,
             doneSoundEnabled: try c.decodeIfPresent(Bool.self, forKey: .doneSoundEnabled) ?? d.doneSoundEnabled,
             interactionEffectsEnabled: try c.decodeIfPresent(Bool.self, forKey: .interactionEffectsEnabled) ?? d.interactionEffectsEnabled,
+            pixelParticlesEnabled: decodedPixelParticlesEnabled,
+            animationActivity: decodedAnimationActivity,
             crosspetBridgeEnabled: try c.decodeIfPresent(Bool.self, forKey: .crosspetBridgeEnabled) ?? d.crosspetBridgeEnabled,
             crosspetStateDir: try c.decodeIfPresent(String.self, forKey: .crosspetStateDir) ?? d.crosspetStateDir
         )
@@ -1962,6 +2072,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         try c.encode(askingSoundEnabled, forKey: .askingSoundEnabled)
         try c.encode(doneSoundEnabled, forKey: .doneSoundEnabled)
         try c.encode(interactionEffectsEnabled, forKey: .interactionEffectsEnabled)
+        try c.encode(pixelParticlesEnabled, forKey: .pixelParticlesEnabled)
+        try c.encode(animationActivity, forKey: .animationActivity)
         try c.encode(crosspetBridgeEnabled, forKey: .crosspetBridgeEnabled)
         try c.encode(crosspetStateDir, forKey: .crosspetStateDir)
     }
@@ -2360,6 +2472,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         payload["askingSoundEnabled"] = askingSoundEnabled
         payload["doneSoundEnabled"] = doneSoundEnabled
         payload["interactionEffectsEnabled"] = interactionEffectsEnabled
+        payload["pixelParticlesEnabled"] = pixelParticlesEnabled
+        payload["animationActivity"] = animationActivity.rawValue
         payload["crosspetBridgeEnabled"] = crosspetBridgeEnabled
         payload["crosspetStateDir"] = crosspetStateDir
         if let phrases = clickPhrases {
@@ -2487,6 +2601,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "doneSoundEnabled": doneSoundEnabled,
             "interaction_effects_enabled": interactionEffectsEnabled,
             "interactionEffectsEnabled": interactionEffectsEnabled,
+            "pixel_particles_enabled": pixelParticlesEnabled,
+            "pixelParticlesEnabled": pixelParticlesEnabled,
+            "animation_activity": animationActivity.rawValue,
+            "animationActivity": animationActivity.rawValue,
             "crosspet_bridge_enabled": crosspetBridgeEnabled,
             "crosspetBridgeEnabled": crosspetBridgeEnabled,
             "crosspet_state_dir": sanitized ? PathRedactor.redact(crosspetStateDir) : crosspetStateDir,
@@ -2550,6 +2668,8 @@ public struct StageConfigPatch: Sendable {
     public var askingSoundEnabled: Bool?
     public var doneSoundEnabled: Bool?
     public var interactionEffectsEnabled: Bool?
+    public var pixelParticlesEnabled: Bool?
+    public var animationActivity: AnimationActivityLevel?
     public var crosspetBridgeEnabled: Bool?
     public var crosspetStateDir: String?
 
@@ -2600,6 +2720,8 @@ public struct StageConfigPatch: Sendable {
         askingSoundEnabled: Bool? = nil,
         doneSoundEnabled: Bool? = nil,
         interactionEffectsEnabled: Bool? = nil,
+        pixelParticlesEnabled: Bool? = nil,
+        animationActivity: AnimationActivityLevel? = nil,
         crosspetBridgeEnabled: Bool? = nil,
         crosspetStateDir: String? = nil
     ) {
@@ -2649,6 +2771,8 @@ public struct StageConfigPatch: Sendable {
         self.askingSoundEnabled = askingSoundEnabled
         self.doneSoundEnabled = doneSoundEnabled
         self.interactionEffectsEnabled = interactionEffectsEnabled
+        self.pixelParticlesEnabled = pixelParticlesEnabled
+        self.animationActivity = animationActivity
         self.crosspetBridgeEnabled = crosspetBridgeEnabled
         self.crosspetStateDir = crosspetStateDir
     }
@@ -3089,6 +3213,13 @@ public struct StageConfigPatch: Sendable {
         if let val = JSONTypeHelper.bool(obj["interaction_effects_enabled"] ?? obj["interactionEffectsEnabled"]) {
             patch.interactionEffectsEnabled = val
         }
+        if let val = JSONTypeHelper.bool(obj["pixel_particles_enabled"] ?? obj["pixelParticlesEnabled"]) {
+            patch.pixelParticlesEnabled = val
+        }
+        if let rawActivity = (obj["animation_activity"] ?? obj["animationActivity"]) as? String,
+           let parsed = AnimationActivityLevel(fuzzy: rawActivity) {
+            patch.animationActivity = parsed
+        }
         if let val = JSONTypeHelper.bool(obj["crosspet_bridge_enabled"] ?? obj["crosspetBridgeEnabled"]) {
             patch.crosspetBridgeEnabled = val
         }
@@ -3292,6 +3423,8 @@ public struct StageConfigPatch: Sendable {
         if let askingSoundEnabled { next.askingSoundEnabled = askingSoundEnabled }
         if let doneSoundEnabled { next.doneSoundEnabled = doneSoundEnabled }
         if let interactionEffectsEnabled { next.interactionEffectsEnabled = interactionEffectsEnabled }
+        if let pixelParticlesEnabled { next.pixelParticlesEnabled = pixelParticlesEnabled }
+        if let animationActivity { next.animationActivity = animationActivity }
         if let crosspetBridgeEnabled { next.crosspetBridgeEnabled = crosspetBridgeEnabled }
         if let crosspetStateDir {
             let trimmed = crosspetStateDir.trimmingCharacters(in: .whitespacesAndNewlines)

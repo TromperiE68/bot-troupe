@@ -53,6 +53,20 @@ This document specifies the v0.5.0 `Snapshot`-to-stage projection slice inside `
 
 ---
 
+## 1.1 Stage v1.1 Update (31-Row Policy, Real Durations, VFX)
+
+Stage v1.1 extends the projection/state machine without breaking existing v0.5/v0.6 behaviour:
+
+- **Waiting vs. running**: waiting-only states select Row 6 `.waiting` with `StageParticleKind.waiting`; explicit asking selects Row 14 via `preferredExtendedKey = "asking"`; stationary `.running` uses Row 7; horizontal displacement remains on Rows 1–2 and is the only path that can override locomotion with optional `walking_right` / `walking_left`.
+- **Real skin durations**: `StageStateMachine` reads `frameDurationsProvider` / `setExtendedFrameDurationsProvider` from the selected pack's `frameDurationsMs` (falling back to `1 / fps`), so transition rows, click hop/wave reactions, and frame advance follow the skin's real timing rather than a fixed FPS.
+- **Optional extended rows**: missing extended keys degrade through `running_cmd -> running`, `question -> waiting`, `reply -> waving`, `collab -> handoff`/`waving`, then the base animation. Failed states are exempt from interaction pose overrides, dozing disables strolling, and off-screen entry starts more than `120pt` outside the stage.
+- **Particles & collaboration**: 19 `StageParticleKind` cases map to the 26 embedded Stardew-style VFX assets; cross-bot links use two-phase sender/receiver cues with arrival at `68%` progress and receiver `reply` acknowledgement from the receive phase onward.
+- **Activity controls**: `animationActivity` (Off/Static, Low, Medium, High) scales stroll frequency, secondary micro-motion, and frame/VFX cadence; `AnimationActivity.off` freezes position and frame index and suppresses all particles.
+
+Full details, asset inventory, and settings copy are in [`docs/stage-v1.1.md`](./stage-v1.1.md).
+
+---
+
 ## 2. Integration API for `StageController` Wiring (Slice 13)
 
 ```swift

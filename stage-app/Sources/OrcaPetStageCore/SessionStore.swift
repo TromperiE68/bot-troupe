@@ -455,6 +455,15 @@ private struct SessionRecord {
     var outcome: EventOutcome?
     var toolCount: Int?
     var bigTask: Bool
+    var summary: String? = nil
+    /// Optional origin tag for `summary` (e.g. latched `agent_say` persona bubble).
+    var bubbleSource: BubbleSource? = nil
+    /// Event id that produced the current `summary` (drives `agent_say` bubble identity).
+    var summaryEventId: String? = nil
+    /// `true` while an `agent_say` summary must stay pinned until the active turn completes.
+    var agentSayHoldUntilDone: Bool = false
+    var turnToolCallIds: Set<String> = []
+    var turnToolEventCount: Int = 0
     var isFromSync: Bool
     var connectionId: String?
     var generation: UInt64?
@@ -491,7 +500,11 @@ private struct SessionRecord {
                 occurredAtMs: wallOccurredAtMs
             ),
             parentSessionId: parentSessionId,
-            hostBinding: hostBinding
+            hostBinding: hostBinding,
+            summary: summary,
+            bubbleSource: bubbleSource,
+            summaryEventId: summaryEventId,
+            agentSayHoldUntilDone: agentSayHoldUntilDone
         )
     }
 }
@@ -905,6 +918,23 @@ public final class SessionStore: @unchecked Sendable {
                 }
             }
 
+            // `bubble_source: "agent_say"` is a persona-bubble latch, not a normal state transition:
+            // it attaches to the active working/asking session for the same target (holding until `done`)
+            // or falls back to a short-lived standalone session (auto-clears after 8s, never stuck).
+            if event.bubbleSource == .agentSay, let sayText = event.summary {
+                return ingestAgentSayLocked(
+                    decoded: decoded,
+                    eventKey: effectiveKey,
+                    sayText: sayText,
+                    dedupKey: dedupKey,
+                    fpKey: fpKey,
+                    reading: reading,
+                    context: context,
+                    effectiveConnectionId: effectiveConnectionId,
+                    legacyIsolated: legacyIsolated
+                )
+            }
+
             // Compute sleep-aware occurrence anchor by deducting observed transport age.
             let transportAgeMs = max(0, rawAgeMs)
             let effectiveContinuousMs = SessionMath.saturatingSub(reading.continuousMs, transportAgeMs)
@@ -1170,12 +1200,18 @@ public final class SessionStore: @unchecked Sendable {
     /// Grace period (ms) after a session's last v2 event before an authenticated `sync` omission counts as a miss.
     /// Protects freshly started sessions and in-flight races against `sync` snapshots taken before turn start.
     public static let syncReconcileGraceAfterEventMs: Int64 = 10_000
+    /// Extended grace period (ms) for `asking` sessions before `sync` omission counts toward reconciliation,
+    /// protecting newly triggered user-prompt states that have not yet appeared in `agents.list`.
+    public static let syncAskingReconcileGraceAfterEventMs: Int64 = 60_000
     /// Minimum continuous spacing (ms) between two `sync` omissions to count as distinct consecutive polls
     /// (matches the plugin's 10s reconcile interval with jitter headroom).
     public static let syncReconcileMinMissSpacingMs: Int64 = 8_000
     /// Consecutive distinct `sync` omissions required before reconciling a generation-bound `.orca` `working`
     /// session whose completion event was lost (tolerates single transient `agents.list` failures).
     public static let syncReconcileConsecutiveMissThreshold: Int = 2
+    /// Consecutive distinct `sync` omissions required after `syncAskingReconcileGraceAfterEventMs`
+    /// before reconciling a stale/ghost `.orca` `asking` session whose completion event was lost.
+    public static let syncAskingReconcileConsecutiveMissThreshold: Int = 3
 
     private func applySync(
         _ sync: LegacySyncPayload,
@@ -1225,17 +1261,11 @@ public final class SessionStore: @unchecked Sendable {
                     }
                 }
 
-                // Rule: sync must NEVER overwrite or clear any known `asking` session for this bot.
-                let hasAskingForBot = activeSessions.values.contains {
-                    $0.key.harness == .orca && $0.key.botNamespace == botId && $0.urgency == .asking
-                }
-                if hasAskingForBot {
-                    continue
-                }
-
                 // Renew an existing generation-bound working session BEFORE checking entry.occurredAtMs age:
                 // Orca's `agents.list` reports `stateStartedAt` (fixed at turn start), so long-running tasks
                 // (>180s or >600s) MUST anchor heartbeat renewal to this live `sync` observation time.
+                // Note: `existing.urgency == .asking` is protected per-session (never overwritten by sync)
+                // without blocking sibling `working` sessions on the same Bot from renewing.
                 if let existing = activeSessions[key], existing.connectionId != nil {
                     if existing.urgency == .asking {
                         continue
@@ -1291,11 +1321,21 @@ public final class SessionStore: @unchecked Sendable {
                 let expiresCont = SessionMath.saturatingAdd(effectiveCont, urgency.ttlMs)
                 guard expiresCont > reading.continuousMs else { continue }
 
+                let syncedActivity: BotActivityKind? = {
+                    if entry.state == .asking {
+                        return .asking
+                    }
+                    if entry.state == .waiting || entry.state == .blocked {
+                        return (activeSessions[key]?.activity == .asking) ? .asking : nil
+                    }
+                    return activeSessions[key]?.activity
+                }()
+
                 activeSessions[key] = SessionRecord(
                     key: key,
                     state: entry.state,
                     urgency: urgency,
-                    activity: urgency == .asking ? .asking : activeSessions[key]?.activity,
+                    activity: syncedActivity,
                     cwdBasename: activeSessions[key]?.cwdBasename,
                     turnId: entry.turnId ?? activeSessions[key]?.turnId,
                     seq: activeSessions[key]?.seq,
@@ -1309,6 +1349,12 @@ public final class SessionStore: @unchecked Sendable {
                     outcome: activeSessions[key]?.outcome,
                     toolCount: activeSessions[key]?.toolCount,
                     bigTask: false,
+                    summary: activeSessions[key]?.summary,
+                    bubbleSource: activeSessions[key]?.bubbleSource,
+                    summaryEventId: activeSessions[key]?.summaryEventId,
+                    agentSayHoldUntilDone: activeSessions[key]?.agentSayHoldUntilDone ?? false,
+                    turnToolCallIds: activeSessions[key]?.turnToolCallIds ?? [],
+                    turnToolEventCount: activeSessions[key]?.turnToolEventCount ?? 0,
                     isFromSync: true,
                     connectionId: nil,
                     generation: nil,
@@ -1321,7 +1367,8 @@ public final class SessionStore: @unchecked Sendable {
             //    per session key (so same-Bot multi-session does not leak finished sibling sessions).
             let staleSyncKeys = activeSessions.compactMap { key, record -> SessionKey? in
                 guard key.harness == .orca, record.isFromSync, !record.isStructuredWorker,
-                      record.urgency != .asking, record.connectionId == nil else {
+                      record.urgency != .asking, record.connectionId == nil,
+                      !record.agentSayHoldUntilDone else {
                     return nil
                 }
                 guard let bot = key.botNamespace else { return nil }
@@ -1336,18 +1383,19 @@ public final class SessionStore: @unchecked Sendable {
                 }
             }
 
-            // 2) Reconcile generation-bound `.orca` `working` sessions whose completion (`done`) event was missed:
-            //    - Never touches `asking`, `done`, `failed`, or `isStructuredWorker` (`worker:*`) sessions.
-            //    - Requires BOTH post-event grace (`syncReconcileGraceAfterEventMs`) AND `syncReconcileConsecutiveMissThreshold`
-            //      distinct authenticated `sync` polls (`>= syncReconcileMinMissSpacingMs` apart) omitting this exact session.
-            //    - Tolerates single transient `agents.list` errors and preserves the 180s watchdog when `sync` stops arriving.
+            // 2) Reconcile generation-bound `.orca` `working` / stale `asking` sessions whose completion (`done`) event was missed:
+            //    - Never touches `done`, `failed`, or `isStructuredWorker` (`worker:*`) sessions.
+            //    - For `asking`, uses an extended 60s grace + 3 consecutive misses so active or newly-triggered
+            //      asking states are protected while disappeared ghost asking sessions don't linger for 600s.
+            //    - Tolerates single transient `agents.list` errors and preserves the watchdog when `sync` stops arriving.
             var missingKeysToReconcile: [(SessionKey, SessionRecord)] = []
             for (key, var record) in activeSessions {
                 guard key.harness == .orca,
                       !record.isFromSync,
                       !record.isStructuredWorker,
                       record.connectionId != nil,
-                      record.urgency == .working,
+                      !record.agentSayHoldUntilDone,
+                      (record.urgency == .working || record.urgency == .asking),
                       let bot = key.botNamespace else {
                     continue
                 }
@@ -1359,8 +1407,11 @@ public final class SessionStore: @unchecked Sendable {
                     }
                     continue
                 }
+                let graceMs = (record.urgency == .asking)
+                    ? Self.syncAskingReconcileGraceAfterEventMs
+                    : Self.syncReconcileGraceAfterEventMs
                 // Respect grace period after last v2 event (avoids racing newly started or actively tool-calling sessions).
-                guard SessionMath.saturatingSub(syncObservationCont, record.effectiveContinuousMs) >= Self.syncReconcileGraceAfterEventMs else {
+                guard SessionMath.saturatingSub(syncObservationCont, record.effectiveContinuousMs) >= graceMs else {
                     continue
                 }
                 // Enforce minimum spacing between distinct sync polls so bursty/back-to-back syncs count as at most 1 miss.
@@ -1368,9 +1419,12 @@ public final class SessionStore: @unchecked Sendable {
                    SessionMath.saturatingSub(syncObservationCont, lastMiss) < Self.syncReconcileMinMissSpacingMs {
                     continue
                 }
+                let missThreshold = (record.urgency == .asking)
+                    ? Self.syncAskingReconcileConsecutiveMissThreshold
+                    : Self.syncReconcileConsecutiveMissThreshold
                 record.consecutiveSyncMisses += 1
                 record.lastSyncMissContinuousMs = syncObservationCont
-                if record.consecutiveSyncMisses >= Self.syncReconcileConsecutiveMissThreshold {
+                if record.consecutiveSyncMisses >= missThreshold {
                     missingKeysToReconcile.append((key, record))
                 } else {
                     activeSessions[key] = record
@@ -1555,6 +1609,7 @@ public final class SessionStore: @unchecked Sendable {
             for key in endedKeys {
                 guard var record = activeSessions[key] else { continue }
                 let outcome = record.turnId.flatMap { terminalOutcomesByDispatchId[$0] } ?? .cancelledOrStopped
+                _ = removeFoldedChildrenLocked(of: key)
                 switch outcome {
                 case .succeeded:
                     record.state = .done
@@ -1639,6 +1694,7 @@ public final class SessionStore: @unchecked Sendable {
         toBot: String,
         kind: BotInteractionKind = .handoff,
         summary: String = "",
+        replySummary: String = "",
         durationSec: Double = 6.0,
         context: SnapshotContext = .default
     ) -> Snapshot {
@@ -1647,10 +1703,11 @@ public final class SessionStore: @unchecked Sendable {
         let clampedDurationMs = Int64((max(0.5, min(60.0, durationSec)) * 1000.0).rounded())
         let summaryModel = InteractionSummary(
             id: id,
-            fromBot: BotIdNormalizer.normalize(fromBot) ?? fromBot,
-            toBot: BotIdNormalizer.normalize(toBot) ?? toBot,
+            fromBot: BotIdNormalizer.normalizeInteractionEndpoint(fromBot) ?? fromBot,
+            toBot: BotIdNormalizer.normalizeInteractionEndpoint(toBot) ?? toBot,
             kind: kind,
             summary: summary,
+            replySummary: replySummary,
             startedAtMs: startedAtMs,
             expiresAtMs: SessionMath.saturatingAdd(startedAtMs, clampedDurationMs)
         )
@@ -2100,7 +2157,11 @@ public final class SessionStore: @unchecked Sendable {
                 basename: basename,
                 badgeCount: badgeCount,
                 language: context.language,
-                maxBasenameLength: limits.bubbleBasenameMaxLength
+                maxBasenameLength: limits.bubbleBasenameMaxLength,
+                summary: top?.summary,
+                state: top?.state,
+                activity: top?.activity,
+                seed: top?.lastEventId
             )
             let target = PetTarget.harness(harness)
             let hasOverlay = speechOverlays[target].map { rec in
@@ -2125,36 +2186,90 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
-    /// Formats a compact bubble label using a sanitized basename capped at `maxBasenameLength` (default 24).
+    /// Formats a compact bubble label using a sanitized summary (priority over defaults),
+    /// natural status phrasing (distinguishing explicit `asking` from `waiting`-only), and sanitized basename
+    /// capped at `maxBasenameLength` (default 24).
     public static func formatBubbleText(
         urgency: UrgencyLevel,
         basename: String?,
         badgeCount: Int,
         language: StageLanguage,
-        maxBasenameLength: Int = BasenameSanitizer.defaultBubbleMaxLength
+        maxBasenameLength: Int = BasenameSanitizer.defaultBubbleMaxLength,
+        summary: String? = nil,
+        state: AgentEventState? = nil,
+        activity: BotActivityKind? = nil,
+        seed: String? = nil
     ) -> String? {
         guard urgency.isActive else { return nil }
+        let badge = SessionAggregationPolicy.shouldShowBadge(count: badgeCount) ? "×\(badgeCount)" : nil
+
+        // Prefer sanitized upstream summary directly (no rigid "完成 · " prefix).
+        if let cleanSummary = BubbleLineSanitizer.sanitize(summary, maxLength: BubbleLineSanitizer.defaultMaxLength) {
+            if let badge {
+                return "\(cleanSummary) · \(badge)"
+            }
+            return cleanSummary
+        }
+
         let cleanBase = BasenameSanitizer.sanitizeForBubble(basename, maxLength: maxBasenameLength)
-        let prefix: String
-        switch (urgency, language) {
-        case (.asking, .zh): prefix = "等你确认"
-        case (.asking, .en): prefix = "Needs you"
-        case (.failed, .zh): prefix = "出错了"
-        case (.failed, .en): prefix = "Failed"
-        case (.working, .zh): prefix = "处理中"
-        case (.working, .en): prefix = "Working"
-        case (.done, .zh): prefix = "完成"
-        case (.done, .en): prefix = "Done"
-        case (.idle, _): return nil
+        var parts: [String] = []
+
+        switch urgency {
+        case .asking:
+            let isWaitingOnly = (state == .waiting || state == .blocked) && activity != .asking
+            if isWaitingOnly {
+                parts.append(language == .zh ? "等待响应中" : "Waiting")
+            } else {
+                parts.append(language == .zh ? "等你确认" : "Needs you")
+            }
+            if let cleanBase {
+                parts.append(cleanBase)
+            }
+        case .done:
+            if activity == .proud {
+                let pool = language == .zh
+                    ? ["大活顺利拿下！", "这一波全部搞定！"]
+                    : ["Big one wrapped up!", "Nailed the whole run!"]
+                parts.append(pickBubblePhrase(from: pool, salt: "proud", seed: seed))
+            } else if let cleanBase {
+                parts.append(language == .zh ? "搞定了" : "All set")
+                parts.append(cleanBase)
+            } else {
+                let pool = language == .zh
+                    ? ["这一轮搞定了", "处理完啦", "这边收工了"]
+                    : ["All wrapped up", "Finished this pass", "Done on my end"]
+                parts.append(pickBubblePhrase(from: pool, salt: "done", seed: seed))
+            }
+        case .failed:
+            let pool = language == .zh
+                ? ["这边卡住了，看一眼？", "运行出错了"]
+                : ["Hit a snag here", "Run failed"]
+            parts.append(pickBubblePhrase(from: pool, salt: "failed", seed: seed))
+            if let cleanBase {
+                parts.append(cleanBase)
+            }
+        case .working:
+            parts.append(language == .zh ? "处理中" : "Working")
+            if let cleanBase {
+                parts.append(cleanBase)
+            }
+        case .idle:
+            return nil
         }
-        var parts: [String] = [prefix]
-        if let cleanBase {
-            parts.append(cleanBase)
-        }
-        if SessionAggregationPolicy.shouldShowBadge(count: badgeCount) {
-            parts.append("×\(badgeCount)")
+
+        if let badge {
+            parts.append(badge)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private static func pickBubblePhrase(from pool: [String], salt: String, seed: String?) -> String {
+        guard !pool.isEmpty else { return "" }
+        guard let seed, !seed.isEmpty, pool.count > 1 else {
+            return pool[0]
+        }
+        let idx = Int(StableHash.fnv1a64("\(salt)|\(seed)") % UInt64(pool.count))
+        return pool[idx]
     }
 
     // MARK: - Private State Machine Helpers (Called Only on `queue`)
@@ -2389,6 +2504,17 @@ public final class SessionStore: @unchecked Sendable {
             }
 
             // Missing connection_id while a current generation is known:
+            // - `bubble_source == .agentSay` (`StageHelper say` / MCP `stage_say`) is a persona-bubble latch,
+            //   not a hook lifecycle transition or handshake proof. Allow it without requiring callers to know
+            //   the internal generation connection_id (never verifies handshake or mutates generation).
+            if event.bubbleSource == .agentSay {
+                return .allow(
+                    effectiveKey: event.sessionKey,
+                    effectiveConnectionId: nil,
+                    effectiveGeneration: nil,
+                    legacyIsolated: false
+                )
+            }
             // - Strict v2 events are rejected (must not silently share or mutate current generation).
             // - Legacy v1 payloads are isolated in a separate unverified compatibility lane and never verify handshake.
             guard decoded.protocolVersion == .v1 else {
@@ -2573,6 +2699,128 @@ public final class SessionStore: @unchecked Sendable {
         return nil
     }
 
+    /// Standalone `agent_say` sessions (no active working/asking session on the target) auto-release
+    /// after this short hold so a one-off `stage_say` bubble never sticks around until the 180s working TTL.
+    public static let agentSayStandaloneHoldMs: Int64 = 8_000
+
+    /// Handles `bubble_source: "agent_say"` events:
+    /// 1. Attach to the active working/asking session for the same target (exact key first, else newest active),
+    ///    latching the sanitized persona line and holding it until the turn reaches `done`/`failed`.
+    /// 2. Otherwise create a short-lived standalone session (8s TTL) so the bubble shows immediately and
+    ///    auto-dismisses even without a following `done`.
+    private func ingestAgentSayLocked(
+        decoded: DecodedAgentStatus,
+        eventKey: SessionKey,
+        sayText: String,
+        dedupKey: String,
+        fpKey: String,
+        reading: SessionClockReading,
+        context: SnapshotContext,
+        effectiveConnectionId: String?,
+        legacyIsolated: Bool
+    ) -> SessionIngestResult {
+        let event = decoded.event
+        let rawAgeMs = SessionMath.saturatingSub(reading.wallMs, event.occurredAtMs)
+        let transportAgeMs = max(0, rawAgeMs)
+        let effectiveContinuousMs = SessionMath.saturatingSub(reading.continuousMs, transportAgeMs)
+        let cleanText = BubbleLineSanitizer.sanitize(
+            sayText,
+            maxLength: BubbleLineSanitizer.agentSayMaxLength
+        ) ?? sayText
+
+        func finish(_ outcome: SessionIngestOutcome) -> SessionIngestResult {
+            recordDedupLocked(decoded: decoded, dedupKey: dedupKey, fpKey: fpKey, reading: reading)
+            let hs = evaluateAndRecordHandshakeLocked(decoded: decoded)
+            return SessionIngestResult(
+                outcome: outcome,
+                handshake: hs,
+                snapshot: buildSnapshotLocked(reading: reading, context: context)
+            )
+        }
+
+        // 1. Prefer the exact session key when it is actively working/asking.
+        var target: SessionRecord?
+        if let direct = activeSessions[eventKey],
+           direct.urgency == .working || direct.urgency == .asking {
+            target = direct
+        } else {
+            // 2. Otherwise attach to the newest active working/asking session for the same target scope.
+            let candidates = activeSessions.values.filter { rec in
+                guard rec.urgency == .working || rec.urgency == .asking else { return false }
+                guard rec.key.harness == event.harness else { return false }
+                if event.harness.isOrca, let namespace = eventKey.botNamespace {
+                    return rec.key.botNamespace == namespace
+                }
+                return true
+            }
+            target = candidates.max { lhs, rhs in
+                SessionAggregationPolicy.isHigherPriority(rhs.arbitrationKey, than: lhs.arbitrationKey)
+            }
+        }
+
+        if var attached = target {
+            attached.summary = cleanText
+            attached.bubbleSource = .agentSay
+            attached.summaryEventId = event.eventId
+            attached.agentSayHoldUntilDone = true
+            attached.lastEventId = event.eventId
+            attached.wallOccurredAtMs = max(attached.wallOccurredAtMs, event.occurredAtMs)
+            attached.effectiveContinuousMs = max(attached.effectiveContinuousMs, effectiveContinuousMs)
+            let refreshed = SessionMath.saturatingAdd(effectiveContinuousMs, attached.urgency.ttlMs)
+            attached.expiresAtContinuousMs = max(attached.expiresAtContinuousMs ?? 0, refreshed)
+            activeSessions[attached.key] = attached
+            return finish(.acceptedActive(attached.key))
+        }
+
+        // 3. Standalone: short-lived working session keyed by the say event id (never collides with
+        //    tombstones or the real session's turn/sequence ordering).
+        guard activeSessions.count < limits.maxActiveSessions else {
+            return SessionIngestResult(
+                outcome: .rejected(.capacityExceeded),
+                handshake: .notAttempted,
+                snapshot: buildSnapshotLocked(reading: reading, context: context)
+            )
+        }
+        let standaloneKey = SessionKey(
+            harness: event.harness,
+            sessionId: "say:\(event.eventId)",
+            botNamespace: event.bot
+        )
+        let holdMs = Self.agentSayStandaloneHoldMs
+        let record = SessionRecord(
+            key: standaloneKey,
+            state: .working,
+            urgency: .working,
+            activity: event.activity,
+            cwdBasename: event.cwdBasename,
+            turnId: event.turnId,
+            seq: nil,
+            lastEventId: event.eventId,
+            wallOccurredAtMs: event.occurredAtMs,
+            effectiveContinuousMs: effectiveContinuousMs,
+            expiresAtContinuousMs: SessionMath.saturatingAdd(effectiveContinuousMs, holdMs),
+            parentSessionId: nil,
+            hostBinding: Self.resolveStrictHostBinding(from: event),
+            displayName: event.displayName,
+            outcome: nil,
+            toolCount: event.toolCount,
+            bigTask: false,
+            summary: cleanText,
+            bubbleSource: .agentSay,
+            summaryEventId: event.eventId,
+            agentSayHoldUntilDone: false,
+            turnToolCallIds: [],
+            turnToolEventCount: 0,
+            isFromSync: false,
+            connectionId: effectiveConnectionId,
+            generation: nil,
+            isVerifiedGenerationEvent: false,
+            isLegacyIsolated: legacyIsolated
+        )
+        activeSessions[standaloneKey] = record
+        return finish(.acceptedActive(standaloneKey))
+    }
+
     private func makeMergedRecord(
         incoming: Event,
         urgency: UrgencyLevel,
@@ -2595,35 +2843,95 @@ public final class SessionStore: @unchecked Sendable {
             return baseExisting.state == incoming.state
         }()
 
+        // P1-11: Same-turn bare `working` heartbeat (activity == nil) must NOT downgrade an unresolved explicit `asking`.
+        let preserveUnresolvedAsking = sameTurn
+            && baseExisting?.urgency == .asking
+            && (baseExisting?.state == .asking || baseExisting?.activity == .asking)
+            && incoming.state == .working
+            && incoming.activity == nil
+
+        let resolvedState: AgentEventState = preserveUnresolvedAsking
+            ? (baseExisting?.state ?? .asking)
+            : incoming.state
+        let resolvedUrgency: UrgencyLevel = preserveUnresolvedAsking ? .asking : urgency
+        let resolvedExpiresAtContinuousMs: Int64? = preserveUnresolvedAsking
+            ? SessionMath.saturatingAdd(effectiveContinuousMs, UrgencyLevel.asking.ttlMs)
+            : expiresAtContinuousMs
+
+        // P1-9: Track distinct tool calls per (sessionKey, turnId) across Orca and external 7 tools.
+        let sameTurnForTools: Bool = {
+            guard let baseExisting else { return false }
+            let curTurn = baseExisting.turnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let nxtTurn = incoming.turnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !curTurn.isEmpty && !nxtTurn.isEmpty {
+                return curTurn == nxtTurn
+            }
+            if curTurn.isEmpty && nxtTurn.isEmpty {
+                return baseExisting.urgency == .working || baseExisting.urgency == .asking
+            }
+            return false
+        }()
+
+        var updatedCallIds: Set<String> = sameTurnForTools ? (baseExisting?.turnToolCallIds ?? []) : []
+        var updatedToolEventCount: Int = sameTurnForTools ? (baseExisting?.turnToolEventCount ?? 0) : 0
+        if incoming.state == .working && Self.isCountableToolActivity(incoming.activity) {
+            if let callId = incoming.callId?.trimmingCharacters(in: .whitespacesAndNewlines), !callId.isEmpty {
+                if !updatedCallIds.contains(callId) {
+                    if updatedCallIds.count < 64 {
+                        updatedCallIds.insert(callId)
+                    }
+                    updatedToolEventCount += 1
+                }
+            } else {
+                updatedToolEventCount += 1
+            }
+        }
+
+        let mergedToolCount: Int? = {
+            guard let incomingCount = incoming.toolCount else {
+                return sameTurnForTools ? baseExisting?.toolCount : nil
+            }
+            if sameTurnForTools, let prevCount = baseExisting?.toolCount {
+                return max(prevCount, incomingCount)
+            }
+            return incomingCount
+        }()
+
+        let effectiveTurnToolCount = max(mergedToolCount ?? 0, updatedToolEventCount)
+        let isSuccessfulDone = resolvedUrgency == .done && (incoming.outcome ?? .success) == .success
+        let isBigTaskTurn = (incoming.bigTask ?? false) || (sameTurnForTools && (baseExisting?.bigTask ?? false))
+
         let resolvedActivity: BotActivityKind? = {
+            if preserveUnresolvedAsking {
+                return .asking
+            }
             if let act = incoming.activity {
                 return act
             }
-            if urgency == .asking {
+            // P0-1: Only explicit `.asking` forces activity `.asking`; `.waiting`/`.blocked` stay nil for Row 6.
+            if resolvedState == .asking {
                 return .asking
             }
-            if urgency == .done && (incoming.bigTask ?? false) {
+            if resolvedState == .waiting || resolvedState == .blocked {
+                return nil
+            }
+            if isSuccessfulDone && (isBigTaskTurn || effectiveTurnToolCount >= StageStateMachine.bigTaskToolThreshold) {
                 return .proud
             }
-            if urgency == .done || urgency == .failed {
+            if resolvedUrgency == .done || resolvedUrgency == .failed {
                 return nil
             }
             return sameTurn ? baseExisting?.activity : nil
         }()
 
+        if resolvedUrgency == .done || resolvedUrgency == .failed || resolvedUrgency == .idle {
+            updatedCallIds.removeAll()
+            updatedToolEventCount = 0
+        }
+
         // Host binding NEVER carries over stale exactPID/bundleOnly across subsequent valid events,
         // partial PID pairings, unbound SSH/remote transitions, or generation changes.
         let resolvedHostBinding = Self.resolveStrictHostBinding(from: incoming)
-
-        let mergedToolCount: Int? = {
-            guard let incomingCount = incoming.toolCount else {
-                return sameTurn ? baseExisting?.toolCount : nil
-            }
-            if sameTurn, let prevCount = baseExisting?.toolCount {
-                return max(prevCount, incomingCount)
-            }
-            return incomingCount
-        }()
 
         let mergedBasename = incoming.cwdBasename.flatMap { BasenameSanitizer.sanitizeBasename($0) }
             ?? baseExisting?.cwdBasename
@@ -2631,10 +2939,83 @@ public final class SessionStore: @unchecked Sendable {
         let mergedDisplayName = incoming.displayName.flatMap { BasenameSanitizer.sanitizeDisplayName($0) }
             ?? baseExisting?.displayName
 
+        let incomingSummaryLimit = incoming.bubbleSource == .agentSay
+            ? BubbleLineSanitizer.agentSayMaxLength
+            : BubbleLineSanitizer.defaultMaxLength
+        let incomingCleanSummary = BubbleLineSanitizer.sanitize(incoming.summary, maxLength: incomingSummaryLimit)
+        let isNewActiveTurn: Bool = {
+            guard let baseExisting else { return false }
+            if baseExisting.urgency == .done || baseExisting.urgency == .failed || baseExisting.urgency == .idle {
+                return true
+            }
+            if let cur = baseExisting.turnId, !cur.isEmpty,
+               let nxt = incoming.turnId, !nxt.isEmpty,
+               cur != nxt {
+                return true
+            }
+            return false
+        }()
+        // A latched `agent_say` persona line survives the whole working turn and is NEVER overwritten
+        // by a subsequent `done` / `failed` summary (e.g. the plugin's task title).
+        let preserveLatchedAgentSay: Bool = {
+            guard let baseExisting,
+                  baseExisting.bubbleSource == .agentSay,
+                  baseExisting.summary?.isEmpty == false,
+                  !isNewActiveTurn,
+                  resolvedUrgency != .asking else {
+                return false
+            }
+            return true
+        }()
+        let mergedSummary: String?
+        let mergedBubbleSource: BubbleSource?
+        let mergedSummaryEventId: String?
+        let mergedAgentSayHoldUntilDone: Bool
+        if incoming.bubbleSource == .agentSay, let incomingCleanSummary {
+            mergedSummary = incomingCleanSummary
+            mergedBubbleSource = .agentSay
+            mergedSummaryEventId = incoming.eventId
+            let existingActive = baseExisting.map {
+                !isNewActiveTurn && ($0.urgency == .working || $0.urgency == .asking)
+            } ?? false
+            mergedAgentSayHoldUntilDone = existingActive
+        } else if preserveLatchedAgentSay, let baseExisting {
+            mergedSummary = baseExisting.summary
+            mergedBubbleSource = .agentSay
+            mergedSummaryEventId = baseExisting.summaryEventId
+            mergedAgentSayHoldUntilDone = baseExisting.agentSayHoldUntilDone
+                && !(resolvedUrgency == .done || resolvedUrgency == .failed)
+        } else if let incomingCleanSummary {
+            mergedSummary = incomingCleanSummary
+            mergedBubbleSource = incoming.bubbleSource
+            mergedSummaryEventId = incoming.eventId
+            mergedAgentSayHoldUntilDone = false
+        } else if sameTurn {
+            mergedSummary = baseExisting?.summary
+            mergedBubbleSource = baseExisting?.bubbleSource
+            mergedSummaryEventId = baseExisting?.summaryEventId
+            mergedAgentSayHoldUntilDone = baseExisting?.bubbleSource == .agentSay
+                ? (baseExisting?.agentSayHoldUntilDone ?? false)
+                : false
+        } else if (resolvedUrgency == .done || resolvedUrgency == .failed || resolvedUrgency == .asking),
+                  (baseExisting?.urgency == .working || baseExisting?.urgency == .asking) {
+            mergedSummary = baseExisting?.summary
+            mergedBubbleSource = baseExisting?.bubbleSource
+            mergedSummaryEventId = baseExisting?.summaryEventId
+            mergedAgentSayHoldUntilDone = baseExisting?.bubbleSource == .agentSay
+                ? (baseExisting?.agentSayHoldUntilDone ?? false)
+                : false
+        } else {
+            mergedSummary = nil
+            mergedBubbleSource = nil
+            mergedSummaryEventId = nil
+            mergedAgentSayHoldUntilDone = false
+        }
+
         return SessionRecord(
             key: key,
-            state: incoming.state,
-            urgency: urgency,
+            state: resolvedState,
+            urgency: resolvedUrgency,
             activity: resolvedActivity,
             cwdBasename: mergedBasename,
             turnId: incoming.turnId ?? (sameTurn ? baseExisting?.turnId : nil),
@@ -2642,13 +3023,19 @@ public final class SessionStore: @unchecked Sendable {
             lastEventId: incoming.eventId,
             wallOccurredAtMs: incoming.occurredAtMs,
             effectiveContinuousMs: effectiveContinuousMs,
-            expiresAtContinuousMs: expiresAtContinuousMs,
-            parentSessionId: incoming.parentSessionId ?? baseExisting?.parentSessionId,
+            expiresAtContinuousMs: resolvedExpiresAtContinuousMs,
+            parentSessionId: SessionKey.normalizeOrcaSessionHandle(incoming.parentSessionId) ?? baseExisting?.parentSessionId,
             hostBinding: resolvedHostBinding,
             displayName: mergedDisplayName,
             outcome: incoming.outcome ?? (sameTurn ? baseExisting?.outcome : nil),
             toolCount: mergedToolCount,
             bigTask: incoming.bigTask ?? (sameTurn ? (baseExisting?.bigTask ?? false) : false),
+            summary: mergedSummary,
+            bubbleSource: mergedBubbleSource,
+            summaryEventId: mergedSummaryEventId,
+            agentSayHoldUntilDone: mergedAgentSayHoldUntilDone,
+            turnToolCallIds: updatedCallIds,
+            turnToolEventCount: updatedToolEventCount,
             isFromSync: false,
             connectionId: effectiveConnectionId,
             generation: effectiveGeneration,
@@ -3274,20 +3661,107 @@ public final class SessionStore: @unchecked Sendable {
         return expired.count
     }
 
+    private static func isCountableToolActivity(_ activity: BotActivityKind?) -> Bool {
+        switch activity {
+        case .reading, .coding, .running_cmd, .running, .searching, .compacting:
+            return true
+        case .thinking, .asking, .proud, nil:
+            return false
+        }
+    }
+
+    /// P0-3: Projects folded child sessions' highest urgency (especially `.asking`) and latest active
+    /// `activity`/`summary` onto an active parent record without adding duplicate windows or inflating `badgeCount`.
+    private func effectiveRecordWithFoldedChildrenLocked(for parent: SessionRecord) -> SessionRecord {
+        guard parent.urgency == .working || parent.urgency == .asking else { return parent }
+        let children = foldedChildren.values
+            .filter { $0.parentKey == parent.key }
+            .map(\.record)
+        guard !children.isEmpty else { return parent }
+
+        var effective = parent
+
+        // 1. Urgency & explicit asking escalation.
+        if let topChild = children.max(by: { SessionAggregationPolicy.isHigherPriority($1.arbitrationKey, than: $0.arbitrationKey) }) {
+            let parentExplicitAsking = (effective.state == .asking || effective.activity == .asking)
+            let childExplicitAsking = (topChild.state == .asking || topChild.activity == .asking)
+            if topChild.urgency > effective.urgency {
+                effective.urgency = topChild.urgency
+                effective.state = topChild.state
+                if childExplicitAsking {
+                    effective.activity = .asking
+                }
+            } else if effective.urgency == .asking && !parentExplicitAsking && childExplicitAsking {
+                effective.state = .asking
+                effective.activity = .asking
+            }
+        }
+
+        // 2. Latest active activity propagation (respecting explicit asking and waiting-only semantics).
+        let activeActivityChildren = children.filter { $0.urgency.isActive && $0.activity != nil }
+        if let latestChild = activeActivityChildren.max(by: { lhs, rhs in
+            if lhs.wallOccurredAtMs != rhs.wallOccurredAtMs {
+                return lhs.wallOccurredAtMs < rhs.wallOccurredAtMs
+            }
+            return SessionAggregationPolicy.isHigherPriority(rhs.arbitrationKey, than: lhs.arbitrationKey)
+        }) {
+            if effective.state == .asking || effective.activity == .asking {
+                effective.activity = .asking
+            } else if effective.urgency == .working {
+                if effective.activity == nil || latestChild.wallOccurredAtMs >= effective.wallOccurredAtMs {
+                    effective.activity = latestChild.activity
+                }
+            } else if effective.urgency == .done && effective.activity == nil && latestChild.urgency == .done && latestChild.activity == .proud {
+                effective.activity = .proud
+            }
+        }
+
+        // 3. Summary propagation from highest-urgency or newest child carrying a sanitized summary.
+        let summaryChildren = children.filter {
+            $0.urgency.isActive && ($0.summary?.isEmpty == false)
+        }
+        if let bestSummaryChild = summaryChildren.max(by: { lhs, rhs in
+            if lhs.urgency != rhs.urgency {
+                return lhs.urgency < rhs.urgency
+            }
+            if lhs.wallOccurredAtMs != rhs.wallOccurredAtMs {
+                return lhs.wallOccurredAtMs < rhs.wallOccurredAtMs
+            }
+            return SessionAggregationPolicy.isHigherPriority(rhs.arbitrationKey, than: lhs.arbitrationKey)
+        }) {
+            let shouldAdopt = (effective.summary?.isEmpty ?? true)
+                || bestSummaryChild.urgency > parent.urgency
+                || bestSummaryChild.wallOccurredAtMs >= parent.wallOccurredAtMs
+            if shouldAdopt {
+                effective.summary = bestSummaryChild.summary
+                effective.bubbleSource = bestSummaryChild.bubbleSource
+                effective.summaryEventId = bestSummaryChild.summaryEventId
+                effective.agentSayHoldUntilDone = bestSummaryChild.agentSayHoldUntilDone
+            }
+        }
+
+        return effective
+    }
+
     private func sortedSessionsLocked(for harness: HarnessID) -> [SessionRecord] {
         activeSessions.values
             .filter { $0.key.harness == harness }
+            .map { effectiveRecordWithFoldedChildrenLocked(for: $0) }
             .sorted { SessionAggregationPolicy.isHigherPriority($0.arbitrationKey, than: $1.arbitrationKey) }
     }
 
     private func hasAskingForTargetLocked(_ target: PetTarget) -> Bool {
         switch target {
         case .harness(let harness):
-            return activeSessions.values.contains { $0.key.harness == harness && $0.urgency == .asking }
+            return activeSessions.values.contains {
+                $0.key.harness == harness && effectiveRecordWithFoldedChildrenLocked(for: $0).urgency == .asking
+            }
         case .orcaBot(let botId):
             let norm = BotIdNormalizer.canonicalOrcaBotSlug(from: botId) ?? BotIdNormalizer.normalize(botId) ?? botId
             return activeSessions.values.contains {
-                $0.key.harness == .orca && $0.key.botNamespace == norm && $0.urgency == .asking
+                $0.key.harness == .orca
+                    && $0.key.botNamespace == norm
+                    && effectiveRecordWithFoldedChildrenLocked(for: $0).urgency == .asking
             }
         }
     }

@@ -28,7 +28,8 @@ struct SessionTests {
         displayName: String? = nil,
         outcome: EventOutcome? = nil,
         toolCount: Int? = nil,
-        bigTask: Bool? = nil
+        bigTask: Bool? = nil,
+        summary: String? = nil
     ) -> Event {
         Event(
             source: source,
@@ -51,7 +52,8 @@ struct SessionTests {
             displayName: displayName,
             outcome: outcome,
             toolCount: toolCount,
-            bigTask: bigTask
+            bigTask: bigTask,
+            summary: summary
         )
     }
 
@@ -1522,6 +1524,124 @@ struct SessionTests {
         let codexAfterFold = try harness(.codex, in: parentOk.snapshot)
         #expect(codexAfterFold.activeSessionCount == 0)
         #expect(store.pendingBufferedCount() == 0)
+    }
+
+    @Test("v1.1 SessionStore: waiting vs asking split, folded child escalation, 8-tool proud promotion, and bare working asking preservation")
+    func testV11SessionStoreSemantics() throws {
+        let clock = ManualSessionClock()
+        let store = SessionStore(clock: clock)
+        let t0 = clock.now().wallMs
+
+        // P0-1: state=.waiting without asking activity keeps activity=nil and formats waiting-only bubble.
+        _ = store.ingest(event: makeV2Event(
+            harness: .codex,
+            eventId: "wait-1",
+            occurredAtMs: t0,
+            state: .waiting,
+            sessionId: "s-wait"
+        ), provenance: .authenticatedHookHTTP)
+        let waitSnap = store.snapshot()
+        let waitCodex = waitSnap.harnesses.first { $0.harness == .codex }
+        #expect(waitCodex?.urgency == .asking)
+        #expect(waitCodex?.activity == nil)
+        #expect(waitCodex?.sessions.first?.state == .waiting)
+        #expect(SessionStore.formatBubbleText(
+            urgency: .asking,
+            basename: nil,
+            badgeCount: 1,
+            language: .zh,
+            state: waitCodex?.sessions.first?.state,
+            activity: waitCodex?.activity
+        ) == "等待响应中")
+
+        // P1-11: Explicit asking is preserved on same-turn bare working heartbeat, cleared only on new non-asking tool.
+        _ = store.ingest(event: makeV2Event(
+            harness: .claudeCode,
+            eventId: "ask-1",
+            occurredAtMs: t0 + 10,
+            state: .asking,
+            sessionId: "s-ask",
+            turnId: "turn-a",
+            activity: .asking
+        ), provenance: .authenticatedHookHTTP)
+        _ = store.ingest(event: makeV2Event(
+            harness: .claudeCode,
+            eventId: "hb-1",
+            occurredAtMs: t0 + 20,
+            state: .working,
+            sessionId: "s-ask",
+            turnId: "turn-a",
+            activity: nil
+        ), provenance: .authenticatedHookHTTP)
+        let stillAsking = store.snapshot().harnesses.first { $0.harness == .claudeCode }
+        #expect(stillAsking?.urgency == .asking)
+        #expect(stillAsking?.activity == .asking)
+
+        _ = store.ingest(event: makeV2Event(
+            harness: .claudeCode,
+            eventId: "tool-clear",
+            occurredAtMs: t0 + 30,
+            state: .working,
+            sessionId: "s-ask",
+            turnId: "turn-a",
+            activity: .reading
+        ), provenance: .authenticatedHookHTTP)
+        let cleared = store.snapshot().harnesses.first { $0.harness == .claudeCode }
+        #expect(cleared?.urgency == .working)
+        #expect(cleared?.activity == .reading)
+
+        // P1-9: 8 distinct tool calls in same turn promote done (outcome=success) to .proud.
+        for i in 1...8 {
+            _ = store.ingest(event: makeV2Event(
+                harness: .cursor,
+                eventId: "cur-\(i)",
+                occurredAtMs: t0 + Int64(100 + i),
+                state: .working,
+                sessionId: "s-proud",
+                turnId: "turn-p",
+                activity: .coding,
+                callId: "call-\(i)"
+            ), provenance: .authenticatedHookHTTP)
+        }
+        _ = store.ingest(event: makeV2Event(
+            harness: .cursor,
+            eventId: "cur-done",
+            occurredAtMs: t0 + 200,
+            state: .done,
+            sessionId: "s-proud",
+            turnId: "turn-p",
+            outcome: .success
+        ), provenance: .authenticatedHookHTTP)
+        let proudSnap = store.snapshot().harnesses.first { $0.harness == .cursor }
+        #expect(proudSnap?.urgency == .done)
+        #expect(proudSnap?.activity == .proud)
+
+        // P0-3: Folded child asking & summary propagate to parent snapshot without inflating badgeCount.
+        _ = store.ingest(event: makeV2Event(
+            source: .orca,
+            harness: .orca,
+            eventId: "orca-parent",
+            occurredAtMs: t0 + 300,
+            state: .working,
+            sessionId: "parent-sess",
+            activity: .thinking,
+            bot: "alpha"
+        ), provenance: .authenticatedOrcaPlugin)
+        _ = store.ingest(event: makeV2Event(
+            harness: .codex,
+            eventId: "child-ask",
+            occurredAtMs: t0 + 310,
+            state: .asking,
+            sessionId: "child-sess",
+            activity: .asking,
+            parentSessionId: "parent-sess",
+            summary: "子代理需要授权确认"
+        ), provenance: .authenticatedHookHTTP)
+        let orcaSnap = store.snapshot().harnesses.first { $0.harness == .orca }
+        #expect(orcaSnap?.urgency == .asking)
+        #expect(orcaSnap?.activity == .asking)
+        #expect(orcaSnap?.badgeCount == 1)
+        #expect(orcaSnap?.sessions.first?.summary == "子代理需要授权确认")
     }
 }
 

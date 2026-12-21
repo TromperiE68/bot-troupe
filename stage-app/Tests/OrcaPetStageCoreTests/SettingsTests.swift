@@ -1194,8 +1194,37 @@ struct SettingsTests {
         #expect(enFields.contains(where: { $0.key == "displayMode" }))
         #expect(enFields.contains(where: { $0.key == "ttsSpeakCommand" }))
         #expect(enFields.contains(where: { $0.key == "customHostApps" }))
+        #expect(enFields.contains(where: { $0.key == "pixelParticlesEnabled" && $0.defaultText == "true" }))
+        #expect(zhFields.contains(where: { $0.key == "pixelParticlesEnabled" && $0.defaultText == "true" }))
+        #expect(enFields.contains(where: { $0.key == "animationActivity" && $0.defaultText == "medium" }))
+        #expect(zhFields.contains(where: { $0.key == "animationActivity" && $0.defaultText == "medium" }))
         SettingsReducer.reduce(state: &state, action: .cancelConfirmationDialog)
         #expect(state.confirmationDialog == nil)
+
+        // Stage Effects toggle (pixelParticlesEnabled) defaults true, syncs from config, and emits side effect.
+        #expect(state.pixelParticlesEnabled == true)
+        #expect(SettingsStrings.stageEffectsLabel(.zh) == "舞台特效")
+        #expect(SettingsStrings.stageEffectsLabel(.en) == "Stage Effects")
+        let disableVFXEffects = SettingsReducer.reduce(state: &state, action: .setPixelParticlesEnabled(false))
+        #expect(state.pixelParticlesEnabled == false)
+        #expect(disableVFXEffects == [.setPixelParticlesEnabled(false)])
+        let enableVFXEffects = SettingsReducer.reduce(state: &state, action: .setPixelParticlesEnabled(true))
+        #expect(state.pixelParticlesEnabled == true)
+        #expect(enableVFXEffects == [.setPixelParticlesEnabled(true)])
+
+        // Animation Activity defaults to `.medium`, syncs Off/Low/Medium/High, and preserves pixelParticlesEnabled preference.
+        #expect(state.animationActivity == .medium)
+        #expect(SettingsStrings.animationActivityLabel(.zh) == "动画活跃度")
+        #expect(SettingsStrings.animationActivityLabel(.en) == "Animation Activity")
+        #expect(SettingsStrings.animationActivityOption(.off, lang: .zh) == "关闭静止")
+        #expect(SettingsStrings.animationActivityOption(.off, lang: .en) == "Off (Static)")
+        let setOffEffects = SettingsReducer.reduce(state: &state, action: .setAnimationActivity(.off))
+        #expect(state.animationActivity == .off)
+        #expect(state.pixelParticlesEnabled == true)
+        #expect(setOffEffects == [.setAnimationActivity(.off)])
+        let setLowEffects = SettingsReducer.reduce(state: &state, action: .setAnimationActivity(.low))
+        #expect(state.animationActivity == .low)
+        #expect(setLowEffects == [.setAnimationActivity(.low)])
     }
 
     @Test("SettingsWindowClosePolicy invokes onShouldClose, defaults to true, and preserves close-only-hides monitor cleanup")

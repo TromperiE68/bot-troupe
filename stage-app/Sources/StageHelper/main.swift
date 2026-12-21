@@ -23,8 +23,20 @@ private func writeAll(_ text: String, to fd: Int32) {
     }
 }
 
+let arguments = Array(CommandLine.arguments.dropFirst())
+
+// Built-in zero-dependency MCP stdio server (`StageHelper mcp`).
+if arguments.first == "mcp" {
+    if arguments.contains("-h") || arguments.contains("--help") {
+        writeAll(AgentSayParser.usageText, to: STDOUT_FILENO)
+        Darwin.exit(0)
+    }
+    let code = StageMcpStdio.run(environment: ProcessInfo.processInfo.environment)
+    Darwin.exit(code)
+}
+
 let result = StageHelperRuntime.run(
-    arguments: Array(CommandLine.arguments.dropFirst()),
+    arguments: arguments,
     environment: ProcessInfo.processInfo.environment,
     readStdin: { policy in
         HookStdinReader.readStandardInput(policy: policy)

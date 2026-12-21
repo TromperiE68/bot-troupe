@@ -644,6 +644,60 @@ public enum SettingsStrings {
         lang == .zh ? "由 LaunchAgent 管理" : "Managed by LaunchAgent"
     }
 
+    public static func stageEffectsLabel(_ lang: StageLanguage) -> String {
+        lang == .zh ? "舞台特效" : "Stage Effects"
+    }
+
+    public static func stageEffectsCaption(_ lang: StageLanguage) -> String {
+        lang == .zh
+            ? "启用星露谷风格状态气泡、工作道具与协作星光特效（系统减弱动态效果时自动停用）。"
+            : "Show Stardew-style state emotes, work props, and collaboration bursts (auto-disabled under Reduce Motion)."
+    }
+
+    public static func stageEffectsPausedByOffCaption(_ lang: StageLanguage) -> String {
+        lang == .zh
+            ? "当前动画活跃度为「关闭（静止）」，特效已暂停；切回低/中/高档后将恢复原开关状态。"
+            : "Paused while Animation Activity is Off (Static); restores your toggle when re-enabled."
+    }
+
+    public static func animationActivityLabel(_ lang: StageLanguage) -> String {
+        lang == .zh ? "动画活跃度" : "Animation Activity"
+    }
+
+    public static func animationActivityOption(_ level: AnimationActivityLevel, lang: StageLanguage) -> String {
+        switch level {
+        case .off:
+            return lang == .zh ? "关闭静止" : "Off (Static)"
+        case .low:
+            return lang == .zh ? "低" : "Low"
+        case .medium:
+            return lang == .zh ? "中" : "Medium"
+        case .high:
+            return lang == .zh ? "高" : "High"
+        }
+    }
+
+    public static func animationActivityCaption(_ level: AnimationActivityLevel, lang: StageLanguage) -> String {
+        switch level {
+        case .off:
+            return lang == .zh
+                ? "关闭动画（原地静止）：禁止漫步位移、跳跃与帧动画，并停用全部舞台特效。"
+                : "Off (Static): Pets stay still in place with no roaming, hopping, frame animation, or stage effects."
+        case .low:
+            return lang == .zh
+                ? "低活跃度：大幅降低漫步频率与微动幅度，保持极简静谧。"
+                : "Low: Very calm strolling intervals and subtle motion cadence."
+        case .medium:
+            return lang == .zh
+                ? "中活跃度（默认）：从容克制的漫步与特效节拍，耐看而不晃眼。"
+                : "Medium (Default): Restrained, comfortable strolling and VFX cadence."
+        case .high:
+            return lang == .zh
+                ? "高活跃度：更灵动的漫步频率与完整特效动感。"
+                : "High: Lively strolling rhythm and full-tempo VFX energy."
+        }
+    }
+
     // Advanced tab
     public static func openConfig(_ lang: StageLanguage) -> String {
         lang == .zh ? "打开配置文件" : "Open config.json"
@@ -821,7 +875,7 @@ public enum SettingsDiagnosticsFormatter {
     ) -> String {
         var lines: [String] = [
             "orca-pet-stage diagnostics",
-            "version: 1.0.0",
+            "version: 1.1.0",
             "language: \(language.rawValue)",
             "runtime_state: \(snapshot.runtimeState.rawValue)",
             "port: \(snapshot.diagnostics.port)",
@@ -1217,6 +1271,8 @@ public struct SettingsConfigFieldDoc: Equatable, Identifiable, Sendable {
             .init(key: "hideInFullscreen", typeText: "Bool", defaultText: "true", description: zh ? "非宿主全屏时自动隐藏。" : "Hide when non-host windows enter fullscreen."),
             .init(key: "optionPassthroughEnabled", typeText: "Bool", defaultText: "true", description: zh ? "按住 Option 临时穿透点击。" : "Hold Option for temporary click-through."),
             .init(key: "interactionEffectsEnabled", typeText: "Bool", defaultText: "true", description: zh ? "启用跨 Bot 交接连线与互动。" : "Show handoff links and collaboration cues."),
+            .init(key: "pixelParticlesEnabled", typeText: "Bool", defaultText: "true", description: zh ? "启用舞台星露谷风格状态特效与协作粒子（遵循系统减弱动态效果）。" : "Enable Stardew-style stage state effects and collaboration particles (respects Reduce Motion)."),
+            .init(key: "animationActivity", typeText: "off | low | medium | high", defaultText: "medium", description: zh ? "控制动画活跃度：off 原地静止无动画无特效，low 极简低频，medium 默认从容克制，high 灵动高频。" : "Animation activity tier: off (static in place, no effects), low (extra calm), medium (default restrained), high (lively)."),
             .init(key: "crosspetBridgeEnabled / Dir", typeText: "Bool / String", defaultText: "false / /tmp/crosspet", description: zh ? "可选只读 CrossPet 状态目录监听（本地专用）。" : "Optional read-only CrossPet directory listener.")
         ]
     }
@@ -1350,6 +1406,8 @@ public struct SettingsViewState: Equatable, Sendable {
     public var bubbleStyle: BubbleStyle = .orange
     public var askingSoundEnabled: Bool = true
     public var doneSoundEnabled: Bool = false
+    public var pixelParticlesEnabled: Bool = true
+    public var animationActivity: AnimationActivityLevel = .medium
     public var voiceMode: VoiceMode = .off
     public var customVoiceDraft: String = ""
     public var customVoiceSavedSummary: String? = nil
@@ -1542,9 +1600,11 @@ public enum SettingsUIAction: Equatable, Sendable {
     case confirmApplyIntegration
     case integrationApplyFinished(result: IntegrationApplyResult)
 
-    // Behavior tab (4 main controls)
+    // Behavior tab
     case setFollowHostApps(Bool)
     case setAlerts(askingSound: Bool, doneSound: Bool)
+    case setPixelParticlesEnabled(Bool)
+    case setAnimationActivity(AnimationActivityLevel)
     case setVoiceMode(VoiceMode)
     case updateCustomVoiceDraft(String)
     case saveCustomVoice
@@ -1587,6 +1647,8 @@ public enum SettingsSideEffect: Equatable, Sendable {
     case performCopyDiagnostics
     case performUninstallAll
     case performResetAllState
+    case setPixelParticlesEnabled(Bool)
+    case setAnimationActivity(AnimationActivityLevel)
     case previewSkin(target: PetTarget, packId: String?)
     case cancelSkinPreview(target: PetTarget, restorePackId: String?)
     case commitSkin(target: PetTarget, packId: String?)
@@ -1746,6 +1808,8 @@ public enum SettingsReducer {
             state.bubbleStyle = .orange
             state.askingSoundEnabled = config.askingSoundEnabled
             state.doneSoundEnabled = config.doneSoundEnabled
+            state.pixelParticlesEnabled = config.pixelParticlesEnabled
+            state.animationActivity = config.animationActivity
             state.voiceMode = config.effectiveVoiceMode
             state.ttsCommandTrusted = ttsCommandTrusted
             state.launchAtLoginState = launchAtLoginState
@@ -2080,6 +2144,14 @@ public enum SettingsReducer {
             state.askingSoundEnabled = asking
             state.doneSoundEnabled = done
             effects.append(.intent(.setAlerts(askingSound: asking, doneSound: done)))
+
+        case .setPixelParticlesEnabled(let enabled):
+            state.pixelParticlesEnabled = enabled
+            effects.append(.setPixelParticlesEnabled(enabled))
+
+        case .setAnimationActivity(let level):
+            state.animationActivity = level
+            effects.append(.setAnimationActivity(level))
 
         case .setVoiceMode(let mode):
             state.voiceMode = mode

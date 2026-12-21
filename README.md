@@ -8,6 +8,8 @@ Give your AI agents a pixel desktop pet.
 
 > Compatibility note: the app display name is **AI Pet Stage**. The bundle filename (`OrcaPetStage.app`), bundle ID (`com.local.orca-pet-stage`), config directory (`~/.config/orca-pet-stage/`), and data directory (`~/.local/share/orca-pet-stage/`) stay unchanged so existing installs keep working.
 
+Current open-source release: **v1.1.0** (see [CHANGELOG.md](./CHANGELOG.md)).
+
 ## Quick Start
 
 **Requirements**: macOS 13+ (Apple Silicon or Intel). Building from source requires Xcode Command Line Tools (`swift` 5.9+; Swift 6 / Xcode 16+ for `swift test`). Installing from a prebuilt bundle via `--app-bundle <path>` does not require Xcode Command Line Tools. Orca is not required.
@@ -53,6 +55,13 @@ Uninstall:
 # Also delete config, state, auth token, logs, and backups
 ./scripts/uninstall.sh --purge
 ```
+
+## Stage v1.1 Highlights
+
+- **31-row action & state policy**: 19 primary skin rows (113 frames) plus up to 12 optional dual-sheet rows (31 rows / 167 frames), with independent `waiting` and `running` semantics, real per-frame skin durations (`frameDurationsMs`), and graceful fallback for optional extended actions.
+- **Built-in persona bubbles without TTS**: `StageHelper say`, `notify-stage.sh --say`, and the zero-dependency stdio MCP tool `stage_say` (`StageHelper mcp`) let any Bot speak a short in-character line. TTS stays a purely optional extension, and `done`/`failed` starts bubble dwell (`max(bubbleDurationSec, 8s)`) and exit timing instead of overwriting the line.
+- **26 embedded original VFX assets**: Stardew-style transparent emote bubbles, work props, locomotion dust, impact starbursts, and four cross-bot hero items (wax-sealed letter, ribbon scroll, emerald reply seal, golden guild medal). Cross-bot performances are bidirectional with sender launch, parcel flight, a 68% arrival hit, dual-stage starburst, and receiver `reply` acknowledgement.
+- **Behavior settings**: **Stage Effects / 舞台特效** (global VFX toggle, Reduce Motion aware) and **Animation Activity / 动画活跃度** (`Off (Static)`, `Low`, `Medium`, `High`).
 
 ## Supported AI Tools & Host Apps
 
@@ -108,7 +117,9 @@ Double-clicking a pet verifies the running process's UID, regular top-level `.ap
     2. Presence & linger: global maximum visible unique pets (`1–20`, default `3`), global appearance while working (`On demand` by default or `Keep visible while working`), and post-task linger duration (`0–300s`, supporting `0s` immediate exit and fractional seconds, default `6s`), with optional per-Bot / per-tool overrides (`Inherit global` to restore inheritance).
     3. Alerts: chime when waiting (default on) and when done (default off). PCM audio (`44.1kHz` 16-bit mono) is synthesized in memory with no bundled sound files.
     4. Voice: `Off` / `System` (`AVSpeechSynthesizer`) / `Custom…` (loopback HTTP URL or direct-argv command requiring local confirmation).
-    5. Launch at login: macOS 13+ `SMAppService.mainApp`.
+    5. Animation Activity: `Off (Static)` / `Low` / `Medium` (default) / `High`; scales stroll pauses, micro-motion amplitude, frame timing, and VFX cadence, with Off freezing pets in place and pausing all stage effects.
+    6. Stage Effects: global toggle (default on) for Stardew-style state emotes, work props, and collaboration bursts; auto-disabled under Reduce Motion and paused while Animation Activity is Off (Static).
+    7. Launch at login: macOS 13+ `SMAppService.mainApp`.
     - Desktop pet bubbles use a unified warm-orange pixel bubble style across all Bots and tools (Light/Dark compatible, with distinct `asking`, red-framed `failed`, `collab`, and `voice` indicators; legacy `config.json` `bubbleStyle` values remain backward-compatible and resolve to warm orange).
   - Advanced (5 rows): open `config.json` (with built-in v2 field reference), open pet assets directory, copy redacted diagnostics, uninstall all hooks, reset all state.
 - Multi-session aggregation & TTL watchdog:
@@ -126,7 +137,8 @@ Skins are strictly decoupled from tool identity. Choosing a skin changes visual 
 
 - Built-in procedural pixel companions: 7 distinct abstract CoreGraphics silhouettes shipped in code, requiring zero external artwork.
 - User custom `.codex-pet` packs: Discovered from `~/.config/orca-pet-stage/pets` (plus local `petsDirs` entries and Orca custom sidekick directories when present). User packs cannot claim reserved harness IDs or shadow preinstalled packs.
-- Optional independent `model-pets` shared skins: Runtime scans `OrcaPetStage.app/Contents/Resources/model-pets/<asset-id>/` dynamically (up to `128` entries) for `pet.json` + static lossless `spritesheet.webp` (`19` rows / `113` frames, `64×70` logical at `3×` = `192×210` physical). Any tool can select any installed pack as `model:<asset-id>`.
+- Optional independent `model-pets` shared skins: Runtime scans `OrcaPetStage.app/Contents/Resources/model-pets/<asset-id>/` dynamically (up to `128` entries) for `pet.json` + static lossless `spritesheet.webp` (`19` primary rows / `113` frames, `64×70` logical at `3×` = `192×210` physical). Packs may optionally add `spritesheet_extra.webp` with up to 12 extra rows (31 rows / 167 frames total) and per-frame `frameDurationsMs` for real timing. Any tool can select any installed pack as `model:<asset-id>`.
+- Embedded stage VFX: 26 original transparent PNGs (emote bubbles, collaboration hero items, highlights/sleep, dust/bursts/motes, and work props) ship in the SwiftPM resources and as binary-embedded fallbacks, so installed apps render them even when only the compiled executable is copied.
 
 Formal releases (`scripts/package-release.sh`) validate `assets/model-pets/manifest.json` fail-closed (SHA-256 digests, approved/public/non-retracted status, non-NC licenses). Missing packs fall back to procedural companions unless `--require-model-pets` is passed.
 
@@ -152,6 +164,11 @@ python3 ./scripts/integrate-tools.py uninstall all
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --state working --activity coding --cwd-basename my-repo
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --bubble "Ready for review" --duration 6
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --handoff agent-a agent-b handoff "Pass checks"
+
+# Built-in persona bubble (no TTS required) and zero-dependency stdio MCP server
+~/.local/share/orca-pet-stage/bin/StageHelper say --text "Got it, working on it." --bot my-agent --session sess-01
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --say "Got it, working on it."
+~/.local/share/orca-pet-stage/bin/StageHelper mcp   # JSON-RPC 2.0 stdio; exposes the stage_say tool
 ```
 
 Handoff summaries are capped at `80` characters with control characters stripped. Manual CLI invocations cannot trigger a hook handshake.
@@ -189,6 +206,7 @@ bash ./scripts/test-docs.sh
 | [docs/hosts.md](./docs/hosts.md) | Host presets, process verification, and focus activation |
 | [docs/pets.md](./docs/pets.md) | Skin discovery, `model-pets` contract, and security checks |
 | [docs/settings.md](./docs/settings.md) | Native 3-tab Settings window and TTS trust confirmation |
+| [docs/stage-v1.1.md](./docs/stage-v1.1.md) | Stage v1.1 31-row policy, persona bubbles/MCP, 26 VFX assets, collaboration choreography, and settings |
 | [docs/menu.md](./docs/menu.md) | Menu bar icon, unified menu, single instance, and login item |
 | [docs/stage.md](./docs/stage.md) | Stage projection, locomotion rules, and recall recovery |
 | [docs/orca.md](./docs/orca.md) | Optional Orca bridge plugin protocol and error states |

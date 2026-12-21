@@ -221,7 +221,7 @@ public enum HookTextSanitizer {
               sanitized.lowercased() != "default" else {
             return nil
         }
-        return sanitized
+        return SessionKey.normalizeOrcaSessionHandle(sanitized)
     }
 
     /// Sanitizes an event/tool name label by stripping control chars and capping length (never rejects spaces inside tool names).
@@ -1036,7 +1036,6 @@ public enum HookEventNormalizer {
     private static let ignoredNoiseTools: Set<String> = [
         "update_steps",
         "task_boundary",
-        "notify_user",
         "manage_task"
     ]
 
@@ -1340,7 +1339,9 @@ public enum HookEventNormalizer {
             displayName: invocation.overrides.displayName,
             outcome: resolvedOutcome,
             toolCount: toolCount,
-            bigTask: (bigTaskFlag == true) ? true : nil
+            bigTask: (bigTaskFlag == true) ? true : nil,
+            summary: invocation.overrides.summary,
+            bubbleSource: nil
         )
         return event.validate().isEmpty ? event : nil
     }
@@ -1393,7 +1394,9 @@ public enum HookEventNormalizer {
             displayName: args.overrides.displayName,
             outcome: resolveOutcome(raw: args.overrides.outcome),
             toolCount: args.overrides.toolCount,
-            bigTask: args.overrides.bigTask ? true : nil
+            bigTask: args.overrides.bigTask ? true : nil,
+            summary: args.overrides.summary,
+            bubbleSource: nil
         )
         return event.validate().isEmpty ? event : nil
     }
@@ -1467,7 +1470,9 @@ public enum HookEventNormalizer {
             displayName: event.displayName,
             outcome: event.outcome,
             toolCount: event.toolCount,
-            bigTask: event.bigTask
+            bigTask: event.bigTask,
+            summary: event.summary,
+            bubbleSource: event.bubbleSource
         )
     }
 
@@ -2058,6 +2063,7 @@ public struct HookOverrides: Equatable, Sendable, CustomStringConvertible {
     public var asyncAskTs: Double?
     public var outcome: String?
     public var message: String?
+    public var summary: String?
 
     public init(
         bot: String? = nil,
@@ -2081,7 +2087,8 @@ public struct HookOverrides: Equatable, Sendable, CustomStringConvertible {
         turnId: String? = nil,
         asyncAskTs: Double? = nil,
         outcome: String? = nil,
-        message: String? = nil
+        message: String? = nil,
+        summary: String? = nil
     ) {
         self.bot = bot
         self.displayName = displayName
@@ -2105,10 +2112,11 @@ public struct HookOverrides: Equatable, Sendable, CustomStringConvertible {
         self.asyncAskTs = asyncAskTs
         self.outcome = outcome
         self.message = message
+        self.summary = BubbleLineSanitizer.sanitize(summary, maxLength: BubbleLineSanitizer.defaultMaxLength)
     }
 
     public var description: String {
-        "HookOverrides(bot: \(bot ?? "nil"), state: \(state?.rawValue ?? "nil"), activity: \(activity?.rawValue ?? "nil"), bigTask: \(bigTask), hasHostBundle: \(hostBundle != nil), hasConnectionId: \(connectionId != nil), hasSessionId: \(sessionId != nil), hasCwdBasename: \(cwdBasename != nil), hasMessage: \(message != nil))"
+        "HookOverrides(bot: \(bot ?? "nil"), state: \(state?.rawValue ?? "nil"), activity: \(activity?.rawValue ?? "nil"), bigTask: \(bigTask), hasHostBundle: \(hostBundle != nil), hasConnectionId: \(connectionId != nil), hasSessionId: \(sessionId != nil), hasCwdBasename: \(cwdBasename != nil), hasMessage: \(message != nil), hasSummary: \(summary != nil))"
     }
 }
 
@@ -2243,6 +2251,7 @@ public enum StageHelperCommand: Equatable, Sendable, CustomStringConvertible {
     case event(LegacyEventArgs)
     case bubble(LegacyBubbleArgs)
     case handoff(LegacyHandoffArgs)
+    case say(AgentSayArgs)
 
     public var description: String {
         switch self {
@@ -2251,6 +2260,7 @@ public enum StageHelperCommand: Equatable, Sendable, CustomStringConvertible {
         case .event(let args): return "StageHelperCommand.event(\(args))"
         case .bubble(let args): return "StageHelperCommand.bubble(\(args))"
         case .handoff(let args): return "StageHelperCommand.handoff(\(args))"
+        case .say(let args): return "StageHelperCommand.say(\(args))"
         }
     }
 }
@@ -2266,6 +2276,7 @@ public enum HookParseError: Error, Equatable, Sendable {
     case invalidState
     case invalidHandoff
     case invalidBubble
+    case invalidSayText
 
     public var exitCode: Int32 { 2 }
 
@@ -2287,6 +2298,8 @@ public enum HookParseError: Error, Equatable, Sendable {
             return "--handoff requires two distinct non-empty bot IDs"
         case .invalidBubble:
             return "--bubble requires non-empty text"
+        case .invalidSayText:
+            return "--text requires a non-empty persona line"
         }
     }
 }
@@ -2316,6 +2329,8 @@ public enum HookAdapterParser {
         "--turn-id",
         "--async-ask-ts",
         "--outcome",
+        "--summary",
+        "--line",
         "--message",
         "--bubble",
         "--duration"
@@ -2334,13 +2349,15 @@ public enum HookAdapterParser {
       StageHelper --gemini-hook [event] [--connection-id <id>]
       StageHelper --dsh-hook [event] [--connection-id <id>]
       StageHelper --opencode-hook [event] [--connection-id <id>]
+      StageHelper say --text '<persona line>' [--bot <id>] [--session <id>] [--turn <id>] [--tool <name>]
+      StageHelper mcp
 
     Options:
       --bot <id>                 Target pet/bot slug (namespaced only when source is orca)
       --display-name <name>      Optional display label (max 48 chars)
       --source <name>            Event source tag
       --state <state>            working | waiting | blocked | asking | done | failed | idle
-      --activity <kind>          thinking | reading | coding | running_cmd | searching | compacting | asking | proud
+      --activity <kind>          thinking | reading | coding | running | running_cmd | searching | compacting | asking | proud
       --tool <name>              Optional tool name for activity classification
       --tool-count <n>           Optional explicit cumulative tool count
       --big-task                 Explicitly mark completed turn as big_task
@@ -2358,11 +2375,15 @@ public enum HookAdapterParser {
       --turn-id <id>             Optional turn identifier
       --async-ask-ts <epoch>     Legacy compatibility flag
       --outcome <outcome>        success | failure | cancellation
+      --summary <text>           Optional sanitized bubble summary line (alias: --line, max 40 chars)
+      --line <text>              Alias for --summary
       --message <text>           Legacy CLI flag (omitted from v2 POST /event payloads)
       --bubble <text>            Send a standalone bubble via POST /bubble
       --duration <sec>           Bubble or interaction duration in seconds
       --handoff <from> <to> [kind] [summary]
                                  Send a cross-bot interaction via POST /interaction
+      say --text <text>          Send an agent persona bubble via POST /event (bubble_source=agent_say)
+      mcp                        Run the built-in stdio MCP server exposing the `stage_say` tool
       --quiet, --best-effort     Exit 0 on runtime delivery failures
       -h, --help                 Show this help
 
@@ -2431,6 +2452,7 @@ public enum HookAdapterParser {
         var asyncAskTs: Double? = nil
         var outcome: String? = nil
         var message: String? = nil
+        var summary: String? = nil
         var bubbleRaw: String? = nil
         var durationSec: Double? = nil
         var handoffMode = false
@@ -2656,6 +2678,14 @@ public enum HookAdapterParser {
                     outcome = HookTextSanitizer.sanitizeLabel(val, limit: 48)
                     i += 2
                     continue
+                case "--summary", "--line":
+                    guard let val = takeValue(after: i) else {
+                        if isHookInvocation { i += 1; continue }
+                        return .failure(.missingOptionValue)
+                    }
+                    summary = BubbleLineSanitizer.sanitize(val, maxLength: BubbleLineSanitizer.defaultMaxLength)
+                    i += 2
+                    continue
                 case "--message":
                     guard let val = takeValue(after: i) else {
                         if isHookInvocation { i += 1; continue }
@@ -2784,7 +2814,8 @@ public enum HookAdapterParser {
             turnId: turnId,
             asyncAskTs: asyncAskTs,
             outcome: outcome,
-            message: message
+            message: message,
+            summary: summary
         )
 
         if let hookMode {
@@ -2804,9 +2835,9 @@ public enum HookAdapterParser {
         }
 
         if handoffMode {
-            guard let fromBot = BotIdNormalizer.normalize(handoffFromRaw),
-                  let toBot = BotIdNormalizer.normalize(handoffToRaw),
-                  fromBot != toBot else {
+            guard let fromBot = BotIdNormalizer.normalizeInteractionEndpoint(handoffFromRaw),
+                  let toBot = BotIdNormalizer.normalizeInteractionEndpoint(handoffToRaw),
+                  !BotIdNormalizer.areEquivalentInteractionEndpoints(fromBot, toBot) else {
                 return .failure(.invalidHandoff)
             }
             let kind = BotInteractionKind(fuzzy: handoffKindRaw) ?? .handoff
@@ -2814,7 +2845,11 @@ public enum HookAdapterParser {
                 let clean = HookTextSanitizer.sanitizeLine(raw, limit: HookLimits.maxMessageLength)
                 return clean.isEmpty ? nil : clean
             }
-            let source = PetEventOrigin.sanitizeSourceLabel(sourceRaw, fallback: fromBot)
+            let defaultSource = (fromBot.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix)
+                || toBot.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix))
+                ? HarnessID.orca.rawValue
+                : fromBot
+            let source = PetEventOrigin.sanitizeSourceLabel(sourceRaw, fallback: defaultSource)
             return .success(.handoff(LegacyHandoffArgs(
                 fromBot: fromBot,
                 toBot: toBot,
@@ -3047,6 +3082,22 @@ public struct LoopbackHookDispatcher: HookEventDispatching {
                 policy: context.transport,
                 bestEffort: args.bestEffort
             )
+
+        case .say(let args):
+            guard let payload = AgentSayPayloadBuilder.encodeEventPayload(
+                args: args,
+                environment: context.environment,
+                nowMs: nowMsProvider()
+            ) else {
+                return args.bestEffort ? .failedFailOpen : .failedStrict(code: 1, message: "failed to encode agent say payload")
+            }
+            return postAuthenticated(
+                endpoint: "/event",
+                payload: payload,
+                tokenPath: context.transport.tokenPath,
+                policy: context.transport,
+                bestEffort: args.bestEffort
+            )
         }
     }
 
@@ -3112,6 +3163,13 @@ public enum StageHelperRuntime {
         readStdin: (HookStdinPolicy) -> HookStdinReadResult = { HookStdinReader.readStandardInput(policy: $0) },
         dispatcher: HookEventDispatching = LoopbackHookDispatcher()
     ) -> HookExecutionResult {
+        if arguments.first == "say" {
+            return runSay(
+                arguments: Array(arguments.dropFirst()),
+                environment: environment,
+                dispatcher: dispatcher
+            )
+        }
         switch HookAdapterParser.parse(arguments: arguments, environment: environment) {
         case .failure(let error):
             if let failOpen = HookAdapterParser.detectFailOpenHookMode(arguments: arguments) {
@@ -3170,6 +3228,9 @@ public enum StageHelperRuntime {
             case .handoff(let args):
                 transport = args.transport
                 bestEffort = args.bestEffort
+            case .say(let args):
+                transport = args.transport
+                bestEffort = args.bestEffort
             case .help, .hook:
                 return HookExecutionResult(exitCode: 0, stdout: nil, stderr: nil)
             }
@@ -3190,6 +3251,42 @@ public enum StageHelperRuntime {
                 )
             case .failedStrict(let code, let message):
                 if bestEffort {
+                    return HookExecutionResult(exitCode: 0, stdout: nil, stderr: nil)
+                }
+                let safeCode = code == 0 ? 1 : code
+                let safeMsg = HookTextSanitizer.sanitizeErrorMessage(message)
+                return HookExecutionResult(exitCode: safeCode, stdout: nil, stderr: "ERROR: \(safeMsg)\n")
+            }
+        }
+    }
+
+    private static func runSay(
+        arguments: [String],
+        environment: [String: String],
+        dispatcher: HookEventDispatching
+    ) -> HookExecutionResult {
+        switch AgentSayParser.parse(arguments: arguments, environment: environment) {
+        case .failure(let error):
+            return HookExecutionResult(exitCode: error.exitCode, stdout: nil, stderr: "ERROR: \(error.message)\n")
+        case .success(.help):
+            return HookExecutionResult(exitCode: 0, stdout: AgentSayParser.usageText, stderr: nil)
+        case .success(.say(let args)):
+            let context = HookDispatchContext(transport: args.transport, environment: environment)
+            let outcome = dispatcher.dispatch(command: .say(args), context: context)
+            switch outcome {
+            case .delivered, .failedFailOpen:
+                return HookExecutionResult(exitCode: 0, stdout: nil, stderr: nil)
+            case .skippedNotConfigured:
+                if args.bestEffort {
+                    return HookExecutionResult(exitCode: 0, stdout: nil, stderr: nil)
+                }
+                return HookExecutionResult(
+                    exitCode: 1,
+                    stdout: nil,
+                    stderr: "ERROR: helper transport is not enabled in this build\n"
+                )
+            case .failedStrict(let code, let message):
+                if args.bestEffort {
                     return HookExecutionResult(exitCode: 0, stdout: nil, stderr: nil)
                 }
                 let safeCode = code == 0 ? 1 : code

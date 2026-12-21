@@ -3,7 +3,9 @@ import type { BotInteractionKind } from './protocol'
 
 export type { BotInteractionKind }
 
-export const MAX_INTERACTION_SUMMARY_LEN = 60
+export const MAX_INTERACTION_SUMMARY_LEN = 36
+export const MAX_EVENT_SUMMARY_LEN = 40
+export const MAX_RAW_SUMMARY_CHARS = 256
 export const DEFAULT_INTERACTION_DEDUPE_MS = 3000
 const MAX_PROMPT_HEADER_CHARS = 1024
 const MAX_PROMPT_JSON_PARSE_CHARS = 16384
@@ -13,12 +15,53 @@ const MAX_PROMPT_PAYLOAD_MARKER_GAP = 32
 const MAX_PROMPT_FOOTER_BLOCK_CHARS = 4096
 const MAX_PROMPT_FOOTER_LINES = 24
 const MAX_DEDUPE_ENTRIES = 256
+const MAX_OUTPUT_SCAN_CHARS = 8192
+
+export type OrchestrationSubcommand = 'send' | 'reply' | 'worker-start' | 'ask'
 
 export interface DetectedInteraction {
   fromBot: string
   toBot: string
   kind: BotInteractionKind
   summary?: string
+}
+
+export interface InteractionResolvers {
+  resolveRecipient?: (rawTarget: string) => string | null
+  resolveSessionBot?: (sessionId: string) => string | null
+  resolveMessageSender?: (messageId: string) => string | null
+  resolveCoordinator?: (ref: {
+    dispatchId?: string | null
+    taskId?: string | null
+    fromSession?: string | null
+  }) => string | null
+  resolveWorkerTarget?: (ref: {
+    worktree?: string | null
+    agent?: string | null
+    taskId?: string | null
+    dispatchId?: string | null
+  }) => string | null
+}
+
+export interface OrchestrationCommandMeta {
+  subcommand: OrchestrationSubcommand
+  rawTo: string | null
+  rawFrom: string | null
+  rawType: string | null
+  messageId: string | null
+  dispatchId: string | null
+  taskId: string | null
+  worktree: string | null
+  agent: string | null
+}
+
+export interface OrchestrationReferences {
+  messageIds: string[]
+  dispatchIds: string[]
+  taskIds: string[]
+  workerSessionIds: string[]
+  coordinatorSessionId: string | null
+  isDispatch: boolean
 }
 
 const RESERVED_BOT_NAMES = new Set([
@@ -55,16 +98,23 @@ const SECRET_VALUE_RE =
   /(?:-----BEGIN [A-Z0-9 ]+-----|\bBearer\s+[A-Za-z0-9._~+/=-]+|\bBasic\s+\S+|\bAIza[0-9A-Za-z_-]{35}\b|\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|glpat)[-_][A-Za-z0-9_-]{12,}|\bAKIA[0-9A-Z]{16}\b|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9+/=_-]{40,}\b)/g
 const FILESYSTEM_PATH_RE =
   /(?:(?:^|(?<=[\s=:"'(\[]))~\/[^\s"'`,;)]+|(?:^|(?<=[\s=:"'(\[]))[A-Za-z]:\\[^\s"'`,;)]+|(?:^|(?<=[\s=:"'(\[]))\/(?:Users|home|private|var|tmp|opt|etc|Volumes)\/[^\s"'`,;)]+|(?:^|(?<=[\s=:"'(\[]))\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)/g
+const RELATIVE_PATH_RE =
+  /(?:^|[\s"'(\[])(?:\.\.?\/[^\s"'`,;)]+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?=$|[\s"'`,;)\]])/
+const FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g
+const INLINE_CODE_RE = /`[^`]*`/g
+const MARKDOWN_LINK_RE = /\[([^\]]+)\]\([^)]+\)/g
+const MARKDOWN_HEADING_RE = /^(?:#{1,6}\s+)+/
+const MARKDOWN_EMPHASIS_RE = /(\*\*|__|~~|\*)/g
+const CODE_SNIPPET_RE = /(?:\$\{|\$\(|=>|===|!==|&&|\|\||::|->|!=|<=|>=|(?:^|\s)--[a-z][a-z0-9-]*\b)/i
+const CODE_SYMBOL_RE = /[{}();=<>\\]/g
+const SAFE_REF_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,95}$/
 
 const SHELL_OPERATORS = new Set([';', '&&', '||', '|', '&', '\n'])
 const IGNORED_VALUE_FLAGS = new Set([
-  '--body',
   '--body-file',
   '--note',
   '--note-file',
-  '--question',
   '--question-file',
-  '--spec',
   '--spec-file',
   '--prompt',
   '--prompt-file',
@@ -72,10 +122,7 @@ const IGNORED_VALUE_FLAGS = new Set([
   '--message-file',
   '--cwd',
   '--dir',
-  '--task-id',
-  '--dispatch-id',
   '--item',
-  '--id',
   '--token',
   '--secret',
   '--password',
@@ -118,32 +165,117 @@ export function sanitizeBotToken(raw: string | null | undefined): string | null 
   return normalized
 }
 
+function stripMarkdownAndCode(input: string): string {
+  return input
+    .replace(FENCED_CODE_RE, ' ')
+    .replace(INLINE_CODE_RE, ' ')
+    .replace(MARKDOWN_LINK_RE, '$1')
+    .replace(MARKDOWN_HEADING_RE, '')
+    .replace(MARKDOWN_EMPHASIS_RE, '')
+}
+
+function hasCodeSnippet(text: string): boolean {
+  if (CODE_SNIPPET_RE.test(text)) return true
+  const withoutPlaceholders = text.replace(/\[(?:redacted|path)\]/g, '')
+  const symbols = withoutPlaceholders.match(CODE_SYMBOL_RE)
+  return (symbols?.length ?? 0) >= 3
+}
+
+function truncateUnicodeWithEllipsis(text: string, maxLen: number): string {
+  const codePoints = Array.from(text)
+  if (codePoints.length <= maxLen) return text
+  if (maxLen <= 1) return '…'
+  return `${codePoints.slice(0, maxLen - 1).join('').trimEnd()}…`
+}
+
+export function extractFirstSentence(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined
+  const bounded = raw.slice(0, MAX_RAW_SUMMARY_CHARS).replace(/\r\n?/g, '\n')
+  const firstLine = bounded
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0)
+  if (!firstLine) return undefined
+
+  const match = /^(.+?[。！？!?；;]|.+?[.!?](?=\s|$))/.exec(firstLine)
+  const sentence = (match?.[1] ?? firstLine).trim().replace(/[。；;]+$/, '').replace(/\.$/, '').trim()
+  return sentence || undefined
+}
+
 export function sanitizeInteractionSummary(
   raw: string | null | undefined,
   maxLen: number = MAX_INTERACTION_SUMMARY_LEN
 ): string | undefined {
   if (!raw) return undefined
-  let cleaned = raw
+  const bounded = raw.slice(0, MAX_RAW_SUMMARY_CHARS)
+  let cleaned = bounded
     .replace(/[\r\n\t]+/g, ' ')
     .replace(UNSAFE_CONTROL_OR_BIDI_RE, '')
+  cleaned = stripMarkdownAndCode(cleaned)
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleaned) return undefined
 
+  if (CODE_SNIPPET_RE.test(cleaned)) return undefined
   cleaned = cleaned.replace(SECRET_ASSIGNMENT_RE, '[redacted]')
   cleaned = cleaned.replace(SECRET_VALUE_RE, '[redacted]')
   cleaned = cleaned.replace(FILESYSTEM_PATH_RE, '[path]')
   cleaned = cleaned.replace(/\s+/g, ' ').trim()
-  if (!cleaned) return undefined
+  if (!cleaned || hasCodeSnippet(cleaned)) return undefined
 
   const withoutPlaceholders = cleaned
     .replace(/\[(?:redacted|path)\]/g, '')
     .replace(/[\s:;,.!?()[\]{}"'`\-_/\\]+/g, '')
   if (!withoutPlaceholders) return undefined
 
-  const codePoints = Array.from(cleaned)
-  if (codePoints.length <= maxLen) return cleaned
-  return codePoints.slice(0, maxLen).join('').trimEnd()
+  return truncateUnicodeWithEllipsis(cleaned, maxLen)
+}
+
+/**
+ * Strict sanitizer for `POST /event` v2 `summary` lines (`done`/`asking`/`waiting`).
+ * Rejects any text containing secrets, filesystem/relative paths, or code snippets outright
+ * so user-facing bubbles never expose placeholders like `[path]` or leak private details.
+ */
+export function sanitizeEventSummary(
+  raw: string | null | undefined,
+  maxLen: number = MAX_EVENT_SUMMARY_LEN
+): string | undefined {
+  if (!raw) return undefined
+  const bounded = raw.slice(0, MAX_RAW_SUMMARY_CHARS)
+  FENCED_CODE_RE.lastIndex = 0
+  INLINE_CODE_RE.lastIndex = 0
+  if (FENCED_CODE_RE.test(bounded) || INLINE_CODE_RE.test(bounded)) {
+    FENCED_CODE_RE.lastIndex = 0
+    INLINE_CODE_RE.lastIndex = 0
+    return undefined
+  }
+  let cleaned = bounded
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(UNSAFE_CONTROL_OR_BIDI_RE, '')
+    .replace(MARKDOWN_LINK_RE, '$1')
+    .replace(MARKDOWN_HEADING_RE, '')
+    .replace(MARKDOWN_EMPHASIS_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+
+  SECRET_ASSIGNMENT_RE.lastIndex = 0
+  SECRET_VALUE_RE.lastIndex = 0
+  FILESYSTEM_PATH_RE.lastIndex = 0
+  if (
+    SECRET_ASSIGNMENT_RE.test(cleaned) ||
+    SECRET_VALUE_RE.test(cleaned) ||
+    FILESYSTEM_PATH_RE.test(cleaned) ||
+    RELATIVE_PATH_RE.test(cleaned) ||
+    hasCodeSnippet(cleaned)
+  ) {
+    return undefined
+  }
+
+  const meaningful = cleaned.replace(/[\s:;,.!?。！？；，、()[\]{}"'`\-_/\\]+/g, '')
+  if (!meaningful) return undefined
+
+  return truncateUnicodeWithEllipsis(cleaned, maxLen)
 }
 
 export function extractCommandFromToolInput(input: unknown): string | null {
@@ -324,106 +456,274 @@ function findCommandTokenIndex(tokens: readonly string[]): number {
   return index
 }
 
-export function detectInteractionFromCommand(params: {
+function isOrchestrationSubcommand(token: string): token is OrchestrationSubcommand {
+  return token === 'send' || token === 'reply' || token === 'worker-start' || token === 'ask'
+}
+
+function sanitizeRefId(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!SAFE_REF_ID_RE.test(trimmed)) return null
+  return trimmed
+}
+
+function parseOrchestrationSegment(tokens: readonly string[]): {
+  meta: OrchestrationCommandMeta
+  rawSubject: string | null
+  rawQuestion: string | null
+  rawBody: string | null
+  rawSpec: string | null
+} | null {
+  const cmdIdx = findCommandTokenIndex(tokens)
+  if (
+    cmdIdx < 0 ||
+    cmdIdx + 2 >= tokens.length ||
+    !isOrcaBinary(tokens[cmdIdx]) ||
+    tokens[cmdIdx + 1] !== 'orchestration'
+  ) {
+    return null
+  }
+
+  const subcommand = tokens[cmdIdx + 2]
+  if (!isOrchestrationSubcommand(subcommand)) return null
+
+  let rawTo: string | null = null
+  let rawFrom: string | null = null
+  let rawType: string | null = null
+  let rawMessageId: string | null = null
+  let rawDispatchId: string | null = null
+  let rawTaskId: string | null = null
+  let rawWorktree: string | null = null
+  let rawAgent: string | null = null
+  let rawSubject: string | null = null
+  let rawQuestion: string | null = null
+  let rawBody: string | null = null
+  let rawSpec: string | null = null
+
+  for (let i = cmdIdx + 3; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (tok === '--') break
+
+    // Strictly skip secret flags and all `--*-file` flags (never read file paths/contents).
+    if (
+      (IGNORED_VALUE_FLAGS.has(tok) || (tok.startsWith('--') && tok.endsWith('-file'))) &&
+      i + 1 < tokens.length
+    ) {
+      i += 1
+      continue
+    }
+    if (tok.startsWith('--') && /^--[a-z0-9-]+-file=/.test(tok)) {
+      continue
+    }
+
+    const readValue = (flag: string): string | null => {
+      if (tok === flag && i + 1 < tokens.length) {
+        i += 1
+        return tokens[i]
+      }
+      if (tok.startsWith(`${flag}=`)) {
+        return tok.slice(flag.length + 1)
+      }
+      return null
+    }
+
+    // Strictly allowlist non-secret flags only; never inspect --token, --secret, or --*-file.
+    const toVal = readValue('--to')
+    if (toVal !== null) {
+      rawTo = toVal
+      continue
+    }
+    const fromVal = readValue('--from')
+    if (fromVal !== null) {
+      rawFrom = fromVal
+      continue
+    }
+    const typeVal = readValue('--type')
+    if (typeVal !== null) {
+      rawType = typeVal
+      continue
+    }
+    const idVal = readValue('--id')
+    if (idVal !== null) {
+      rawMessageId = idVal
+      continue
+    }
+    const dispatchVal = readValue('--dispatch-id')
+    if (dispatchVal !== null) {
+      rawDispatchId = dispatchVal
+      continue
+    }
+    const taskVal = readValue('--task-id')
+    if (taskVal !== null) {
+      rawTaskId = taskVal
+      continue
+    }
+    const worktreeVal = readValue('--worktree')
+    if (worktreeVal !== null) {
+      rawWorktree = worktreeVal
+      continue
+    }
+    const agentVal = readValue('--agent')
+    if (agentVal !== null) {
+      rawAgent = agentVal
+      continue
+    }
+    const subjectVal = readValue('--subject')
+    if (subjectVal !== null) {
+      rawSubject = subjectVal
+      continue
+    }
+    const questionVal = readValue('--question')
+    if (questionVal !== null) {
+      rawQuestion = questionVal
+      continue
+    }
+    const bodyVal = readValue('--body')
+    if (bodyVal !== null) {
+      rawBody = bodyVal
+      continue
+    }
+    const specVal = readValue('--spec')
+    if (specVal !== null) {
+      rawSpec = specVal
+      continue
+    }
+  }
+
+  return {
+    meta: {
+      subcommand,
+      rawTo,
+      rawFrom,
+      rawType,
+      messageId: sanitizeRefId(rawMessageId),
+      dispatchId: sanitizeRefId(rawDispatchId),
+      taskId: sanitizeRefId(rawTaskId),
+      worktree: rawWorktree?.trim() || null,
+      agent: rawAgent?.trim() || null
+    },
+    rawSubject,
+    rawQuestion,
+    rawBody,
+    rawSpec
+  }
+}
+
+export function parseOrchestrationCommandMeta(
   command: string | null | undefined
-  senderBot: string | null | undefined
-  resolveRecipient?: (rawTarget: string) => string | null
-}): DetectedInteraction | null {
+): OrchestrationCommandMeta | null {
+  const trimmed = command?.trim()
+  if (!trimmed || !trimmed.includes('orchestration')) return null
+  for (const tokens of splitShellSegments(trimmed)) {
+    const parsed = parseOrchestrationSegment(tokens)
+    if (parsed) return parsed.meta
+  }
+  return null
+}
+
+function selectInteractionSummary(parts: {
+  rawSubject: string | null
+  rawQuestion: string | null
+  rawBody: string | null
+  rawSpec: string | null
+}): string | undefined {
+  return (
+    sanitizeInteractionSummary(parts.rawSubject, MAX_INTERACTION_SUMMARY_LEN) ??
+    sanitizeInteractionSummary(extractFirstSentence(parts.rawQuestion), MAX_INTERACTION_SUMMARY_LEN) ??
+    sanitizeInteractionSummary(extractFirstSentence(parts.rawBody), MAX_INTERACTION_SUMMARY_LEN) ??
+    sanitizeInteractionSummary(extractFirstSentence(parts.rawSpec), MAX_INTERACTION_SUMMARY_LEN)
+  )
+}
+
+export function detectInteractionFromCommand(
+  params: {
+    command: string | null | undefined
+    senderBot: string | null | undefined
+  } & InteractionResolvers
+): DetectedInteraction | null {
   const command = params.command?.trim()
   if (!command) return null
   if (!command.includes('orchestration')) return null
 
   const segments = splitShellSegments(command)
   for (const tokens of segments) {
-    const cmdIdx = findCommandTokenIndex(tokens)
-    if (
-      cmdIdx < 0 ||
-      cmdIdx + 2 >= tokens.length ||
-      !isOrcaBinary(tokens[cmdIdx]) ||
-      tokens[cmdIdx + 1] !== 'orchestration'
-    ) {
-      continue
+    const parsed = parseOrchestrationSegment(tokens)
+    if (!parsed) continue
+    const { meta } = parsed
+
+    let toBot: string | null = null
+    if (meta.rawTo) {
+      toBot =
+        (meta.rawTo.toLowerCase().startsWith('bot:') ? sanitizeBotToken(meta.rawTo) : null) ??
+        params.resolveRecipient?.(meta.rawTo) ??
+        null
+    } else if (meta.subcommand === 'reply') {
+      toBot =
+        (meta.messageId ? params.resolveMessageSender?.(meta.messageId) ?? null : null) ??
+        params.resolveCoordinator?.({
+          dispatchId: meta.dispatchId,
+          taskId: meta.taskId,
+          fromSession: meta.rawFrom
+        }) ??
+        null
+    } else if (meta.subcommand === 'ask') {
+      toBot =
+        params.resolveCoordinator?.({
+          dispatchId: meta.dispatchId,
+          taskId: meta.taskId,
+          fromSession: meta.rawFrom
+        }) ?? null
+    } else if (meta.subcommand === 'send') {
+      toBot =
+        params.resolveCoordinator?.({
+          dispatchId: meta.dispatchId,
+          taskId: meta.taskId,
+          fromSession: meta.rawFrom
+        }) ?? null
+    } else if (meta.subcommand === 'worker-start') {
+      toBot =
+        params.resolveWorkerTarget?.({
+          worktree: meta.worktree,
+          agent: meta.agent,
+          taskId: meta.taskId,
+          dispatchId: meta.dispatchId
+        }) ?? null
     }
 
-    const subcommand = tokens[cmdIdx + 2]
-    if (subcommand !== 'send' && subcommand !== 'reply' && subcommand !== 'worker-start') continue
-    let rawTo: string | null = null
-    let rawFrom: string | null = null
-    let rawType: string | null = null
-    let rawSubject: string | null = null
-
-    for (let i = cmdIdx + 3; i < tokens.length; i += 1) {
-      const tok = tokens[i]
-      if (tok === '--') break
-      if (IGNORED_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
-        i += 1
-        continue
-      }
-
-      const readValue = (flag: string): string | null => {
-        if (tok === flag && i + 1 < tokens.length) {
-          i += 1
-          return tokens[i]
-        }
-        if (tok.startsWith(`${flag}=`)) {
-          return tok.slice(flag.length + 1)
-        }
-        return null
-      }
-
-      // Strictly allowlist non-secret flags only; never inspect --body, --token, etc.
-      const toVal = readValue('--to')
-      if (toVal !== null) {
-        rawTo = toVal
-        continue
-      }
-      const fromVal = readValue('--from')
-      if (fromVal !== null) {
-        rawFrom = fromVal
-        continue
-      }
-      const typeVal = readValue('--type')
-      if (typeVal !== null) {
-        rawType = typeVal
-        continue
-      }
-      const subjectVal = readValue('--subject')
-      if (subjectVal !== null) {
-        rawSubject = subjectVal
-        continue
-      }
-    }
-
-    if (!rawTo) continue
-    const toBot =
-      (rawTo.toLowerCase().startsWith('bot:') ? sanitizeBotToken(rawTo) : null) ??
-      params.resolveRecipient?.(rawTo) ??
-      null
     if (!toBot) continue
 
+    const rawFromSession = meta.rawFrom ? parseSessionHandle(meta.rawFrom) : null
     const fromBot =
-      (rawFrom && rawFrom.toLowerCase().startsWith('bot:') ? sanitizeBotToken(rawFrom) : null) ??
+      (meta.rawFrom && meta.rawFrom.toLowerCase().startsWith('bot:') ? sanitizeBotToken(meta.rawFrom) : null) ??
+      (rawFromSession ? sanitizeBotToken(params.resolveSessionBot?.(rawFromSession)) : null) ??
       sanitizeBotToken(params.senderBot)
     if (!fromBot || fromBot === toBot) continue
 
     const defaultKind: BotInteractionKind =
-      subcommand === 'reply' ? 'reply' : subcommand === 'worker-start' ? 'dispatch' : 'handoff'
-    const kind = normalizeInteractionKind(rawType, defaultKind)
+      meta.subcommand === 'reply'
+        ? 'reply'
+        : meta.subcommand === 'worker-start'
+          ? 'dispatch'
+          : meta.subcommand === 'ask'
+            ? 'question'
+            : 'handoff'
+    const kind = normalizeInteractionKind(meta.rawType, defaultKind)
     if (!kind) continue
 
-    const summary = sanitizeInteractionSummary(rawSubject, MAX_INTERACTION_SUMMARY_LEN)
+    const summary = selectInteractionSummary(parsed)
     return summary ? { fromBot, toBot, kind, summary } : { fromBot, toBot, kind }
   }
 
   return null
 }
 
-export function detectInteractionFromTool(params: {
-  tool: string | null | undefined
-  input: unknown
-  senderBot: string | null | undefined
-  resolveRecipient?: (rawTarget: string) => string | null
-}): DetectedInteraction | null {
+export function detectInteractionFromTool(
+  params: {
+    tool: string | null | undefined
+    input: unknown
+    senderBot: string | null | undefined
+  } & InteractionResolvers
+): DetectedInteraction | null {
   const classified = classifyToolActivity(params.tool, params.input)
   if (!classified || classified.activity !== 'running_cmd') return null
   const command = extractCommandFromToolInput(params.input)
@@ -431,8 +731,207 @@ export function detectInteractionFromTool(params: {
   return detectInteractionFromCommand({
     command,
     senderBot: params.senderBot,
-    resolveRecipient: params.resolveRecipient
+    resolveRecipient: params.resolveRecipient,
+    resolveSessionBot: params.resolveSessionBot,
+    resolveMessageSender: params.resolveMessageSender,
+    resolveCoordinator: params.resolveCoordinator,
+    resolveWorkerTarget: params.resolveWorkerTarget
   })
+}
+
+function pushUniqueRef(target: string[], raw: string | null | undefined): void {
+  const cleaned = sanitizeRefId(raw)
+  if (!cleaned || target.includes(cleaned) || target.length >= 8) return
+  target.push(cleaned)
+}
+
+/**
+ * Extracts orchestration routing IDs (`message_id`, `dispatch_id`, `task_id`, `session_id`)
+ * from an orchestration prompt so the worker can populate in-memory reply/coordinator maps.
+ * These IDs never leave the plugin process.
+ */
+export function extractOrchestrationReferencesFromPrompt(
+  prompt: string | null | undefined
+): OrchestrationReferences {
+  const refs: OrchestrationReferences = {
+    messageIds: [],
+    dispatchIds: [],
+    taskIds: [],
+    workerSessionIds: [],
+    coordinatorSessionId: null,
+    isDispatch: false
+  }
+  if (!prompt) return refs
+
+  const head = prompt.slice(0, 2048)
+  const tail = prompt.length > 4096 ? prompt.slice(-4096) : prompt
+
+  const coordMatch = /coordinator(?:'s)?\s+orca\s+session\s+id\s*is\s*:\s*([^\s"'`,;]+)/i.exec(head)
+  if (coordMatch) {
+    refs.coordinatorSessionId = parseSessionHandle(coordMatch[1]) ?? sanitizeRefId(coordMatch[1])
+  }
+  const taskLineMatch = /(?:^|\n)\s*(?:your\s+)?task\s+id(?:\s+is)?\s*:\s*([A-Za-z0-9._-]+)/i.exec(head)
+  if (taskLineMatch) {
+    pushUniqueRef(refs.taskIds, taskLineMatch[1])
+  }
+  const selfSessionMatch = /(?:^|\n)\s*your\s+orca\s+session\s+id(?:\s+is)?\s*:\s*([^\s"'`,;]+)/i.exec(head)
+  if (selfSessionMatch) {
+    const sess = parseSessionHandle(selfSessionMatch[1]) ?? sanitizeRefId(selfSessionMatch[1])
+    if (sess) pushUniqueRef(refs.workerSessionIds, sess)
+  }
+
+  // Scan footer flags such as `[Reply: orca orchestration reply --id msg_x --dispatch-id ctx_y]`.
+  for (const match of tail.matchAll(/\[Reply:[^\]]*--id(?:=|\s+)([A-Za-z0-9._-]+)/gi)) {
+    pushUniqueRef(refs.messageIds, match[1])
+  }
+  for (const match of tail.matchAll(/--id(?:=|\s+)(msg_[A-Za-z0-9_-]+)/g)) {
+    pushUniqueRef(refs.messageIds, match[1])
+  }
+  for (const match of tail.matchAll(/--dispatch-id(?:=|\s+)([A-Za-z0-9._-]+)/g)) {
+    pushUniqueRef(refs.dispatchIds, match[1])
+  }
+  for (const match of tail.matchAll(/--task-id(?:=|\s+)([A-Za-z0-9._-]+)/g)) {
+    pushUniqueRef(refs.taskIds, match[1])
+  }
+
+  const marker = '[Payload:'
+  const idx = prompt.lastIndexOf(marker)
+  if (idx >= 0) {
+    const braceStart = prompt.indexOf('{', idx)
+    if (braceStart >= 0 && braceStart - idx <= MAX_PROMPT_PAYLOAD_MARKER_GAP) {
+      const json = readBoundedJson(prompt, braceStart)
+      if (json) {
+        let cursor = braceStart + json.length
+        while (cursor < prompt.length && /\s/.test(prompt[cursor] as string)) cursor += 1
+        if (prompt[cursor] === ']') cursor += 1
+        if (isFooterOnlyTail(prompt.slice(cursor))) {
+          try {
+            const parsed = JSON.parse(json) as unknown
+            if (isPlainRecord(parsed)) {
+              const record = isPlainRecord(parsed.botRequest)
+                ? parsed.botRequest
+                : isPlainRecord(parsed.botAnswer)
+                  ? parsed.botAnswer
+                  : null
+              for (const container of [parsed, record]) {
+                if (!container) continue
+                if (typeof container.messageId === 'string') pushUniqueRef(refs.messageIds, container.messageId)
+                if (typeof container.message_id === 'string') pushUniqueRef(refs.messageIds, container.message_id)
+                if (typeof container.dispatchId === 'string') pushUniqueRef(refs.dispatchIds, container.dispatchId)
+                if (typeof container.dispatch_id === 'string') pushUniqueRef(refs.dispatchIds, container.dispatch_id)
+                if (typeof container.taskId === 'string') pushUniqueRef(refs.taskIds, container.taskId)
+                if (typeof container.task_id === 'string') pushUniqueRef(refs.taskIds, container.task_id)
+                if (typeof container.workerSessionId === 'string') {
+                  pushUniqueRef(refs.workerSessionIds, container.workerSessionId)
+                }
+                const kindVal =
+                  typeof container.type === 'string'
+                    ? container.type
+                    : typeof container.kind === 'string'
+                      ? container.kind
+                      : null
+                if (normalizeInteractionKind(kindVal) === 'dispatch') {
+                  refs.isDispatch = true
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed payload JSON.
+          }
+        }
+      }
+    }
+  }
+
+  return refs
+}
+
+/**
+ * Extracts orchestration IDs returned by CLI commands in `agent.tool.after` output
+ * (supports JSON objects and `key=value` lines such as `messageId=msg_xxx`).
+ */
+export function extractOrchestrationReferencesFromOutput(
+  output: unknown
+): OrchestrationReferences {
+  const refs: OrchestrationReferences = {
+    messageIds: [],
+    dispatchIds: [],
+    taskIds: [],
+    workerSessionIds: [],
+    coordinatorSessionId: null,
+    isDispatch: false
+  }
+  if (output === null || output === undefined) return refs
+
+  const visitRecord = (rec: Record<string, unknown>, depth = 0) => {
+    if (depth > 3) return
+    for (const key of ['messageId', 'message_id']) {
+      if (typeof rec[key] === 'string') pushUniqueRef(refs.messageIds, rec[key] as string)
+    }
+    for (const key of ['dispatchId', 'dispatch_id']) {
+      if (typeof rec[key] === 'string') pushUniqueRef(refs.dispatchIds, rec[key] as string)
+    }
+    for (const key of ['taskId', 'task_id']) {
+      if (typeof rec[key] === 'string') pushUniqueRef(refs.taskIds, rec[key] as string)
+    }
+    for (const key of ['workerSessionId', 'worker_session_id', 'sessionId', 'session_id', 'agentSessionId', 'agent_session_id']) {
+      if (typeof rec[key] === 'string') {
+        const rawVal = rec[key] as string
+        pushUniqueRef(refs.workerSessionIds, parseSessionHandle(rawVal) ?? rawVal)
+      }
+    }
+    for (const value of Object.values(rec)) {
+      if (isPlainRecord(value)) {
+        visitRecord(value, depth + 1)
+      }
+    }
+  }
+
+  let text: string | null = null
+  if (typeof output === 'string') {
+    text = output.slice(0, MAX_OUTPUT_SCAN_CHARS)
+  } else if (isPlainRecord(output)) {
+    visitRecord(output)
+    for (const key of ['stdout', 'output', 'text', 'content', 'result']) {
+      const value = output[key]
+      if (typeof value === 'string') {
+        text = value.slice(0, MAX_OUTPUT_SCAN_CHARS)
+        break
+      }
+    }
+  }
+
+  if (!text) return refs
+
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') && trimmed.length <= MAX_OUTPUT_SCAN_CHARS) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (isPlainRecord(parsed)) {
+        visitRecord(parsed)
+      }
+    } catch {
+      // Fall through to key=value scanning.
+    }
+  }
+
+  for (const match of text.matchAll(/\b(?:messageId|message_id)\s*[:=]\s*"?([A-Za-z0-9._-]+)"?/g)) {
+    pushUniqueRef(refs.messageIds, match[1])
+  }
+  for (const match of text.matchAll(/\b(?:dispatchId|dispatch_id)\s*[:=]\s*"?([A-Za-z0-9._-]+)"?/g)) {
+    pushUniqueRef(refs.dispatchIds, match[1])
+  }
+  for (const match of text.matchAll(/\b(?:taskId|task_id)\s*[:=]\s*"?([A-Za-z0-9._-]+)"?/g)) {
+    pushUniqueRef(refs.taskIds, match[1])
+  }
+  for (const match of text.matchAll(
+    /\b(?:workerSessionId|worker_session_id|agentSessionId|agent_session_id|sessionId|session_id)\s*[:=]\s*"?((?:orca_session_id:)?[A-Za-z0-9._-]+)"?/gi
+  )) {
+    const rawVal = match[1]
+    pushUniqueRef(refs.workerSessionIds, parseSessionHandle(rawVal) ?? rawVal)
+  }
+
+  return refs
 }
 
 function parseFromHeaderValue(rawValue: string): string | null {

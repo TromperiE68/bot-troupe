@@ -265,7 +265,7 @@ struct OrcaPetStageCoreTests {
 
         let zhAnchored = PetContextMenuModel.buildItems(botId: "pilot", isAnchored: true, language: .zh)
         #expect(zhAnchored == [
-            .action(title: "自由走动", action: .freeRoam(botId: "pilot")),
+            .action(title: "恢复默认位置", action: .freeRoam(botId: "pilot")),
             .action(title: "隐藏这只", action: .hideBot(botId: "pilot")),
             .action(title: "重置位置", action: .resetPositions),
             .separator,
@@ -274,7 +274,7 @@ struct OrcaPetStageCoreTests {
 
         let enAnchored = PetContextMenuModel.buildItems(botId: "pilot", isAnchored: true, language: .en)
         #expect(enAnchored == [
-            .action(title: "Free Roam", action: .freeRoam(botId: "pilot")),
+            .action(title: "Reset Position", action: .freeRoam(botId: "pilot")),
             .action(title: "Hide", action: .hideBot(botId: "pilot")),
             .action(title: "Reset Positions", action: .resetPositions),
             .separator,
@@ -925,7 +925,7 @@ struct OrcaPetStageCoreTests {
         // Loopback URL validation
         #expect(LoopbackURLValidator.validateTTSURL("http://127.0.0.1:19881/status", allowNonLoopback: false) != nil)
         #expect(LoopbackURLValidator.validateTTSURL("http://169.254.169.254/status", allowNonLoopback: false) == nil)
-        #expect(LoopbackURLValidator.validateTTSURL("http://192.168.1.5:8080/status", allowNonLoopback: true) != nil)
+        #expect(LoopbackURLValidator.validateTTSURL("http://203.0.113.5:8080/status", allowNonLoopback: true) != nil)
     }
 
     @Test("PetAssetLoader blocks path traversal, rejects oversized frames, and discovers symlinked bundle directories")
@@ -1344,9 +1344,9 @@ struct OrcaPetStageCoreTests {
 
     // MARK: - v0.4.0 Track 1 Tests
 
-    @Test("BotActivityKind fuzzy aliases cover all 8 fine-grained activities")
+    @Test("BotActivityKind fuzzy aliases cover all 9 fine-grained activities")
     func testBotActivityKindFuzzyAliases() {
-        #expect(BotActivityKind.allCases.count == 8)
+        #expect(BotActivityKind.allCases.count == 9)
         #expect(BotActivityKind(fuzzy: "thinking") == .thinking)
         #expect(BotActivityKind(fuzzy: " REASONING ") == .thinking)
         #expect(BotActivityKind(fuzzy: "subagent") == .thinking)
@@ -1362,6 +1362,12 @@ struct OrcaPetStageCoreTests {
         #expect(BotActivityKind(fuzzy: "write") == .coding)
         #expect(BotActivityKind(fuzzy: "patch") == .coding)
         #expect(BotActivityKind(fuzzy: "drawing") == .coding)
+
+        #expect(BotActivityKind(fuzzy: "running") == .running)
+        #expect(BotActivityKind(fuzzy: "batch") == .running)
+        #expect(BotActivityKind(fuzzy: "executing") == .running)
+        #expect(BotActivityKind(fuzzy: "codemode") == .running)
+        #expect(BotActivityKind(fuzzy: "processing") == .running)
 
         #expect(BotActivityKind(fuzzy: "running-cmd") == .running_cmd)
         #expect(BotActivityKind(fuzzy: "bash") == .running_cmd)
@@ -1683,17 +1689,21 @@ struct OrcaPetStageCoreTests {
         #expect(from.bubble?.text == "Hand off check script")
         #expect(to.bubble == nil)
 
-        // Before 1.2s: no reply bubble yet
+        // Before p = 0.66 (7.0 * 0.66 = 4.62s): no reply bubble yet; receiver stays in Stage 1 waving
         sm.tick(dt: 0.1, now: t0 + 0.8)
         #expect(sm.bots["builder"]?.bubble == nil)
+        #expect(sm.bots["builder"]?.animation == .waving)
+        #expect(sm.bots["builder"]?.preferredExtendedKey == nil)
 
-        // At 1.3s: restrained reply bubble appears on toBot
-        sm.tick(dt: 0.1, now: t0 + 1.3)
+        // At p >= 0.66 (t0 + 4.8): receiver hits Stage 2 reply pose + natural reply bubble + 2.8s protection window
+        sm.tick(dt: 0.1, now: t0 + 4.8)
         #expect(sm.bots["builder"]?.bubble?.kind == .interaction)
         #expect(sm.bots["builder"]?.bubble?.text.isEmpty == false)
+        #expect(sm.bots["builder"]?.preferredExtendedKey == "reply")
+        #expect((sm.bots["builder"]?.interactionProtectionUntil ?? 0.0) >= t0 + 4.8 + 2.7)
 
         // Active interaction list reflects link
-        #expect(sm.activeInteractions(now: t0 + 2.0).count == 1)
+        #expect(sm.activeInteractions(now: t0 + 5.0).count == 1)
 
         // After 7s expiry: activeInteractionId and facingOverride cleared cleanly
         sm.tick(dt: 0.1, now: t0 + 7.2)

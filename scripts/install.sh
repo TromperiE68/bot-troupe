@@ -16,8 +16,8 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DISPLAY_NAME="Stage"
 APP_BUNDLE_NAME="OrcaPetStage.app"
 DEFAULT_BUNDLE_ID="com.local.orca-pet-stage"
-DEFAULT_VERSION="1.0.0"
-DEFAULT_BUILD_NUMBER="6"
+DEFAULT_VERSION="1.1.0"
+DEFAULT_BUILD_NUMBER="7"
 DEFAULT_LIVE_PORT="19882"
 DEFAULT_LIVE_LABEL="com.local.orca-pet-stage"
 
@@ -64,8 +64,8 @@ Options:
   --log-path <file>            Log file path (default: ~/Library/Logs/orca-pet-stage.log)
   --port <port>                Local HTTP port (default: 19882; must differ in --isolated)
   --bundle-id <id>             CFBundleIdentifier (default: com.local.orca-pet-stage)
-  --version <ver>              CFBundleShortVersionString (default: 1.0.0)
-  --build-number <num>         CFBundleVersion (default: 6)
+  --version <ver>              CFBundleShortVersionString (default: 1.1.0)
+  --build-number <num>         CFBundleVersion (default: 7)
   --prebuilt-dir <dir>         Install prebuilt OrcaPetStage and StageHelper binaries
   --app-bundle <path>          Install from an existing OrcaPetStage.app bundle (no CLT needed)
   --model-pets-dir <dir>       Optional approved assets/model-pets directory

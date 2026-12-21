@@ -955,7 +955,9 @@ struct ProjectionTests {
             sm.tick(dt: 0.1, now: t)
         }
         #expect(sm.bots["far-a"]?.animation == .idle)
-        #expect(sm.bots["far-b"]?.animation == .idle)
+        #expect(sm.bots["far-a"]?.preferredExtendedKey == "handoff")
+        #expect(sm.bots["far-b"]?.animation == .waving)
+        #expect(sm.bots["far-b"]?.preferredExtendedKey == nil)
         #expect(sm.bots["far-a"]?.activity == .coding)
         #expect(sm.bots["far-b"]?.activity == .reading)
     }
