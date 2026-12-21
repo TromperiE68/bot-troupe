@@ -1,8 +1,17 @@
-export type AppearanceScope = 'all' | 'engaged' | 'focused'
-export type HostMode = 'hosts' | 'orca' | 'standalone'
-export type DockEdge = 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer'
-export type ResolvedDockMode = 'bottom-left' | 'bottom-right' | 'above-composer'
-export type StageErrorKind = 'unreachable' | 'auth_failed' | 'port_conflict' | null
+export type StageErrorKind = 'unreachable' | 'auth_failed' | 'port_conflict' | 'incompatible' | null
+export type StageRuntimeState = 'running' | 'paused' | 'disabled'
+export type ConnectionState = 'not_connected' | 'pending_handshake' | 'connected' | 'error'
+
+export type AgentEventState =
+  | 'working'
+  | 'waiting'
+  | 'asking'
+  | 'blocked'
+  | 'failed'
+  | 'done'
+  | 'idle'
+
+export type EventOutcome = 'success' | 'failure' | 'cancellation'
 
 export type BotActivityKind =
   | 'thinking'
@@ -22,105 +31,41 @@ export type BotInteractionKind =
   | 'worker_done'
   | 'collab'
 
-export type PeekEdge = 'none' | 'left' | 'right'
-
-export interface StageConfigPatch {
-  edgePeekEnabled?: boolean
-  hideInFullscreen?: boolean
-  optionPassthroughEnabled?: boolean
-  askingSoundEnabled?: boolean
-  doneSoundEnabled?: boolean
-  interactionEffectsEnabled?: boolean
+/** Strict v2 `POST /event` wire contract matching `StageContracts.swift` and `EventDecoder.swift`. */
+export interface StageEventV2 {
+  v: 2
+  type: 'agent.status'
+  source: 'orca'
+  harness: 'orca'
+  event_id: string
+  occurred_at_ms: number
+  state: AgentEventState
+  session_id?: string
+  turn_id?: string
+  seq?: number
+  activity?: BotActivityKind
+  host_bundle?: string
+  connection_id?: string
+  call_id?: string
+  parent_session_id?: string
+  bot?: string
+  display_name?: string
+  outcome?: EventOutcome
+  tool_count?: number
+  big_task?: boolean
 }
 
-export interface StageInteractionSummary {
-  id: string
-  fromBot: string
-  toBot: string
-  kind: BotInteractionKind
-  summary: string | null
-  startedAt: number
-  expiresAt: number
-}
-
-export interface DiscoveredBot {
-  id: string
-  displayName: string
-  accentColor: string
-  explicitPetId: string | null
-  assignedPetId: string
-  assignedPetName: string
-  isProcedural: boolean
-  hidden: boolean
-  anchored: boolean
-}
-
-export interface DiscoveredPet {
-  id: string
-  displayName: string
-  directoryName: string
-}
-
-export interface StageActiveBot {
-  bot: string
-  displayName: string
-  accentColor: string
-  petPackId: string | null
-  phase: string
-  animation: string
-  anchored: boolean
-  simulated: boolean
-  bubbleText: string | null
-  bubbleKind: string | null
-  bubbleFromTTS: boolean
-  activity?: BotActivityKind | null
-  toolCount?: number
-  facing?: 'left' | 'right'
-  peekEdge?: PeekEdge
-  hostApp?: string | null
-}
-
+/** Minimal redacted snapshot exposed to the single Orca status card (never includes paths, prompts, or tokens). */
 export interface StagePanelSnapshot {
   stageOnline: boolean
   errorKind: StageErrorKind
-  visible: boolean
-  visibilityReason: string
-  enabled: boolean
-  dutyBot: string | null
-  spriteScale: number
-  bubbleDurationSec: number
+  runtimeState: StageRuntimeState
   language: 'en' | 'zh'
-  trackAllWorkspaces: boolean
-  showDiscoveredBots: boolean
-  appearanceScope: AppearanceScope
-  hostMode: HostMode
-  activeHost: string | null
-  activeHostName: string | null
-  dockEdge: DockEdge
-  resolvedDockMode: ResolvedDockMode
-  engagedWindowSec: number
-  maxConcurrentPets: number
-  edgePeekEnabled: boolean
-  hideInFullscreen: boolean
-  optionPassthroughEnabled: boolean
-  askingSoundEnabled: boolean
-  doneSoundEnabled: boolean
-  interactionEffectsEnabled: boolean
-  fullscreenHidden?: boolean
-  optionPassthrough?: boolean
-  activeInteractions?: StageInteractionSummary[]
-  discoveredPetsCount: number
-  usingProceduralFallback: boolean
-  ttsConfigured: boolean
-  ttsOnline: boolean
-  ttsSpeakConfigured: boolean
-  ttsSpeakEnabled: boolean
-  focusedBot: string | null
-  activeCount: number
-  hiddenBots: string[]
-  activeBots: StageActiveBot[]
-  discoveredBots: DiscoveredBot[]
-  discoveredPets: DiscoveredPet[]
+  connectedHarnessCount: number
+  totalActiveSessions: number
+  hasAnyAsking: boolean
+  orcaSplitNamedBots: boolean
+  orcaConnectionState: ConnectionState
 }
 
 export interface StageActionResult {
@@ -132,23 +77,8 @@ export interface StageActionResult {
 declare module 'orca' {
   interface PluginRequests {
     'stage.status': { output: StagePanelSnapshot }
-    'stage.toggle': { input?: { enabled?: boolean }; output: StageActionResult }
-    'stage.resetPositions': { output: StageActionResult }
-    'stage.setDutyBot': { input: { dutyBot: string | null }; output: StageActionResult }
-    'stage.setBotPet': { input: { botId: string; petId: string | null }; output: StageActionResult }
-    'stage.setTrackAllWorkspaces': { input: { trackAllWorkspaces: boolean }; output: StageActionResult }
-    'stage.setShowDiscoveredBots': { input: { showDiscoveredBots: boolean }; output: StageActionResult }
-    'stage.setAppearanceScope': { input: { appearanceScope: AppearanceScope }; output: StageActionResult }
-    'stage.setHostMode': { input: { hostMode: HostMode }; output: StageActionResult }
-    'stage.setDockEdge': { input: { dockEdge: DockEdge }; output: StageActionResult }
-    'stage.setClickVoice': { input: { ttsSpeakEnabled: boolean }; output: StageActionResult }
-    'stage.setConfig': { input: StageConfigPatch; output: StageActionResult }
-    'stage.unhideBot': { input: { botId: string }; output: StageActionResult }
-    'stage.showAllHidden': { output: StageActionResult }
-    'stage.unpinBot': { input: { botId: string }; output: StageActionResult }
-    'stage.demo': { output: StageActionResult }
-    'stage.clear': { output: StageActionResult }
-    'stage.reload': { output: StageActionResult }
+    'stage.openSettings': { output: StageActionResult }
+    'stage.setOrcaPresentation': { input: { orcaSplitNamedBots: boolean }; output: StageActionResult }
   }
   interface PluginPanelEvents {
     'state.changed': StagePanelSnapshot

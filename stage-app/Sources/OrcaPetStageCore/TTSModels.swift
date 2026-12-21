@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct TTSUtterance: Equatable, Sendable {
@@ -538,5 +539,773 @@ public final class TTSMatcher: @unchecked Sendable {
             }
         }
         latestByBot[candidate.botId] = candidate
+    }
+}
+
+// MARK: - Voice Mode, Safe Custom TTS Validation & Local Trust Binding (v0.5.0)
+
+/// Simplified three-way voice mode exposed in the native Settings window.
+/// Persisted in `StageConfig.unknownFields["voiceMode"]` while keeping legacy `ttsSpeakEnabled` synchronized.
+public enum VoiceMode: String, Codable, Equatable, CaseIterable, Sendable {
+    case off = "off"
+    case system = "system"
+    case custom = "custom"
+
+    public static let storageKey = "voiceMode"
+
+    /// Resolves the effective voice mode from config without presenting an empty "on" state
+    /// when legacy configs enable `ttsSpeakEnabled` without any URL or command configured.
+    public static func resolve(from config: StageConfig) -> VoiceMode {
+        if case let .string(raw)? = config.unknownFields[storageKey],
+           let stored = VoiceMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            switch stored {
+            case .off:
+                return .off
+            case .system:
+                return config.ttsSpeakEnabled ? .system : .off
+            case .custom:
+                return config.ttsSpeakEnabled ? .custom : .off
+            }
+        }
+        guard config.ttsSpeakEnabled else { return .off }
+        if config.ttsSpeakUrl != nil || config.ttsSpeakCommand != nil {
+            return .custom
+        }
+        return .off
+    }
+}
+
+public extension StageConfig {
+    /// Returns a copy with `voiceMode` stored under `unknownFields["voiceMode"]` and `ttsSpeakEnabled` synchronized.
+    /// Existing `ttsSpeakUrl` / `ttsSpeakCommand` values are preserved so toggling modes never discards them.
+    func settingVoiceMode(_ mode: VoiceMode) -> StageConfig {
+        var next = self
+        next.unknownFields[VoiceMode.storageKey] = .string(mode.rawValue)
+        next.ttsSpeakEnabled = (mode != .off)
+        return next
+    }
+
+    var effectiveVoiceMode: VoiceMode {
+        VoiceMode.resolve(from: self)
+    }
+}
+
+/// Identifies why speech was requested. Untrusted events can never execute custom commands.
+public enum TTSSpeechInvocationSource: String, Equatable, Sendable {
+    case userClick = "user_click"
+    case settingsPreview = "settings_preview"
+    case untrustedEvent = "untrusted_event"
+
+    public var mayExecuteConfirmedCommand: Bool {
+        self == .userClick || self == .settingsPreview
+    }
+}
+
+/// Centralized authorization gate for custom TTS command execution.
+/// Dynamic verification always takes precedence over legacy static flags,
+/// and untrusted events are unconditionally denied.
+public enum TTSCommandAuthorization {
+    public static func canExecute(
+        command: ValidatedTTSCommand?,
+        invocationSource: TTSSpeechInvocationSource = .userClick,
+        trustValidator: ((String) -> Bool)?,
+        legacyStaticConfirmed: Bool = false
+    ) -> Bool {
+        _ = legacyStaticConfirmed // Legacy static flags can never bypass live verification.
+        guard invocationSource.mayExecuteConfirmedCommand,
+              let command,
+              case .success = TTSCommandValidator.validateCommand(command.rawTemplate),
+              let trustValidator else {
+            return false
+        }
+        return trustValidator(command.rawTemplate)
+    }
+
+    /// Creates a thread-safe live trust validator backed by `ConfigStore` and `TTSCommandTrustStoring`.
+    /// Safe to invoke off the main thread right before executing a queued command.
+    public static func makeLiveTrustValidator(
+        configStore: ConfigStore,
+        trustStore: TTSCommandTrustStoring
+    ) -> @Sendable (String) -> Bool {
+        { rawCommand in
+            let load = configStore.loadResult()
+            guard let storedCommand = load.config.ttsSpeakCommand,
+                  storedCommand == rawCommand else {
+                return false
+            }
+            return trustStore.isTrusted(command: rawCommand, configRevision: load.revision)
+        }
+    }
+}
+
+public enum TTSValidationError: Error, Equatable, Sendable {
+    case empty
+    case tooLong(max: Int)
+    case controlCharacters
+    case nonLoopbackOrInvalidURL
+    case urlUserInfoForbidden
+    case urlFragmentForbidden
+    case shellMetacharacter(String)
+    case unterminatedQuote
+    case danglingEscape
+    case invalidExecutableToken
+    case forbiddenExecutable(String)
+    case placeholderInExecutable
+    case tooManyArguments(max: Int)
+
+    public func message(language: StageLanguage) -> String {
+        switch self {
+        case .empty:
+            return language == .zh ? "请输入本地地址或命令。" : "Enter a loopback URL or command."
+        case .tooLong(let max):
+            return language == .zh ? "内容过长（最多 \(max) 个字符）。" : "Input is too long (max \(max) characters)."
+        case .controlCharacters:
+            return language == .zh ? "不允许包含换行或控制字符。" : "Newlines and control characters are not allowed."
+        case .nonLoopbackOrInvalidURL:
+            return language == .zh
+                ? "仅支持本机回环 http/https 地址（127.0.0.1 / localhost / ::1）。"
+                : "Only loopback http/https URLs (127.0.0.1 / localhost / ::1) are allowed."
+        case .urlUserInfoForbidden:
+            return language == .zh ? "地址不能包含用户名或密码。" : "URLs must not include embedded credentials."
+        case .urlFragmentForbidden:
+            return language == .zh ? "地址不能包含 # 片段。" : "URLs must not include a # fragment."
+        case .shellMetacharacter(let token):
+            return language == .zh
+                ? "禁止 shell 拼接或重定向符号（\(token)）。"
+                : "Shell chaining or redirection (\(token)) is forbidden."
+        case .unterminatedQuote:
+            return language == .zh ? "命令引号未闭合。" : "Command has an unterminated quote."
+        case .danglingEscape:
+            return language == .zh ? "命令末尾有悬空转义符。" : "Command ends with a dangling escape."
+        case .invalidExecutableToken:
+            return language == .zh
+                ? "可执行程序须为命令名或绝对路径，禁止相对路径。"
+                : "Executable must be a bare command name or absolute path (no relative paths)."
+        case .forbiddenExecutable(let name):
+            return language == .zh
+                ? "不允许直接调用解释器或包装器（\(name)）。"
+                : "Shells, interpreters, and wrappers (\(name)) are forbidden."
+        case .placeholderInExecutable:
+            return language == .zh
+                ? "可执行程序名不能包含占位符。"
+                : "Executable path cannot contain placeholders."
+        case .tooManyArguments(let max):
+            return language == .zh ? "参数过多（最多 \(max) 个）。" : "Too many arguments (max \(max))."
+        }
+    }
+}
+
+public struct ValidatedTTSCommand: Equatable, Sendable {
+    public let rawTemplate: String
+    public let sha256: String
+    public let executableToken: String
+    public let argumentTemplates: [String]
+
+    public init(
+        rawTemplate: String,
+        sha256: String,
+        executableToken: String,
+        argumentTemplates: [String]
+    ) {
+        self.rawTemplate = rawTemplate
+        self.sha256 = sha256
+        self.executableToken = executableToken
+        self.argumentTemplates = argumentTemplates
+    }
+
+    /// Performs single-pass literal placeholder substitution inside already-split argv tokens.
+    /// Substituted text is never re-tokenized and never passed through a shell.
+    public func buildArguments(
+        botId: String,
+        text: String,
+        language: String,
+        emotion: String
+    ) -> [String] {
+        let safeBot = Self.stripControlChars(botId)
+        let safeText = Self.stripControlChars(text)
+        let safeLang = Self.stripControlChars(language)
+        let safeEmotion = Self.stripControlChars(emotion)
+        return argumentTemplates.map { token in
+            Self.substitutePlaceholders(
+                in: token,
+                replacements: [
+                    "{bot}": safeBot,
+                    "{text}": safeText,
+                    "{lang}": safeLang,
+                    "{emotion}": safeEmotion
+                ]
+            )
+        }
+    }
+
+    private static func stripControlChars(_ raw: String) -> String {
+        String(raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F
+        })
+    }
+
+    private static func substitutePlaceholders(
+        in token: String,
+        replacements: [String: String]
+    ) -> String {
+        var result = ""
+        result.reserveCapacity(token.count)
+        var idx = token.startIndex
+        while idx < token.endIndex {
+            var matched = false
+            for (placeholder, value) in replacements {
+                if token[idx...].hasPrefix(placeholder) {
+                    result.append(value)
+                    idx = token.index(idx, offsetBy: placeholder.count)
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                result.append(token[idx])
+                idx = token.index(after: idx)
+            }
+        }
+        return result
+    }
+}
+
+public enum TTSCustomTarget: Equatable, Sendable {
+    case loopbackURL(URL)
+    case command(ValidatedTTSCommand)
+}
+
+/// Validates custom TTS URLs and command templates strictly without invoking a shell.
+public enum TTSCommandValidator {
+    public static let maxInputLength: Int = 1024
+    public static let maxArgumentCount: Int = 24
+    public static let defaultExecutableSearchDirs: [String] = [
+        "/usr/bin",
+        "/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin"
+    ]
+
+    public static let forbiddenExecutables: Set<String> = [
+        "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh", "ash",
+        "env", "sudo", "su", "osascript", "eval", "exec", "xargs",
+        "python", "python2", "python3", "perl", "ruby", "node", "deno", "bun",
+        "php", "lua", "awk", "sed", "curl", "wget", "nc", "ncat", "socat", "ssh", "open"
+    ]
+
+    private static let forbiddenMetacharacters: [Character] = [
+        "|", "&", ";", "<", ">", "`", "$", "(", ")"
+    ]
+
+    public static func classifyCustomInput(
+        _ raw: String,
+        allowNonLoopback: Bool = false
+    ) -> Result<TTSCustomTarget, TTSValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.empty) }
+        guard trimmed.count <= maxInputLength else { return .failure(.tooLong(max: maxInputLength)) }
+        if containsControlChars(trimmed) {
+            return .failure(.controlCharacters)
+        }
+
+        if looksLikeURL(trimmed) {
+            return validateURL(trimmed, allowNonLoopback: allowNonLoopback).map { .loopbackURL($0) }
+        }
+        return validateCommand(trimmed).map { .command($0) }
+    }
+
+    public static func validateURL(
+        _ raw: String,
+        allowNonLoopback: Bool = false
+    ) -> Result<URL, TTSValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.empty) }
+        guard trimmed.count <= maxInputLength else { return .failure(.tooLong(max: maxInputLength)) }
+        if containsControlChars(trimmed) {
+            return .failure(.controlCharacters)
+        }
+        if trimmed.contains("\\") || trimmed.unicodeScalars.contains(where: { $0.properties.isWhitespace }) {
+            return .failure(.nonLoopbackOrInvalidURL)
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return .failure(.nonLoopbackOrInvalidURL)
+        }
+        if components.user != nil || components.password != nil {
+            return .failure(.urlUserInfoForbidden)
+        }
+        if components.fragment != nil {
+            return .failure(.urlFragmentForbidden)
+        }
+        guard let validated = LoopbackURLValidator.validateTTSURL(trimmed, allowNonLoopback: allowNonLoopback) else {
+            return .failure(.nonLoopbackOrInvalidURL)
+        }
+        return .success(validated)
+    }
+
+    public static func validateCommand(_ raw: String) -> Result<ValidatedTTSCommand, TTSValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.empty) }
+        guard trimmed.count <= maxInputLength else { return .failure(.tooLong(max: maxInputLength)) }
+        if containsControlChars(trimmed) {
+            return .failure(.controlCharacters)
+        }
+
+        for char in forbiddenMetacharacters where trimmed.contains(char) {
+            return .failure(.shellMetacharacter(String(char)))
+        }
+
+        let tokens: [String]
+        switch tokenizeNoShell(trimmed) {
+        case .success(let parsed):
+            tokens = parsed
+        case .failure(let err):
+            return .failure(err)
+        }
+
+        guard let execToken = tokens.first, !execToken.isEmpty else {
+            return .failure(.empty)
+        }
+        let args = Array(tokens.dropFirst())
+        guard args.count <= maxArgumentCount else {
+            return .failure(.tooManyArguments(max: maxArgumentCount))
+        }
+
+        if execToken.contains("{") || execToken.contains("}") {
+            return .failure(.placeholderInExecutable)
+        }
+
+        let isAbsolute = execToken.hasPrefix("/")
+        let isTildePath = execToken.hasPrefix("~/")
+        if execToken.contains("/") && !isAbsolute && !isTildePath {
+            return .failure(.invalidExecutableToken)
+        }
+        if isAbsolute || isTildePath {
+            let parts = execToken.split(separator: "/")
+            if parts.contains("..") || parts.contains(".") {
+                return .failure(.invalidExecutableToken)
+            }
+        } else if execToken == "." || execToken == ".." || execToken.hasPrefix("~") {
+            return .failure(.invalidExecutableToken)
+        }
+
+        let execName = URL(fileURLWithPath: execToken).lastPathComponent.lowercased()
+        if execName.isEmpty || forbiddenExecutables.contains(execName) {
+            return .failure(.forbiddenExecutable(execName.isEmpty ? execToken : execName))
+        }
+
+        return .success(
+            ValidatedTTSCommand(
+                rawTemplate: trimmed,
+                sha256: StageConfig.commandFingerprint(trimmed),
+                executableToken: execToken,
+                argumentTemplates: args
+            )
+        )
+    }
+
+    /// Resolves a validated executable token directly without invoking `/usr/bin/env`.
+    public static func resolveExecutableURL(
+        for executableToken: String,
+        searchDirectories: [String] = defaultExecutableSearchDirs,
+        fileExistsAndExecutable: (String) -> Bool = TTSCommandValidator.isExecutableRegularFile
+    ) -> URL? {
+        guard !executableToken.isEmpty else { return nil }
+        if executableToken.hasPrefix("/") || executableToken.hasPrefix("~/") {
+            let expanded = (executableToken as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else { return nil }
+            let parts = expanded.split(separator: "/")
+            guard !parts.contains("..") else { return nil }
+            return fileExistsAndExecutable(expanded) ? URL(fileURLWithPath: expanded) : nil
+        }
+        guard !executableToken.contains("/") else { return nil }
+        for dir in searchDirectories {
+            let candidate = URL(fileURLWithPath: dir, isDirectory: true)
+                .appendingPathComponent(executableToken)
+                .path
+            if fileExistsAndExecutable(candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        return nil
+    }
+
+    public static func isExecutableRegularFile(_ path: String) -> Bool {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return access(path, X_OK) == 0
+    }
+
+    private static func looksLikeURL(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || lower.hasPrefix("http:") || lower.hasPrefix("https:")
+            || lower.hasPrefix("file:") || lower.hasPrefix("ftp:")
+            || lower.hasPrefix("javascript:") || lower.hasPrefix("data:") {
+            return true
+        }
+        return raw.contains("://")
+    }
+
+    private static func containsControlChars(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return v < 0x20 || v == 0x7F
+        }
+    }
+
+    private static func tokenizeNoShell(_ input: String) -> Result<[String], TTSValidationError> {
+        var tokens: [String] = []
+        var current = ""
+        var inToken = false
+        var quote: Character? = nil
+        var escaping = false
+
+        for ch in input {
+            if escaping {
+                current.append(ch)
+                inToken = true
+                escaping = false
+                continue
+            }
+
+            if let activeQuote = quote {
+                if ch == activeQuote {
+                    quote = nil
+                } else if activeQuote == "\"" && ch == "\\" {
+                    escaping = true
+                } else {
+                    current.append(ch)
+                }
+                continue
+            }
+
+            if ch == "\\" {
+                escaping = true
+                inToken = true
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+                inToken = true
+            } else if ch.isWhitespace {
+                if inToken {
+                    tokens.append(current)
+                    current = ""
+                    inToken = false
+                }
+            } else {
+                current.append(ch)
+                inToken = true
+            }
+        }
+
+        if escaping { return .failure(.danglingEscape) }
+        if quote != nil { return .failure(.unterminatedQuote) }
+        if inToken { tokens.append(current) }
+        return .success(tokens)
+    }
+}
+
+public enum TTSResponseSafety {
+    public static let maxStatusResponseBytes: Int = 256 * 1024
+
+    /// Ensures the final HTTP response URL did not drift away from the validated target host/scheme/port.
+    public static func isAllowedFinalURL(
+        _ responseURL: URL?,
+        expectedURL: URL,
+        allowNonLoopback: Bool
+    ) -> Bool {
+        guard let responseURL else { return true }
+        guard let scheme = responseURL.scheme?.lowercased(),
+              scheme == expectedURL.scheme?.lowercased(),
+              let host = responseURL.host?.lowercased(),
+              host == expectedURL.host?.lowercased(),
+              responseURL.port == expectedURL.port else {
+            return false
+        }
+        return LoopbackURLValidator.validateTTSURL(responseURL.absoluteString, allowNonLoopback: allowNonLoopback) != nil
+    }
+}
+
+// MARK: - Local TTS Command Trust Receipt (Never Trusts config.json Self-Reported Hashes Alone)
+
+/// Separate local receipt binding an explicitly user-confirmed TTS command SHA-256
+/// to the exact `config.json` file revision displayed during confirmation.
+public struct TTSCommandTrustRecord: Codable, Equatable, Sendable {
+    public let commandSHA256: String
+    public let configFileSHA256: String
+    public let configFileInode: UInt64
+    public let configFileDevice: UInt64
+    public let configFileSize: Int64
+    public let confirmedAtMs: Int64
+
+    public init(
+        commandSHA256: String,
+        configFileSHA256: String,
+        configFileInode: UInt64,
+        configFileDevice: UInt64,
+        configFileSize: Int64,
+        confirmedAtMs: Int64
+    ) {
+        self.commandSHA256 = commandSHA256.lowercased()
+        self.configFileSHA256 = configFileSHA256.lowercased()
+        self.configFileInode = configFileInode
+        self.configFileDevice = configFileDevice
+        self.configFileSize = configFileSize
+        self.confirmedAtMs = confirmedAtMs
+    }
+
+    public init(commandSHA256: String, configRevision: FileRevision, confirmedAtMs: Int64) {
+        self.init(
+            commandSHA256: commandSHA256,
+            configFileSHA256: configRevision.sha256,
+            configFileInode: configRevision.inode,
+            configFileDevice: configRevision.device,
+            configFileSize: configRevision.size,
+            confirmedAtMs: confirmedAtMs
+        )
+    }
+
+    /// Returns `true` strictly when the command template passes validation AND both the command digest
+    /// and live `config.json` revision match the locally stored confirmation receipt.
+    public func matches(command: String, configRevision: FileRevision?) -> Bool {
+        guard let configRevision,
+              case .success(let validated) = TTSCommandValidator.validateCommand(command) else {
+            return false
+        }
+        return AuthTokenManager.constantTimeEqual(commandSHA256, validated.sha256.lowercased())
+            && AuthTokenManager.constantTimeEqual(configFileSHA256, configRevision.sha256.lowercased())
+            && configFileInode == configRevision.inode
+            && configFileDevice == configRevision.device
+            && configFileSize == configRevision.size
+    }
+}
+
+public protocol TTSCommandTrustStoring: AnyObject, Sendable {
+    func loadRecord() -> TTSCommandTrustRecord?
+    func saveRecord(_ record: TTSCommandTrustRecord) throws
+    func clearRecord() throws
+}
+
+public extension TTSCommandTrustStoring {
+    func isTrusted(command: String?, configRevision: FileRevision?) -> Bool {
+        guard let command, !command.isEmpty, let record = loadRecord() else {
+            return false
+        }
+        return record.matches(command: command, configRevision: configRevision)
+    }
+
+    /// Rebinds the receipt revision strictly after an in-process app write that kept `command` unchanged.
+    func rebindRevisionIfCommandUnchanged(
+        previousRevision: FileRevision?,
+        newRevision: FileRevision,
+        command: String?,
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    ) {
+        guard let command,
+              let record = loadRecord(),
+              record.matches(command: command, configRevision: previousRevision) else {
+            return
+        }
+        let rebound = TTSCommandTrustRecord(
+            commandSHA256: record.commandSHA256,
+            configRevision: newRevision,
+            confirmedAtMs: record.confirmedAtMs > 0 ? record.confirmedAtMs : nowMs
+        )
+        try? saveRecord(rebound)
+    }
+}
+
+public final class InMemoryTTSCommandTrustStore: TTSCommandTrustStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var record: TTSCommandTrustRecord?
+
+    public init(initialRecord: TTSCommandTrustRecord? = nil) {
+        self.record = initialRecord
+    }
+
+    public func loadRecord() -> TTSCommandTrustRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return record
+    }
+
+    public func saveRecord(_ record: TTSCommandTrustRecord) throws {
+        lock.lock()
+        self.record = record
+        lock.unlock()
+    }
+
+    public func clearRecord() throws {
+        lock.lock()
+        self.record = nil
+        lock.unlock()
+    }
+}
+
+/// Private `0600` receipt store isolated from `config.json` (rejects symlinks, hardlinks, and writable perms).
+public final class LocalTTSCommandTrustStore: TTSCommandTrustStoring, @unchecked Sendable {
+    public static let relativeStatePath = ".local/share/orca-pet-stage/state/tts-command-trust.json"
+    private static let maxBytes: Int = 16 * 1024
+
+    public let fileURL: URL
+    private let expectedUID: uid_t
+
+    public static var defaultFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(relativeStatePath)
+    }
+
+    public init(fileURL: URL = LocalTTSCommandTrustStore.defaultFileURL, expectedUID: uid_t = getuid()) {
+        self.fileURL = fileURL
+        self.expectedUID = expectedUID
+    }
+
+    public func loadRecord() -> TTSCommandTrustRecord? {
+        let dirURL = fileURL.deletingLastPathComponent()
+        guard let dirFD = try? SecureConfigFileIO.openSecureParentDirectory(
+            dirURL,
+            createIfMissing: false,
+            hardenTo0700: false,
+            expectedUID: expectedUID
+        ) else {
+            return nil
+        }
+        defer { close(dirFD) }
+
+        guard let outcome = try? SecureConfigFileIO.readSecureFile(
+            dirFD: dirFD,
+            fileName: fileURL.lastPathComponent,
+            displayPath: fileURL.path,
+            maxBytes: Self.maxBytes,
+            hardenModeTo0600: false,
+            expectedUID: expectedUID
+        ) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(TTSCommandTrustRecord.self, from: outcome.data)
+    }
+
+    public func saveRecord(_ record: TTSCommandTrustRecord) throws {
+        let data = try JSONEncoder().encode(record)
+        let dirURL = fileURL.deletingLastPathComponent()
+        guard let dirFD = try SecureConfigFileIO.openSecureParentDirectory(
+            dirURL,
+            createIfMissing: true,
+            hardenTo0700: true,
+            expectedUID: expectedUID
+        ) else {
+            throw ConfigStoreError.ioFailure(operation: "open_trust_dir", errnoCode: ENOENT)
+        }
+        defer { close(dirFD) }
+
+        try SecureConfigFileIO.withDirectoryLock(dirFD: dirFD) {
+            _ = try SecureConfigFileIO.atomicWritePrivateFile(
+                dirFD: dirFD,
+                fileName: fileURL.lastPathComponent,
+                displayPath: fileURL.path,
+                data: data,
+                expectedUID: expectedUID
+            )
+        }
+    }
+
+    public func clearRecord() throws {
+        let dirURL = fileURL.deletingLastPathComponent()
+        guard let dirFD = try SecureConfigFileIO.openSecureParentDirectory(
+            dirURL,
+            createIfMissing: false,
+            hardenTo0700: false,
+            expectedUID: expectedUID
+        ) else {
+            return
+        }
+        defer { close(dirFD) }
+
+        try SecureConfigFileIO.withDirectoryLock(dirFD: dirFD) {
+            let fileName = fileURL.lastPathComponent
+            var st = stat()
+            let exists = fileName.withCString { cName in
+                fstatat(dirFD, cName, &st, AT_SYMLINK_NOFOLLOW) == 0
+            }
+            guard exists else { return }
+            try SecureConfigFileIO.validateExistingTargetForReplace(
+                dirFD: dirFD,
+                fileName: fileName,
+                displayPath: fileURL.path,
+                expectedUID: expectedUID
+            )
+            let rc = fileName.withCString { cName in unlinkat(dirFD, cName, 0) }
+            if rc != 0 && errno != ENOENT {
+                throw ConfigStoreError.ioFailure(operation: "unlink_trust_record", errnoCode: errno)
+            }
+            _ = fsync(dirFD)
+        }
+    }
+}
+
+// MARK: - Pure Alert Sound Gate (Dedupe, Throttle & Single-Channel Mutual Exclusion)
+
+public enum AlertCueKind: String, Equatable, Sendable {
+    case asking
+    case done
+}
+
+/// Pure gating state machine shared by `AlertSoundPlayer` and offline unit tests.
+public final class AlertSoundGate: @unchecked Sendable {
+    public let throttleIntervalSec: TimeInterval
+    public let maxDedupeEntries: Int
+
+    private var lastPlayedAt: [AlertCueKind: Date] = [:]
+    private var seenDedupeKeys: Set<String> = []
+    private var dedupeQueue: [String] = []
+    public private(set) var activeCue: AlertCueKind?
+
+    public init(throttleIntervalSec: TimeInterval = 1.0, maxDedupeEntries: Int = 128) {
+        self.throttleIntervalSec = max(0.0, throttleIntervalSec)
+        self.maxDedupeEntries = max(1, maxDedupeEntries)
+    }
+
+    /// Checks dedupe, throttle, and single-channel mutual exclusion without mutating state yet.
+    public func canPlay(cue: AlertCueKind, dedupeKey: String, now: Date) -> Bool {
+        if !dedupeKey.isEmpty && seenDedupeKeys.contains(dedupeKey) {
+            return false
+        }
+        if let last = lastPlayedAt[cue] {
+            let elapsed = now.timeIntervalSince(last)
+            if elapsed >= 0.0 && elapsed < throttleIntervalSec {
+                return false
+            }
+        }
+        // Active `.asking` cue must never be cut off by `.done`.
+        if activeCue == .asking && cue == .done {
+            return false
+        }
+        return true
+    }
+
+    /// Records that playback actually started for `cue`.
+    public func recordStarted(cue: AlertCueKind, dedupeKey: String, now: Date) {
+        activeCue = cue
+        lastPlayedAt[cue] = now
+        guard !dedupeKey.isEmpty, !seenDedupeKeys.contains(dedupeKey) else { return }
+        if dedupeQueue.count >= maxDedupeEntries {
+            let evicted = dedupeQueue.removeFirst()
+            seenDedupeKeys.remove(evicted)
+        }
+        dedupeQueue.append(dedupeKey)
+        seenDedupeKeys.insert(dedupeKey)
+    }
+
+    public func markStopped() {
+        activeCue = nil
+    }
+
+    public func reset() {
+        activeCue = nil
+        lastPlayedAt.removeAll()
+        seenDedupeKeys.removeAll()
+        dedupeQueue.removeAll()
     }
 }

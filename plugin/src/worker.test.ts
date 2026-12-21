@@ -1,7 +1,7 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, beforeEach, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import {
   classifyPromptActivity,
@@ -18,56 +18,178 @@ import {
   InteractionDeduper,
   sanitizeInteractionSummary
 } from './handoff-detector'
-import type { AppearanceScope } from './protocol'
+import type { ConnectionState, StageRuntimeState } from './protocol'
 
 interface RecordedCall {
   path: string
   method: string
   headers: Record<string, string>
+  rawBody: string | undefined
   body: Record<string, unknown> | null
+  redirect: RequestRedirect | undefined
 }
 
+const V2_ALLOWED_KEYS = new Set([
+  'v',
+  'type',
+  'source',
+  'harness',
+  'event_id',
+  'occurred_at_ms',
+  'state',
+  'session_id',
+  'turn_id',
+  'seq',
+  'activity',
+  'cwd_basename',
+  'host_bundle',
+  'host_pid',
+  'host_started_at',
+  'connection_id',
+  'call_id',
+  'parent_session_id',
+  'bot',
+  'display_name',
+  'outcome',
+  'tool_count',
+  'big_task'
+])
+
+const FORBIDDEN_SENSITIVE_AND_CONFIG_KEYS = new Set([
+  'prompt',
+  'message',
+  'last_assistant_message',
+  'last-assistant-message',
+  'lastassistantmessage',
+  'transcript',
+  'tool',
+  'tool_name',
+  'tool_input',
+  'toolinput',
+  'tool_output',
+  'tooloutput',
+  'args',
+  'arguments',
+  'stdout',
+  'stderr',
+  'cwd',
+  'full_path',
+  'fullpath',
+  'env',
+  'command',
+  'token',
+  'authorization',
+  'api_key',
+  'apikey',
+  'secret',
+  'workspace_id',
+  'async_ask_ts',
+  'trusted',
+  'verified',
+  'authenticated',
+  'hook_written_at_ms'
+])
+
 const originalFetch = globalThis.fetch
+const originalHome = process.env.HOME
+const originalStageUrl = process.env.ORCA_PET_STAGE_URL
+const originalStagePort = process.env.ORCA_PET_STAGE_PORT
+const originalTokenPath = process.env.ORCA_PET_STAGE_TOKEN_PATH
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+beforeEach(() => {
+  const isolatedHome = makeTempDir('orca-pet-test-home-')
+  process.env.HOME = isolatedHome
+  delete process.env.ORCA_PET_STAGE_TOKEN_PATH
+  delete process.env.ORCA_PET_STAGE_URL
+  delete process.env.ORCA_PET_STAGE_PORT
+  main.resetAuthTokenCacheForTesting()
+})
 
 afterEach(() => {
   globalThis.fetch = originalFetch
   main.setClockForTesting(null)
   main.resetAuthTokenCacheForTesting()
-  delete process.env.ORCA_PET_STAGE_TOKEN_PATH
+  if (originalHome === undefined) delete process.env.HOME
+  else process.env.HOME = originalHome
+  if (originalStageUrl === undefined) delete process.env.ORCA_PET_STAGE_URL
+  else process.env.ORCA_PET_STAGE_URL = originalStageUrl
+  if (originalStagePort === undefined) delete process.env.ORCA_PET_STAGE_PORT
+  else process.env.ORCA_PET_STAGE_PORT = originalStagePort
+  if (originalTokenPath === undefined) delete process.env.ORCA_PET_STAGE_TOKEN_PATH
+  else process.env.ORCA_PET_STAGE_TOKEN_PATH = originalTokenPath
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }
 })
 
+function assertStrictV2Event(body: Record<string, unknown>): void {
+  assert.equal(body.v, 2)
+  assert.equal(body.type, 'agent.status')
+  assert.equal(body.source, 'orca')
+  assert.equal(body.harness, 'orca')
+  assert.equal(typeof body.event_id, 'string')
+  assert.ok((body.event_id as string).length > 0 && (body.event_id as string).length <= 128)
+  assert.equal(typeof body.occurred_at_ms, 'number')
+  assert.ok(Number.isInteger(body.occurred_at_ms) && (body.occurred_at_ms as number) > 0)
+  for (const key of Object.keys(body)) {
+    assert.ok(V2_ALLOWED_KEYS.has(key), `unexpected v2 key: ${key}`)
+    assert.equal(FORBIDDEN_SENSITIVE_AND_CONFIG_KEYS.has(key.toLowerCase()), false, `forbidden key: ${key}`)
+  }
+  if ('host_bundle' in body) {
+    assert.equal(body.host_bundle, 'com.stablyai.orca')
+  }
+  if ('session_id' in body) {
+    const sid = body.session_id as string
+    assert.equal(/[/\\\s]/.test(sid), false, `invalid session_id: ${sid}`)
+  }
+  if ('parent_session_id' in body) {
+    assert.notEqual(body.parent_session_id, body.session_id)
+  }
+}
+
+interface MockStageController {
+  calls: RecordedCall[]
+  setOrcaConnection: (state: ConnectionState, connectionId?: string | null) => void
+  setRuntimeState: (runtimeState: StageRuntimeState) => void
+  setCounts: (connected: number, active: number, asking?: boolean) => void
+  setStateOverride: (fn: (() => Response) | null) => void
+  setOpenSettingsOverride: (fn: (() => Response) | null) => void
+}
+
 function installStageFetchMock(initial?: {
-  appearanceScope?: AppearanceScope
-  engagedWindowSec?: number
-  maxConcurrentPets?: number
-  ttsPlaying?: boolean
-  ttsBot?: string | null
-  initialActiveBots?: Array<Record<string, unknown>>
+  runtimeState?: StageRuntimeState
+  language?: 'en' | 'zh'
+  connectedHarnessCount?: number
+  totalActiveSessions?: number
+  hasAnyAsking?: boolean
+  orcaSplitNamedBots?: boolean
+  orcaConnectionState?: ConnectionState
+  orcaConnectionId?: string | null
+  useSlimConnectionShape?: boolean
   requiredToken?: string | null
-  snakeCaseConfig?: boolean
   hangEventPosts?: boolean
-}): RecordedCall[] {
+  onPostEvent?: (call: RecordedCall) => Response | Promise<Response> | null
+}): MockStageController {
   const calls: RecordedCall[] = []
-  let enabled = true
-  let dutyBot: string | null = null
-  let trackAllWorkspaces = false
-  let showDiscoveredBots = false
-  let appearanceScope: AppearanceScope = initial?.appearanceScope ?? 'all'
-  let dockEdge: 'auto' | 'bottom-left' | 'bottom-right' | 'above-composer' = 'auto'
-  let ttsSpeakEnabled = true
-  let engagedWindowSec = initial?.engagedWindowSec ?? 600
-  let maxConcurrentPets = initial?.maxConcurrentPets ?? 3
-  let edgePeekEnabled = true
-  let hideInFullscreen = true
-  let optionPassthroughEnabled = true
-  let askingSoundEnabled = true
-  let doneSoundEnabled = false
-  let interactionEffectsEnabled = true
-  const ttsPlaying = initial?.ttsPlaying ?? false
-  const ttsBot = initial?.ttsBot ?? null
-  const botPets: Record<string, string> = {}
-  let hiddenBots: string[] = ['nova']
-  let activeBots: Array<Record<string, unknown>> = initial?.initialActiveBots ? [...initial.initialActiveBots] : []
+  let runtimeState: StageRuntimeState = initial?.runtimeState ?? 'running'
+  const language: 'en' | 'zh' = initial?.language ?? 'en'
+  let connectedHarnessCount = initial?.connectedHarnessCount ?? 2
+  let totalActiveSessions = initial?.totalActiveSessions ?? 1
+  let hasAnyAsking = initial?.hasAnyAsking ?? false
+  let orcaSplitNamedBots = initial?.orcaSplitNamedBots ?? true
+  let orcaConnectionState: ConnectionState = initial?.orcaConnectionState ?? 'connected'
+  let orcaConnectionId: string | null = initial?.orcaConnectionId ?? null
+  let stateOverride: (() => Response) | null = null
+  let openSettingsOverride: (() => Response) | null = null
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -77,224 +199,178 @@ function installStageFetchMock(initial?: {
     for (const [k, v] of Object.entries(rawHeaders)) {
       headers[k.toLowerCase()] = v
     }
-    const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null
+    const rawBody = typeof init?.body === 'string' ? init.body : undefined
+    const body = rawBody !== undefined ? (JSON.parse(rawBody) as Record<string, unknown>) : null
     const path = new URL(url).pathname
-    calls.push({ path, method, headers, body })
+    const recorded: RecordedCall = { path, method, headers, rawBody, body, redirect: init?.redirect }
+    calls.push(recorded)
 
-    if (initial?.hangEventPosts && (path === '/event' || path === '/interaction')) {
-      return new Promise<Response>(() => {
-        // Intentionally never resolves to assert hook handlers never block on network I/O.
+    if (initial?.requiredToken && headers.authorization !== `Bearer ${initial.requiredToken}`) {
+      return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' }
       })
     }
 
-    if (initial?.requiredToken && method === 'POST') {
-      if (headers.authorization !== `Bearer ${initial.requiredToken}`) {
-        return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
-          status: 401,
-          headers: { 'Content-Type': 'application/json' }
-        })
-      }
-    }
-
-    let payload: unknown = { ok: true }
     if (path === '/state') {
-      payload = {
-        ok: true,
-        visible: enabled && activeBots.length > 0,
-        visibility_reason: enabled ? (activeBots.length > 0 ? 'ok' : 'stage_idle') : 'disabled',
-        discovered_pets_count: 2,
-        using_procedural_fallback: false,
-        active_count: activeBots.length,
-        hidden_bots: hiddenBots,
-        tts_configured: ttsPlaying,
-        tts_online: ttsPlaying,
-        tts_speak_configured: false,
-        tts_playing: ttsPlaying,
-        tts_current: ttsPlaying && ttsBot ? { bot: ttsBot, is_playing: true } : null,
-        focused_bot: 'atlas',
-        appearance_scope: appearanceScope,
-        dock_edge: dockEdge,
-        resolved_dock_mode: 'bottom-right',
-        engaged_window_sec: engagedWindowSec,
-        max_concurrent_pets: maxConcurrentPets,
-        fullscreen_hidden: false,
-        option_passthrough: true,
-        active_interactions: [
-          {
-            id: 'ix-1',
-            from_bot: 'atlas',
-            to_bot: 'nova',
-            kind: 'handoff',
-            summary: 'Check build',
-            started_at: 1730000000,
-            expires_at: 1730000007
+      if (stateOverride) return stateOverride()
+      const conn = {
+        state: orcaConnectionState,
+        connection_id: orcaConnectionId,
+        hook_written_at_ms: orcaConnectionId ? 100_000 : null,
+        last_handshake_at_ms: orcaConnectionState === 'connected' ? 100_500 : null,
+        last_event_at_ms: orcaConnectionState === 'connected' ? 101_000 : null
+      }
+      const payload = initial?.useSlimConnectionShape
+        ? {
+            ok: true,
+            schema_version: 2,
+            runtime_state: runtimeState,
+            language,
+            connected_harness_count: connectedHarnessCount,
+            total_active_sessions: totalActiveSessions,
+            has_any_asking: hasAnyAsking,
+            orca_split_named_bots: orcaSplitNamedBots,
+            orca_connection: conn
           }
-        ],
-        config: initial?.snakeCaseConfig
-          ? {
-              enabled,
-              duty_bot: dutyBot,
-              sprite_scale: 1.0,
-              bubble_duration_sec: 7.0,
-              language: 'en',
-              track_all_workspaces: trackAllWorkspaces,
-              show_discovered_bots: showDiscoveredBots,
-              appearance_scope: appearanceScope,
-              dock_edge: dockEdge,
-              tts_speak_enabled: ttsSpeakEnabled,
-              engaged_window_sec: engagedWindowSec,
-              max_concurrent_pets: maxConcurrentPets,
-              edge_peek_enabled: edgePeekEnabled,
-              hide_in_fullscreen: hideInFullscreen,
-              option_passthrough_enabled: optionPassthroughEnabled,
-              asking_sound_enabled: askingSoundEnabled,
-              done_sound_enabled: doneSoundEnabled,
-              interaction_effects_enabled: interactionEffectsEnabled,
-              botPets
+        : {
+            schema_version: 2,
+            generated_at_ms: 1766179010123,
+            runtime_state: runtimeState,
+            visible: true,
+            visibility_reason: 'ok',
+            language,
+            has_any_asking: hasAnyAsking,
+            total_active_sessions: totalActiveSessions,
+            total_badge_count: totalActiveSessions,
+            connected_harness_count: connectedHarnessCount,
+            orca_split_named_bots: orcaSplitNamedBots,
+            first_run_onboarding_needed: connectedHarnessCount === 0,
+            harnesses: [
+              {
+                harness: 'orca',
+                connection: conn,
+                sessions: [{ cwd_basename: 'should-never-leak' }]
+              }
+            ],
+            diagnostics: {
+              port: 19882,
+              token_health: 'ok',
+              config_path_display: '~/should-never-leak/config.json'
             }
-          : {
-              enabled,
-              dutyBot,
-              spriteScale: 1.0,
-              bubbleDurationSec: 7.0,
-              language: 'en',
-              trackAllWorkspaces,
-              showDiscoveredBots,
-              appearanceScope,
-              dockEdge,
-              ttsSpeakEnabled,
-              engagedWindowSec,
-              maxConcurrentPets,
-              edgePeekEnabled,
-              hideInFullscreen,
-              optionPassthroughEnabled,
-              askingSoundEnabled,
-              doneSoundEnabled,
-              interactionEffectsEnabled,
-              botPets
-            },
-        discovered_bots: [
-          {
-            id: 'atlas',
-            displayName: 'Atlas',
-            accentColor: '#6C9BD2',
-            explicitPetId: botPets.atlas ?? null,
-            assignedPetId: botPets.atlas ?? 'fox-pixel',
-            assignedPetName: 'Pixel Fox',
-            isProcedural: false,
-            hidden: hiddenBots.includes('atlas'),
-            anchored: false
-          },
-          {
-            id: 'nova',
-            displayName: 'Nova',
-            accentColor: '#D99B52',
-            explicitPetId: botPets.nova ?? null,
-            assignedPetId: botPets.nova ?? 'owl-coder',
-            assignedPetName: 'Owl Coder',
-            isProcedural: false,
-            hidden: hiddenBots.includes('nova'),
-            anchored: false
           }
-        ],
-        discovered_pets: [
-          { id: 'fox-pixel', displayName: 'Pixel Fox', directoryName: 'fox-pixel.codex-pet' },
-          { id: 'owl-coder', displayName: 'Owl Coder', directoryName: 'owl-coder.codex-pet' }
-        ],
-        active_bots: activeBots
-      }
-    } else if (path === '/config') {
-      if (typeof body?.enabled === 'boolean') enabled = body.enabled
-      if ('dutyBot' in (body ?? {})) dutyBot = (body?.dutyBot as string | null) ?? null
-      if (typeof body?.trackAllWorkspaces === 'boolean') trackAllWorkspaces = body.trackAllWorkspaces
-      if (typeof body?.showDiscoveredBots === 'boolean') showDiscoveredBots = body.showDiscoveredBots
-      if (typeof body?.appearanceScope === 'string') {
-        appearanceScope = main.normalizeAppearanceScope(body.appearanceScope)
-      }
-      if (typeof body?.dockEdge === 'string') {
-        dockEdge = main.normalizeDockEdge(body.dockEdge)
-      }
-      if (typeof body?.ttsSpeakEnabled === 'boolean') ttsSpeakEnabled = body.ttsSpeakEnabled
-      if (typeof body?.engagedWindowSec === 'number') engagedWindowSec = body.engagedWindowSec
-      if (typeof body?.maxConcurrentPets === 'number') maxConcurrentPets = body.maxConcurrentPets
-      if (typeof body?.edgePeekEnabled === 'boolean') edgePeekEnabled = body.edgePeekEnabled
-      if (typeof body?.edge_peek_enabled === 'boolean') edgePeekEnabled = body.edge_peek_enabled
-      if (typeof body?.hideInFullscreen === 'boolean') hideInFullscreen = body.hideInFullscreen
-      if (typeof body?.hide_in_fullscreen === 'boolean') hideInFullscreen = body.hide_in_fullscreen
-      if (typeof body?.optionPassthroughEnabled === 'boolean') {
-        optionPassthroughEnabled = body.optionPassthroughEnabled
-      }
-      if (typeof body?.option_passthrough_enabled === 'boolean') {
-        optionPassthroughEnabled = body.option_passthrough_enabled
-      }
-      if (typeof body?.askingSoundEnabled === 'boolean') askingSoundEnabled = body.askingSoundEnabled
-      if (typeof body?.asking_sound_enabled === 'boolean') askingSoundEnabled = body.asking_sound_enabled
-      if (typeof body?.doneSoundEnabled === 'boolean') doneSoundEnabled = body.doneSoundEnabled
-      if (typeof body?.done_sound_enabled === 'boolean') doneSoundEnabled = body.done_sound_enabled
-      if (typeof body?.interactionEffectsEnabled === 'boolean') {
-        interactionEffectsEnabled = body.interactionEffectsEnabled
-      }
-      if (typeof body?.interaction_effects_enabled === 'boolean') {
-        interactionEffectsEnabled = body.interaction_effects_enabled
-      }
-      if (body?.botPets && typeof body.botPets === 'object') {
-        for (const [k, v] of Object.entries(body.botPets as Record<string, string | null>)) {
-          if (v) botPets[k] = v
-          else delete botPets[k]
-        }
-      }
-      payload = { ok: true }
-    } else if (path === '/reset-positions') {
-      activeBots = [
-        { bot: 'atlas', displayName: 'Atlas', phase: 'roaming', animation: 'idle', anchored: false }
-      ]
-      payload = { ok: true, active_count: 1, hidden_bots: hiddenBots }
-    } else if (path === '/pet/action') {
-      if (body?.action === 'show' && typeof body?.bot === 'string') {
-        hiddenBots = hiddenBots.filter((b) => b !== body.bot)
-      } else if (body?.action === 'show-all') {
-        hiddenBots = []
-      }
-      payload = { ok: true, hidden_bots: hiddenBots }
-    } else if (path === '/simulate') {
-      if (body?.action === 'demo') {
-        activeBots = [
-          { bot: 'atlas', displayName: 'Atlas', phase: 'working', animation: 'running', anchored: false, simulated: true },
-          {
-            bot: 'nova',
-            displayName: 'Nova',
-            phase: 'reviewing',
-            animation: 'review',
-            anchored: false,
-            simulated: true,
-            bubble_from_tts: true,
-            bubble_text: 'Build finished and tests are green.'
-          }
-        ]
-      } else if (body?.action === 'clear-bubbles') {
-        activeBots = activeBots.map((b) => ({ ...b, bubble_text: null, bubble_kind: null, bubble_from_tts: false }))
-      } else if (body?.action === 'clear') {
-        activeBots = []
-      }
-      payload = { ok: true }
-    } else if (path === '/event' || path === '/reload' || path === '/interaction') {
-      payload = { ok: true, interaction_id: 'ix-mock' }
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
     }
 
-    return new Response(JSON.stringify(payload), {
+    if (path === '/ui/open-settings' && method === 'POST') {
+      if (openSettingsOverride) return openSettingsOverride()
+      return new Response(null, { status: 204 })
+    }
+
+    if (path === '/orca/presentation' && method === 'POST') {
+      if (typeof body?.orca_split_named_bots === 'boolean') {
+        orcaSplitNamedBots = body.orca_split_named_bots
+      }
+      return new Response(JSON.stringify({ ok: true, orca_split_named_bots: orcaSplitNamedBots }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    }
+
+    if ((path === '/event' || path === '/interaction') && initial?.hangEventPosts) {
+      return new Promise<Response>(() => {
+        // Intentionally never resolves to prove non-blocking delivery and timeout handling.
+      })
+    }
+
+    if (path === '/event' && initial?.onPostEvent) {
+      const custom = initial.onPostEvent(recorded)
+      if (custom) return custom
+    }
+
+    return new Response(JSON.stringify({ ok: true }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' }
     })
   }) as typeof fetch
 
-  return calls
+  return {
+    calls,
+    setOrcaConnection(state, connectionId = null) {
+      orcaConnectionState = state
+      orcaConnectionId = connectionId
+    },
+    setRuntimeState(next) {
+      runtimeState = next
+    },
+    setCounts(connected, active, asking = false) {
+      connectedHarnessCount = connected
+      totalActiveSessions = active
+      hasAnyAsking = asking
+    },
+    setStateOverride(fn) {
+      stateOverride = fn
+    },
+    setOpenSettingsOverride(fn) {
+      openSettingsOverride = fn
+    }
+  }
 }
 
-test('dynamically detects bots, syncs toggle & resetPositions, and handles botPets RPC', async () => {
-  let fakeNow = 100_000
+async function flushAsyncWork(ms = 20): Promise<void> {
+  await Promise.resolve()
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+test('manifest enforces minimal read-only permissions, four pass hooks, no old commands, and no auto-approval', () => {
+  const manifestPath = new URL('../orca-plugin.json', import.meta.url)
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    version: string
+    capabilities: Array<{ kind: string }>
+    contributes: {
+      hooks: Array<{ event: string; onError: string }>
+      commands: Array<{ id: string }>
+      statusBarItems: Array<{ id: string; command: string }>
+      panels: Array<{ id: string }>
+    }
+    autoApprove?: unknown
+  }
+
+  assert.equal(manifest.version, '0.5.0')
+  assert.deepEqual(
+    manifest.capabilities.map((c) => c.kind),
+    ['workspace:read', 'agent:read']
+  )
+  assert.deepEqual(manifest.contributes.hooks, [
+    { event: 'agent.tool.before', onError: 'pass' },
+    { event: 'agent.tool.after', onError: 'pass' },
+    { event: 'agent.prompt.before', onError: 'pass' },
+    { event: 'terminal.send', onError: 'pass' }
+  ])
+  assert.deepEqual(
+    manifest.contributes.commands.map((c) => c.id),
+    ['orca-pet-stage.openSettings']
+  )
+  assert.deepEqual(
+    manifest.contributes.statusBarItems.map((s) => ({ id: s.id, command: s.command })),
+    [{ id: 'pet-stage-status', command: 'orca-pet-stage.openSettings' }]
+  )
+  assert.equal(manifest.contributes.panels.length, 1)
+  assert.equal('autoApprove' in manifest, false)
+})
+
+test('forwards full v2 session lifecycle without aggregation, preserves asking/parent/call_id, and never hits legacy write routes', async () => {
+  let fakeNow = 200_000
   main.setClockForTesting(() => fakeNow)
 
-  const calls = installStageFetchMock()
+  const stage = installStageFetchMock({
+    orcaConnectionState: 'pending_handshake',
+    orcaConnectionId: 'conn-orca-1'
+  })
+
   const host = mockHost({
     results: {
       'workspace.list': {
@@ -302,24 +378,24 @@ test('dynamically detects bots, syncs toggle & resetPositions, and handles botPe
           {
             id: 'ws-atlas',
             kind: 'folder',
-            name: 'Atlas Lead',
-            path: '/home/dev/.orca/bots/atlas',
+            name: 'Atlas',
+            path: '/virtual/.orca/bots/atlas',
             branch: null,
             hostId: 'local'
           },
           {
-            id: 'ws-nova',
+            id: 'ws-beta',
             kind: 'folder',
-            name: 'Nova',
-            path: '/home/dev/.orca/bots/nova',
+            name: 'Beta',
+            path: '/virtual/.orca/bots/beta',
             branch: null,
             hostId: 'local'
           },
           {
             id: 'ws-repo',
             kind: 'worktree',
-            name: 'my-web-app',
-            path: '/home/dev/projects/my-web-app',
+            name: 'sample-repo',
+            path: '/virtual/projects/sample-repo',
             branch: 'main',
             hostId: 'local'
           }
@@ -329,1113 +405,15 @@ test('dynamically detects bots, syncs toggle & resetPositions, and handles botPe
       'workspace.readContext': {
         workspaceId: 'ws-atlas',
         branch: '',
-        displayName: 'Atlas Lead',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-  // Advance past the 3s startup grace period for steady-state lifecycle assertions
-  fakeNow += 4000
-
-  // Non-bot workspace is ignored when trackAllWorkspaces is false
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-repo',
-    workspaceListId: 'ws-repo',
-    paneKey: 'pane-repo',
-    sessionId: 'sess-repo',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'my-web-app').length, 0)
-
-  // Parallel sessions aggregation on focused bot
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-a',
-    sessionId: 'sess-a',
-    state: 'working',
-    receivedAt: fakeNow + 10
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-b',
-    sessionId: 'sess-b',
-    state: 'working',
-    receivedAt: fakeNow + 20
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-a',
-    sessionId: 'sess-a',
-    state: 'done',
-    receivedAt: fakeNow + 30
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)?.body?.state, 'working')
-
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-b',
-    sessionId: 'sess-b',
-    state: 'done',
-    receivedAt: fakeNow + 40
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)?.body?.state, 'done')
-
-  // Toggle hide & show (syncs with right-click Close)
-  assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pets hidden')
-  assert.equal(await worker.command('orca-pet-stage.toggle'), 'Pets shown')
-
-  // Reset positions resets custom anchors without silently unhiding hidden bots; unhideBot restores individually
-  const resetRes = await worker.request('stage.resetPositions')
-  assert.equal(resetRes.ok, true)
-  assert.deepEqual(resetRes.snapshot.hiddenBots, ['nova'])
-
-  const unhideRes = await worker.request('stage.unhideBot', { botId: 'nova' })
-  assert.equal(unhideRes.ok, true)
-  assert.deepEqual(unhideRes.snapshot.hiddenBots, [])
-
-  // Demo, dockEdge, clickVoice, botPet assignment, trackAllWorkspaces, and clear bubbles
-  const demoRes = await worker.request('stage.demo')
-  assert.equal(demoRes.ok, true)
-  assert.equal(demoRes.snapshot.activeCount, 2)
-
-  const dockRes = await worker.request('stage.setDockEdge', { dockEdge: 'bottom-left' })
-  assert.equal(dockRes.ok, true)
-  assert.equal(dockRes.snapshot.dockEdge, 'bottom-left')
-
-  const voiceRes = await worker.request('stage.setClickVoice', { ttsSpeakEnabled: false })
-  assert.equal(voiceRes.ok, true)
-  assert.equal(voiceRes.snapshot.ttsSpeakEnabled, false)
-
-  const petRes = await worker.request('stage.setBotPet', { botId: 'atlas', petId: 'owl-coder' })
-  assert.equal(petRes.ok, true)
-  assert.equal(petRes.snapshot.discoveredBots.find((b) => b.id === 'atlas')?.explicitPetId, 'owl-coder')
-
-  const scopeEngagedRes = await worker.request('stage.setAppearanceScope', { appearanceScope: 'engaged' })
-  assert.equal(scopeEngagedRes.ok, true)
-  assert.equal(scopeEngagedRes.snapshot.appearanceScope, 'engaged')
-
-  const scopeAllRes = await worker.request('stage.setAppearanceScope', { appearanceScope: 'all' })
-  assert.equal(scopeAllRes.ok, true)
-  assert.equal(scopeAllRes.snapshot.appearanceScope, 'all')
-
-  const trackRes = await worker.request('stage.setTrackAllWorkspaces', { trackAllWorkspaces: true })
-  assert.equal(trackRes.ok, true)
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-repo',
-    workspaceListId: 'ws-repo',
-    paneKey: 'pane-repo-2',
-    sessionId: 'sess-repo-2',
-    state: 'working',
-    receivedAt: fakeNow + 50
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'my-web-app').length, 1)
-
-  const showAllRes = await worker.request('stage.setShowDiscoveredBots', { showDiscoveredBots: true })
-  assert.equal(showAllRes.ok, true)
-  assert.equal(showAllRes.snapshot.showDiscoveredBots, true)
-
-  const clearRes = await worker.request('stage.clear')
-  assert.equal(clearRes.ok, true)
-  // Clear Bubbles clears speech bubbles only without removing pets from stage
-  assert.equal(clearRes.snapshot.activeCount, 2)
-  assert.equal(clearRes.snapshot.activeBots.every((b) => b.bubbleText === null), true)
-
-  assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
-})
-
-test('blocks replayed done without prior session, non-success outcomes, stale timestamps, and 3s startup grace', async () => {
-  let fakeNow = 500_000
-  main.setClockForTesting(() => fakeNow)
-
-  const calls = installStageFetchMock({ appearanceScope: 'all' })
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          {
-            id: 'ws-atlas',
-            kind: 'folder',
-            name: 'Atlas',
-            path: '/home/dev/.orca/bots/atlas',
-            branch: null,
-            hostId: 'local'
-          }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
         displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-
-  // 1) Within 3s startup grace period: working -> done swallows `done` (clears quietly via idle instead)
-  fakeNow += 1000
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-grace',
-    sessionId: 'sess-grace',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-grace',
-    sessionId: 'sess-grace',
-    state: 'done',
-    receivedAt: fakeNow + 50,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 45 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.state === 'done').length, 0)
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)?.body?.state, 'idle')
-
-  // Move past 3s startup grace period
-  fakeNow += 3000
-
-  // 2) Replayed `done` with hadSession === false MUST be completely ignored
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-replay',
-    sessionId: 'sess-unseen',
-    state: 'done',
-    receivedAt: fakeNow,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow - 5 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.state === 'done').length, 0)
-
-  // 3) Ignored terminal outcomes (cancellation / interruption / superseded / unconfirmed) never emit `done`
-  for (const outcome of ['cancellation', 'interruption', 'superseded', 'unconfirmed'] as const) {
-    const sid = `sess-${outcome}`
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-atlas',
-      workspaceListId: 'ws-atlas',
-      paneKey: `pane-${outcome}`,
-      sessionId: sid,
-      state: 'working',
-      receivedAt: fakeNow
-    })
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-atlas',
-      workspaceListId: 'ws-atlas',
-      paneKey: `pane-${outcome}`,
-      sessionId: sid,
-      state: 'done',
-      receivedAt: fakeNow + 100,
-      mainAgent: { state: 'done', outcome, stateStartedAt: fakeNow + 90 }
-    })
-    assert.equal(calls.filter((c) => c.path === '/event' && c.body?.state === 'done').length, 0)
-    assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)?.body?.state, 'idle')
-  }
-
-  // 4) Stale mainAgent.stateStartedAt (> 60s old) MUST NOT emit `done`
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-stale',
-    sessionId: 'sess-stale',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-stale',
-    sessionId: 'sess-stale',
-    state: 'done',
-    receivedAt: fakeNow + 200,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow - 120_000 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.state === 'done').length, 0)
-
-  // 5) Real live working -> done after startup grace with fresh timestamp emits `done`
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-live',
-    sessionId: 'sess-live',
-    state: 'working',
-    receivedAt: fakeNow + 300
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-live',
-    sessionId: 'sess-live',
-    state: 'done',
-    receivedAt: fakeNow + 500,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 495 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.state === 'done').length, 1)
-
-  await worker.deactivate()
-})
-
-test('filters group-* directories and local bot folders missing bot.json', () => {
-  assert.equal(
-    main.extractBotFromWorkspace({ id: 'ws-grp', name: 'Team Chat', path: '/Users/dev/.orca/bots/group-team' }, false),
-    null
-  )
-  assert.equal(
-    main.extractBotFromWorkspace({ id: 'ws-grp2', name: 'Group 2', path: '/Users/dev/.orca/bots/group-bot-2' }, true),
-    null
-  )
-
-  const root = mkdtempSync(join(tmpdir(), 'orca-pet-stage-bots-'))
-  try {
-    const botsRoot = join(root, '.orca', 'bots')
-    const validBotDir = join(botsRoot, 'alpha')
-    const helperDir = join(botsRoot, 'stamps')
-    mkdirSync(validBotDir, { recursive: true })
-    mkdirSync(helperDir, { recursive: true })
-    writeFileSync(join(validBotDir, 'bot.json'), JSON.stringify({ id: '1', name: 'Alpha' }))
-
-    const valid = main.extractBotFromWorkspace({ id: 'ws-alpha', name: 'Alpha', path: validBotDir }, false)
-    assert.deepEqual(valid, { botId: 'alpha', displayName: 'Alpha', isOrcaBot: true })
-
-    const helper = main.extractBotFromWorkspace({ id: 'ws-stamps', name: 'stamps', path: helperDir }, false)
-    assert.equal(helper, null)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('default all scope lets unvisited background bot appear immediately during cross-bot handoff while blocking standalone done replay', async () => {
-  let fakeNow = 900_000
-  main.setClockForTesting(() => fakeNow)
-
-  assert.equal(main.normalizeAppearanceScope(undefined), 'all')
-  assert.equal(main.normalizeAppearanceScope('engaged'), 'engaged')
-  assert.equal(main.normalizeAppearanceScope('focused'), 'focused')
-
-  // Default stage config uses appearanceScope: 'all'
-  const calls = installStageFetchMock()
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
-          { id: 'ws-nova', kind: 'folder', name: 'Nova', path: '/home/dev/.orca/bots/nova', branch: null, hostId: 'local' },
-          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
-        displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-  fakeNow += 4000
-
-  // User stays focused on Atlas; unvisited Nova starts working via cross-bot handoff -> MUST immediately emit working
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-nova',
-    workspaceListId: 'ws-nova',
-    paneKey: 'pane-nova-handoff',
-    sessionId: 'sess-nova-handoff',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'nova' && c.body?.state === 'working').length,
-    1
-  )
-
-  // Nova finishes work -> emits done cleanly
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-nova',
-    workspaceListId: 'ws-nova',
-    paneKey: 'pane-nova-handoff',
-    sessionId: 'sess-nova-handoff',
-    state: 'done',
-    receivedAt: fakeNow + 150,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 145 }
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'nova' && c.body?.state === 'done').length,
-    1
-  )
-
-  // Unvisited Echo receives standalone replayed `done` without prior `working` -> MUST still be blocked
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo-replay',
-    sessionId: 'sess-echo-replay',
-    state: 'done',
-    receivedAt: fakeNow + 200,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 195 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo').length, 0)
-
-  await worker.deactivate()
-})
-
-test('enforces engaged (10m window), focused, and all appearanceScope rules', async () => {
-  let fakeNow = 1_000_000
-  main.setClockForTesting(() => fakeNow)
-
-  const calls = installStageFetchMock({ appearanceScope: 'engaged', engagedWindowSec: 600 })
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
-          { id: 'ws-nova', kind: 'folder', name: 'Nova', path: '/home/dev/.orca/bots/nova', branch: null, hostId: 'local' },
-          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
-        displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-  fakeNow += 4000
-
-  // Engaged mode (default): atlas is focused -> allowed; unvisited echo -> blocked
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo',
-    sessionId: 'sess-echo-bg',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo',
-    sessionId: 'sess-echo-bg',
-    state: 'done',
-    receivedAt: fakeNow + 100,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 95 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo').length, 0)
-
-  // Switch focus from atlas -> nova: both nova (focused) and atlas (recently visited within 10m) are eligible in engaged mode
-  await worker.emit('workspace.changed', {
-    context: { workspaceId: 'ws-nova', branch: '', displayName: 'Nova', terminals: [] }
-  })
-  fakeNow += 120_000 // 2 minutes later (still within 10m engaged window)
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-atlas',
-    sessionId: 'sess-atlas-recent',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'atlas' && c.body?.state === 'working').length,
-    1
-  )
-
-  // Switch scope to `focused`: atlas (not currently focused) is dismissed via idle, and new events for atlas are blocked
-  await worker.request('stage.setAppearanceScope', { appearanceScope: 'focused' })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'atlas').at(-1)?.body?.state,
-    'idle'
-  )
-
-  const atlasWorkingBefore = calls.filter(
-    (c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'atlas' && c.body?.state === 'working'
-  ).length
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-atlas-2',
-    sessionId: 'sess-atlas-2',
-    state: 'working',
-    receivedAt: fakeNow + 50
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'atlas' && c.body?.state === 'working').length,
-    atlasWorkingBefore
-  )
-
-  // Switch back to `engaged` and advance past 10 minutes -> atlas expires out of engaged window
-  await worker.request('stage.setAppearanceScope', { appearanceScope: 'engaged' })
-  fakeNow += 650_000
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-atlas-expired',
-    sessionId: 'sess-atlas-expired',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'atlas' && c.body?.state === 'working').length,
-    atlasWorkingBefore
-  )
-
-  // Switch to `all` -> unvisited echo is now allowed
-  await worker.request('stage.setAppearanceScope', { appearanceScope: 'all' })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo-all',
-    sessionId: 'sess-echo-all',
-    state: 'working',
-    receivedAt: fakeNow + 100
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'echo' && c.body?.state === 'working').length,
-    1
-  )
-
-  await worker.deactivate()
-})
-
-test('reconcileAllBots preserves active session when agents.list transiently fails', async () => {
-  let fakeNow = 2_000_000
-  main.setClockForTesting(() => fakeNow)
-
-  const calls = installStageFetchMock({ appearanceScope: 'all' })
-  let shouldThrow = false
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
-        displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => {
-        if (shouldThrow) {
-          throw new Error('transient host timeout')
-        }
-        return {
-          agents: [
-            {
-              terminalId: null,
-              title: null,
-              agent: 'antigravity',
-              state: 'working',
-              stateStartedAt: fakeNow,
-              sessionId: 'sess-keep'
-            }
-          ]
-        }
-      }
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-  fakeNow += 4000
-
-  // Trigger a reconcile via setAppearanceScope while agents.list throws
-  shouldThrow = true
-  await worker.request('stage.setAppearanceScope', { appearanceScope: 'all' })
-
-  const lastSync = calls.filter((c) => c.path === '/event' && c.body?.type === 'sync').at(-1)
-  const syncedBots = (lastSync?.body?.bots as Array<{ bot: string; state: string }>) ?? []
-  assert.equal(syncedBots.some((b) => b.bot === 'atlas' && b.state === 'working'), true)
-
-  await worker.deactivate()
-})
-
-test('blocks background TTS bypass, same-workspace terminal churn refresh, and unemitted session terminal events', async () => {
-  let fakeNow = 3_000_000
-  main.setClockForTesting(() => fakeNow)
-
-  // Unvisited background bot `echo` is currently playing TTS — must NOT bypass `engaged` scope!
-  const calls = installStageFetchMock({
-    appearanceScope: 'engaged',
-    engagedWindowSec: 600,
-    ttsPlaying: true,
-    ttsBot: 'echo'
-  })
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
-          { id: 'ws-nova', kind: 'folder', name: 'Nova', path: '/home/dev/.orca/bots/nova', branch: null, hostId: 'local' },
-          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
-        displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-  fakeNow += 4000
-
-  // 1) Background `echo` speaking via TTS must still be blocked in `engaged` scope
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo-tts',
-    sessionId: 'sess-echo-tts',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo-tts',
-    sessionId: 'sess-echo-tts',
-    state: 'done',
-    receivedAt: fakeNow + 100,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 95 }
-  })
-  assert.equal(calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo').length, 0)
-
-  // 2) No-op workspace.changed for same workspace (terminal open/close/rename) does not emit redundant events
-  const wsCallsBefore = calls.filter((c) => c.path === '/event' && c.body?.type === 'workspace.changed').length
-  await worker.emit('workspace.changed', {
-    context: { workspaceId: 'ws-atlas', branch: '', displayName: 'Atlas', terminals: [{ id: 't-1', title: 'bg' }] }
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.type === 'workspace.changed').length,
-    wsCallsBefore
-  )
-
-  // 3) Background session started while bot was ineligible must NOT emit `done` or `failed`
-  //    even if `echo` later receives a terminal event after scope widens without ever being emitted as active.
-  fakeNow += 200
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo-bg',
-    sessionId: 'sess-echo-unemitted',
-    state: 'working',
-    receivedAt: fakeNow
-  })
-  // Simulate config changing on stage directly (e.g. from another panel/HTTP call) without emitting `echo`
-  await fetch('http://127.0.0.1:19882/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ appearanceScope: 'all' })
-  })
-  await worker.request('stage.status')
-  fakeNow += 100
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-echo',
-    workspaceListId: 'ws-echo',
-    paneKey: 'pane-echo-bg',
-    sessionId: 'sess-echo-unemitted',
-    state: 'done',
-    receivedAt: fakeNow,
-    mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: fakeNow - 5 }
-  })
-  assert.equal(
-    calls.filter((c) => c.path === '/event' && c.body?.bot === 'echo' && (c.body?.state === 'done' || c.body?.state === 'failed')).length,
-    0
-  )
-
-  await worker.deactivate()
-})
-
-test('activation syncs initial workspace, sends engaged_bots, and dismisses stale ineligible active bots on reload', async () => {
-  let fakeNow = 4_000_000
-  main.setClockForTesting(() => fakeNow)
-
-  // Simulate plugin reload when Stage still had a stale unengaged bot `echo` active on screen
-  const calls = installStageFetchMock({
-    appearanceScope: 'engaged',
-    engagedWindowSec: 600,
-    initialActiveBots: [
-      { bot: 'echo', displayName: 'Echo', phase: 'working', animation: 'running', anchored: false }
-    ]
-  })
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' },
-          { id: 'ws-echo', kind: 'folder', name: 'Echo', path: '/home/dev/.orca/bots/echo', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
-        displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-
-  // Activation must post initial workspace.changed for atlas, dismiss stale `echo`, and include engaged_bots in sync
-  assert.equal(
-    calls.some((c) => c.path === '/event' && c.body?.type === 'workspace.changed' && c.body?.bot === 'atlas'),
-    true
-  )
-  assert.equal(
-    calls.some((c) => c.path === '/event' && c.body?.type === 'agent.status' && c.body?.bot === 'echo' && c.body?.state === 'idle'),
-    true
-  )
-  const syncCall = calls.filter((c) => c.path === '/event' && c.body?.type === 'sync').at(-1)
-  assert.ok(syncCall)
-  const engagedMap = (syncCall.body?.engaged_bots as Record<string, number>) ?? {}
-  assert.equal('atlas' in engagedMap, true)
-  assert.equal('echo' in engagedMap, false)
-
-  await worker.deactivate()
-})
-
-test('sends auth.token Bearer header, retries once on token rotation, and preserves parallel waiting session on failure', async () => {
-  let fakeNow = 5_000_000
-  main.setClockForTesting(() => fakeNow)
-
-  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-pet-token-'))
-  const tokenFile = join(tmpDir, 'auth.token')
-  try {
-    writeFileSync(tokenFile, 'old-token-0123456789abcdef0123456789abcdef\n')
-    process.env.ORCA_PET_STAGE_TOKEN_PATH = tokenFile
-
-    const rotatedToken = 'new-token-abcdef0123456789abcdef0123456789'
-    let rotationTriggered = false
-    const calls = installStageFetchMock({ appearanceScope: 'all', requiredToken: rotatedToken })
-
-    // Wrap fetch so the first 401 triggers external token file rotation (simulating daemon restart)
-    const innerFetch = globalThis.fetch
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const res = await innerFetch(input, init)
-      if (res.status === 401 && !rotationTriggered) {
-        rotationTriggered = true
-        writeFileSync(tokenFile, `${rotatedToken}\n`)
-      }
-      return res
-    }) as typeof fetch
-
-    const host = mockHost({
-      results: {
-        'workspace.list': {
-          workspaces: [
-            { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' }
-          ],
-          truncated: false
-        },
-        'workspace.readContext': {
-          workspaceId: 'ws-atlas',
-          branch: '',
-          displayName: 'Atlas',
-          terminals: []
-        },
-        'agents.list': () => ({ agents: [] })
-      }
-    })
-
-    const worker = await mountWorker(main, { host })
-    fakeNow += 4000
-
-    // Verify token rotation retry succeeded and authenticated POSTs carry the fresh Bearer token
-    const postWithNewToken = calls.some(
-      (c) => c.method === 'POST' && c.headers.authorization === `Bearer ${rotatedToken}`
-    )
-    assert.equal(postWithNewToken, true)
-
-    // Parallel waiting + working session: when working fails, bot MUST remain `waiting` (not clobbered to `failed`)
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-atlas',
-      workspaceListId: 'ws-atlas',
-      paneKey: 'pane-wait',
-      sessionId: 'sess-wait',
-      state: 'waiting',
-      receivedAt: fakeNow
-    })
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-atlas',
-      workspaceListId: 'ws-atlas',
-      paneKey: 'pane-fail',
-      sessionId: 'sess-fail',
-      state: 'working',
-      receivedAt: fakeNow + 10
-    })
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-atlas',
-      workspaceListId: 'ws-atlas',
-      paneKey: 'pane-fail',
-      sessionId: 'sess-fail',
-      state: 'done',
-      receivedAt: fakeNow + 30,
-      mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: fakeNow + 25 }
-    })
-
-    const lastAtlasEvent = calls.filter((c) => c.path === '/event' && c.body?.bot === 'atlas').at(-1)
-    assert.equal(lastAtlasEvent?.body?.state, 'waiting')
-
-    // Align normalizeBotId with Swift: 'undefined' returns null
-    assert.equal(main.normalizeBotId('undefined'), null)
-
-    await worker.deactivate()
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true })
-  }
-})
-
-test('tags all Orca events/sync with source: orca and syncs hostMode via POST /config', async () => {
-  const calls = installStageFetchMock({ appearanceScope: 'all' })
-  assert.equal(main.normalizeHostMode('hosts'), 'hosts')
-  assert.equal(main.normalizeHostMode('multi-host'), 'hosts')
-  assert.equal(main.normalizeHostMode('auto'), 'hosts')
-  assert.equal(main.normalizeHostMode('orca-only'), 'orca')
-  assert.equal(main.normalizeHostMode('desktop'), 'standalone')
-
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-atlas', kind: 'folder', name: 'Atlas', path: '/home/dev/.orca/bots/atlas', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-atlas',
-        branch: '',
-        displayName: 'Atlas',
-        terminals: []
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-atlas',
-    workspaceListId: 'ws-atlas',
-    paneKey: 'pane-1',
-    sessionId: 'sess-1',
-    state: 'working',
-    receivedAt: Date.now()
-  })
-
-  const eventCalls = calls.filter((c) => c.path === '/event')
-  assert.ok(eventCalls.length >= 2)
-  for (const call of eventCalls) {
-    assert.equal(call.body?.source, 'orca')
-  }
-  assert.ok(eventCalls.some((c) => c.body?.type === 'sync' && c.body?.source === 'orca'))
-
-  const res = await worker.request('stage.setHostMode', { hostMode: 'standalone' })
-  assert.equal(res.ok, true)
-  const cfgCall = calls.filter((c) => c.path === '/config').at(-1)
-  assert.equal(cfgCall?.body?.hostMode, 'standalone')
-
-  await worker.deactivate()
-})
-
-async function flushAsyncWork(): Promise<void> {
-  await Promise.resolve()
-  await new Promise((resolve) => setTimeout(resolve, 15))
-}
-
-test('classifies tools across all activity kinds, ignores noise tools, and tracks turn tool counts', () => {
-  assert.deepEqual(classifyToolActivity('ask_question'), { activity: 'asking', tool: 'ask_question', isAsyncAsk: false })
-  assert.deepEqual(classifyToolActivity('AskUserQuestion'), { activity: 'asking', tool: 'AskUserQuestion', isAsyncAsk: false })
-  assert.deepEqual(classifyToolActivity('request_user_input'), { activity: 'asking', tool: 'request_user_input', isAsyncAsk: false })
-  assert.deepEqual(classifyToolActivity('request_user_input_async'), {
-    activity: 'asking',
-    tool: 'request_user_input_async',
-    isAsyncAsk: true
-  })
-  assert.deepEqual(classifyToolActivity('exit_plan_mode'), { activity: 'asking', tool: 'exit_plan_mode', isAsyncAsk: false })
-  assert.deepEqual(classifyToolActivity('clarify'), { activity: 'asking', tool: 'clarify', isAsyncAsk: false })
-
-  assert.equal(classifyToolActivity('read_file')?.activity, 'reading')
-  assert.equal(classifyToolActivity('view_file')?.activity, 'reading')
-  assert.equal(classifyToolActivity('list_dir')?.activity, 'reading')
-  assert.equal(classifyToolActivity('grep_search')?.activity, 'reading')
-  assert.equal(classifyToolActivity('find_by_name')?.activity, 'reading')
-  assert.equal(classifyToolActivity('code_search')?.activity, 'reading')
-  assert.equal(classifyToolActivity('glob')?.activity, 'reading')
-  assert.equal(classifyToolActivity('read_resource')?.activity, 'reading')
-  assert.equal(classifyToolActivity('default_api:read_file')?.activity, 'reading')
-
-  assert.equal(classifyToolActivity('edit_file')?.activity, 'coding')
-  assert.equal(classifyToolActivity('write_file')?.activity, 'coding')
-  assert.equal(classifyToolActivity('write_to_file')?.activity, 'coding')
-  assert.equal(classifyToolActivity('replace_file_content')?.activity, 'coding')
-  assert.equal(classifyToolActivity('multi_replace_file_content')?.activity, 'coding')
-  assert.equal(classifyToolActivity('patch')?.activity, 'coding')
-  assert.equal(classifyToolActivity('generate_image')?.activity, 'coding')
-
-  assert.equal(classifyToolActivity('run_command')?.activity, 'running_cmd')
-  assert.equal(classifyToolActivity('bash')?.activity, 'running_cmd')
-  assert.equal(classifyToolActivity('shell_exec')?.activity, 'running_cmd')
-  assert.equal(classifyToolActivity('send_command_input')?.activity, 'running_cmd')
-  assert.equal(classifyToolActivity('read_terminal')?.activity, 'running_cmd')
-
-  assert.equal(classifyToolActivity('search_web')?.activity, 'searching')
-  assert.equal(classifyToolActivity('read_url_content')?.activity, 'searching')
-  assert.equal(classifyToolActivity('open_browser_url')?.activity, 'searching')
-  assert.equal(classifyToolActivity('fetch')?.activity, 'searching')
-  assert.equal(classifyToolActivity('browser_navigate')?.activity, 'searching')
-
-  assert.equal(classifyToolActivity('context_compact')?.activity, 'compacting')
-  assert.equal(classifyToolActivity('compress_history')?.activity, 'compacting')
-  assert.equal(isCompactPrompt('/compact'), true)
-  assert.equal(isCompactPrompt('  /compact keep decisions'), true)
-  assert.equal(isCompactPrompt('Please explain /compact mode'), false)
-  assert.equal(classifyPromptActivity('/compact'), 'compacting')
-
-  assert.equal(classifyToolActivity('invoke_subagent')?.activity, 'thinking')
-  assert.equal(classifyToolActivity('run_workflow')?.activity, 'thinking')
-  assert.equal(classifyToolActivity('send_message')?.activity, 'thinking')
-  assert.equal(classifyToolActivity('task')?.activity, 'thinking')
-  assert.equal(classifyToolActivity('custom_internal_tool')?.activity, 'thinking')
-
-  for (const noise of ['update_steps', 'task_boundary', 'notify_user', 'manage_task']) {
-    assert.equal(isNoiseTool(noise), true)
-    assert.equal(classifyToolActivity(noise), null)
-  }
-
-  assert.equal(normalizeActivityKind('big-task'), 'proud')
-  assert.equal(normalizeActivityKind('ELICITATION'), 'asking')
-
-  const counter = new TurnToolCounter(8)
-  for (let i = 1; i <= 7; i += 1) {
-    assert.equal(counter.increment('alpha'), i)
-  }
-  assert.deepEqual(counter.consumeTurn('alpha'), { toolCount: 7, bigTask: false })
-  assert.equal(counter.get('alpha'), 0)
-  for (let i = 1; i <= 8; i += 1) {
-    counter.increment('beta')
-  }
-  assert.deepEqual(counter.consumeTurn('beta'), { toolCount: 8, bigTask: true })
-  assert.equal(counter.get('beta'), 0)
-})
-
-test('detects cross-bot handoffs from CLI commands and orchestration prompts with redaction and dedupe', () => {
-  const fromCmd = detectInteractionFromCommand({
-    command: `orca orchestration send --from bot:alpha --to bot:beta --type handoff --subject 'Transfer it'\\''s release check' --body '--to bot:gamma token=supersecret'`,
-    senderBot: 'fallback'
-  })
-  assert.deepEqual(fromCmd, {
-    fromBot: 'alpha',
-    toBot: 'beta',
-    kind: 'handoff',
-    summary: "Transfer it's release check"
-  })
-
-  const replyCmd = detectInteractionFromTool({
-    tool: 'run_command',
-    input: { CommandLine: 'orca orchestration reply --to=bot:planner --subject="Need confirmation"' },
-    senderBot: 'builder'
-  })
-  assert.deepEqual(replyCmd, {
-    fromBot: 'builder',
-    toBot: 'planner',
-    kind: 'reply',
-    summary: 'Need confirmation'
-  })
-
-  const dispatchCmd = detectInteractionFromCommand({
-    command: 'orca orchestration worker-start --to bot:builder --spec "Run tests"',
-    senderBot: 'planner'
-  })
-  assert.deepEqual(dispatchCmd, {
-    fromBot: 'planner',
-    toBot: 'builder',
-    kind: 'dispatch'
-  })
-
-  // Non-terminal tool ignored
-  assert.equal(
-    detectInteractionFromTool({
-      tool: 'read_file',
-      input: { CommandLine: 'orca orchestration send --to bot:beta --type handoff' },
-      senderBot: 'alpha'
-    }),
-    null
-  )
-
-  // Self-handoff, session IDs, unknown types, and secret summaries handled safely
-  assert.equal(
-    detectInteractionFromCommand({
-      command: 'orca orchestration send --to bot:alpha --type handoff',
-      senderBot: 'alpha'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromCommand({
-      command: 'orca orchestration send --to orca_session_id:1234-5678 --type handoff',
-      senderBot: 'alpha'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromCommand({
-      command: 'orca orchestration send --to bot:beta --type status --subject "heartbeat"',
-      senderBot: 'alpha'
-    }),
-    null
-  )
-  assert.equal(sanitizeInteractionSummary('token=abc12345'), undefined)
-  assert.equal(sanitizeInteractionSummary('Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'), undefined)
-  assert.equal(sanitizeInteractionSummary('x'.repeat(90)), undefined)
-  const truncated = sanitizeInteractionSummary(
-    'Review release baseline check for module alpha and verify all offline unit tests pass today'
-  )
-  assert.ok(truncated && Array.from(truncated).length === 60)
-
-  // Entry B: orchestration prompt headers
-  const fromHeader = detectInteractionFromPrompt({
-    inputKind: 'orchestration',
-    recipientBot: 'beta',
-    prompt: 'From: bot:alpha\nType: question\nSubject: Check API schema\n\nBody text here.'
-  })
-  assert.deepEqual(fromHeader, {
-    fromBot: 'alpha',
-    toBot: 'beta',
-    kind: 'question',
-    summary: 'Check API schema'
-  })
-
-  const fromRoleHeader = detectInteractionFromPrompt({
-    inputKind: 'orchestration',
-    recipientBot: 'builder',
-    prompt: 'From: Planner (lead)\nSubject: Start task\n'
-  })
-  assert.deepEqual(fromRoleHeader, {
-    fromBot: 'planner',
-    toBot: 'builder',
-    kind: 'handoff',
-    summary: 'Start task'
-  })
-
-  const fromJsonPrompt = detectInteractionFromPrompt({
-    inputKind: 'orchestration',
-    recipientBot: 'builder',
-    prompt: JSON.stringify({
-      botRequest: {
-        from: 'bot:planner',
-        kind: 'dispatch',
-        subject: 'Build module'
-      }
-    })
-  })
-  assert.deepEqual(fromJsonPrompt, {
-    fromBot: 'planner',
-    toBot: 'builder',
-    kind: 'dispatch',
-    summary: 'Build module'
-  })
-
-  // Non-orchestration, missing sender, or deep-body From: are NOT fabricated
-  assert.equal(
-    detectInteractionFromPrompt({
-      inputKind: 'driving',
-      recipientBot: 'beta',
-      prompt: 'From: bot:alpha\nHello'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromPrompt({
-      inputKind: 'orchestration',
-      recipientBot: 'beta',
-      prompt: 'No sender header in this prompt'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromPrompt({
-      inputKind: 'orchestration',
-      recipientBot: 'beta',
-      prompt: 'From: orca_session_id:abcd-1234\nHello'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromPrompt({
-      inputKind: 'orchestration',
-      recipientBot: 'beta',
-      prompt: `${'\n'.repeat(14)}From: bot:alpha\nLate line`
-    }),
-    null
-  )
-
-  // Deduper: 3s cooldown per (fromBot, toBot, kind)
-  const deduper = new InteractionDeduper(3000)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 10_000), true)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 12_999), false)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'question' }, 12_999), true)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 13_000), true)
-})
-
-test('handles v0.4.0 hooks asynchronously, dedupes interactions, marks big_task on >=8 tools, and enforces safe config patch', async () => {
-  let fakeNow = 6_000_000
-  main.setClockForTesting(() => fakeNow)
-
-  const calls = installStageFetchMock({ appearanceScope: 'all', snakeCaseConfig: true })
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/home/dev/.orca/bots/alpha', branch: null, hostId: 'local' },
-          { id: 'ws-beta', kind: 'folder', name: 'Beta', path: '/home/dev/.orca/bots/beta', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-alpha',
-        branch: '',
-        displayName: 'Alpha',
-        terminals: [{ id: 'term-alpha', title: 'Alpha' }]
+        terminals: [{ id: 'term-a', title: 'Atlas' }]
       },
       'agents.list': ({ workspaceId }: { workspaceId?: string }) => {
         if (workspaceId === 'ws-beta') {
           return {
             agents: [
-              {
-                terminalId: 'term-beta',
-                title: 'Beta',
-                agent: 'codex',
-                state: 'working',
-                stateStartedAt: fakeNow,
-                sessionId: 'sess-beta-init'
-              }
+              { terminalId: 'term-b1', title: 'B1', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-b1' },
+              { terminalId: 'term-b2', title: 'B2', agent: 'codex', state: 'waiting', stateStartedAt: fakeNow, sessionId: 'sess-b2' }
             ]
           }
         }
@@ -1447,198 +425,276 @@ test('handles v0.4.0 hooks asynchronously, dedupes interactions, marks big_task 
   const worker = await mountWorker(main, { host })
   fakeNow += 4000
 
-  // GET /state snake_case v0.4.0 fields parsed properly
-  const initial = await worker.request('stage.status')
-  assert.equal(initial.edgePeekEnabled, true)
-  assert.equal(initial.hideInFullscreen, true)
-  assert.equal(initial.optionPassthroughEnabled, true)
-  assert.equal(initial.askingSoundEnabled, true)
-  assert.equal(initial.doneSoundEnabled, false)
-  assert.equal(initial.interactionEffectsEnabled, true)
-  assert.equal(initial.optionPassthrough, true)
-  assert.equal(initial.fullscreenHidden, false)
-  assert.equal(initial.activeInteractions?.length, 1)
+  // Snapshot is strictly redacted (no paths, sessions, or connection_id leaked to panel).
+  const snap = await worker.request('stage.status')
+  assert.deepEqual(Object.keys(snap).sort(), [
+    'connectedHarnessCount',
+    'errorKind',
+    'hasAnyAsking',
+    'language',
+    'orcaConnectionState',
+    'orcaSplitNamedBots',
+    'runtimeState',
+    'stageOnline',
+    'totalActiveSessions'
+  ])
+  assert.equal(JSON.stringify(snap).includes('conn-orca-1'), false)
+  assert.equal(JSON.stringify(snap).includes('should-never-leak'), false)
 
-  // Start a tracked session on alpha so done triggers properly
+  // Reconcile sync sends one entry per active session (no aggregation, no v: 2, no connection_id, no message).
+  const syncCall = stage.calls.filter((c) => c.path === '/event' && c.body?.type === 'sync').at(-1)
+  assert.ok(syncCall)
+  assert.equal('v' in (syncCall.body ?? {}), false)
+  assert.equal('connection_id' in (syncCall.body ?? {}), false)
+  const syncBots = (syncCall.body?.bots as Array<Record<string, unknown>>) ?? []
+  assert.equal(syncBots.length, 2)
+  assert.deepEqual(
+    syncBots.map((e) => ({ bot: e.bot, session_id: e.session_id, state: e.state })).sort((a, b) => String(a.session_id).localeCompare(String(b.session_id))),
+    [
+      { bot: 'beta', session_id: 'sess-b1', state: 'working' },
+      { bot: 'beta', session_id: 'sess-b2', state: 'waiting' }
+    ]
+  )
+  assert.equal(syncBots.every((e) => !('message' in e) && !('connection_id' in e)), true)
+
+  // Non-bot code workspace is ignored completely.
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-alpha',
-    workspaceListId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    paneKey: 'pane-alpha',
-    sessionId: 'sess-alpha-1',
+    workspaceId: 'ws-repo',
+    workspaceListId: 'ws-repo',
+    paneKey: 'pane-repo',
+    sessionId: 'sess-repo',
     state: 'working',
     receivedAt: fakeNow
   })
 
-  // Noise tool is ignored and does not increment tool_count
+  // Two parallel sessions on Atlas: sess-a waits, sess-b works, then sess-b finishes/fails.
+  // Worker MUST forward EVERY event separately without suppressing sess-b or clobbering sess-a.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    terminalId: 'term-a',
+    paneKey: 'pane-a',
+    sessionId: 'sess-a',
+    state: 'waiting',
+    receivedAt: fakeNow
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    terminalId: 'term-a2',
+    paneKey: 'pane-a2',
+    sessionId: 'sess-b',
+    state: 'working',
+    receivedAt: fakeNow + 10
+  })
+  // Host API 1.10 payloads without parentSessionId must omit parent_session_id (never fabricate it).
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    terminalId: 'term-a3',
+    paneKey: 'pane-a3',
+    sessionId: 'sess-self',
+    state: 'blocked',
+    receivedAt: fakeNow + 15
+  })
+
+  // Hook forwards call_id + activity (drops raw tool name & input), carries connection_id & monotonic seq.
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    tool: 'update_steps',
-    input: {}
+    workspaceId: 'ws-atlas',
+    terminalId: 'term-a2',
+    tool: 'read_file',
+    callId: 'call-xyz-1',
+    input: { Path: '/Users/secret/file.ts' }
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    terminalId: 'term-a2',
+    paneKey: 'pane-a2',
+    sessionId: 'sess-b',
+    state: 'done',
+    receivedAt: fakeNow + 40,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 35 }
   })
 
-  // Async ask sets activity=asking, state=waiting, async_ask_ts
-  await worker.hooks.fire('agent.tool.before', {
-    agent: 'codex',
-    workspaceId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    tool: 'request_user_input_async',
-    input: {}
-  })
-  // 6 more tools + 1 orchestration command = 8 counted tools total
-  for (let i = 0; i < 6; i += 1) {
-    await worker.hooks.fire('agent.tool.before', {
-      agent: 'codex',
-      workspaceId: 'ws-alpha',
-      terminalId: 'term-alpha',
-      tool: i % 2 === 0 ? 'read_file' : 'edit_file',
-      input: {}
-    })
-  }
-  const handoffDecision = await worker.hooks.fire('agent.tool.before', {
-    agent: 'codex',
-    workspaceId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    tool: 'run_command',
-    input: {
-      CommandLine: "orca orchestration send --to bot:beta --type handoff --subject 'Pass review'"
-    }
-  })
-  assert.equal(handoffDecision.kind, 'continue')
-
-  // agent.tool.after and orchestration prompt within 3s must NOT emit duplicate /interaction or double-count tools
-  await worker.hooks.fire('agent.tool.after', {
-    agent: 'codex',
-    workspaceId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    tool: 'run_command',
-    input: {
-      CommandLine: "orca orchestration send --to bot:beta --type handoff --subject 'Pass review'"
-    }
-  })
-  await worker.hooks.fire('agent.prompt.before', {
-    agent: 'codex',
-    terminalId: 'term-beta',
-    prompt: 'From: bot:alpha\nType: handoff\nSubject: Pass review',
-    inputKind: 'orchestration'
+  // Cold-replayed done with no prior session MUST be dropped (no flash, no fake handshake).
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-cold',
+    sessionId: 'sess-unseen',
+    state: 'done',
+    receivedAt: fakeNow + 50,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 45 }
   })
 
-  // After cooldown, terminal.send with orchestration inputKind maps term-beta -> beta and emits a new interaction
-  fakeNow += 3100
-  await worker.hooks.fire('terminal.send', {
-    terminalId: 'term-beta',
-    text: 'From: bot:alpha\nType: question\nSubject: Any blocker?',
-    enter: true,
-    inputKind: 'orchestration'
+  // Cancelled and superseded sessions close cleanly as idle.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-c',
+    sessionId: 'sess-cancel',
+    state: 'working',
+    receivedAt: fakeNow + 60
   })
-  // Missing From: must NOT fabricate interaction
-  await worker.hooks.fire('terminal.send', {
-    terminalId: 'term-beta',
-    text: 'Generic orchestration payload without sender',
-    enter: true,
-    inputKind: 'orchestration'
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-c',
+    sessionId: 'sess-cancel',
+    state: 'done',
+    receivedAt: fakeNow + 70,
+    mainAgent: { state: 'done', outcome: 'cancellation', stateStartedAt: fakeNow + 65 }
   })
-  // /compact prompt reports compacting activity
-  await worker.hooks.fire('agent.prompt.before', {
-    agent: 'codex',
-    terminalId: 'term-beta',
-    prompt: '/compact',
-    inputKind: 'driving'
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-s',
+    sessionId: 'sess-sup',
+    state: 'working',
+    receivedAt: fakeNow + 80
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-s',
+    sessionId: 'sess-sup',
+    state: 'done',
+    receivedAt: fakeNow + 90,
+    mainAgent: { state: 'done', outcome: 'superseded', stateStartedAt: fakeNow + 85 }
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-f',
+    sessionId: 'sess-fail',
+    state: 'working',
+    receivedAt: fakeNow + 100
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-f',
+    sessionId: 'sess-fail',
+    state: 'done',
+    receivedAt: fakeNow + 110,
+    mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: fakeNow + 105 }
   })
 
   await flushAsyncWork()
 
-  const toolEvents = calls.filter((c) => c.path === '/event' && c.body?.bot === 'alpha' && typeof c.body?.tool === 'string')
-  assert.equal(toolEvents.length, 8)
-  assert.equal(toolEvents[0]?.body?.activity, 'asking')
-  assert.equal(toolEvents[0]?.body?.state, 'waiting')
-  assert.equal(typeof toolEvents[0]?.body?.async_ask_ts, 'number')
-  assert.equal(toolEvents.at(-1)?.body?.tool_count, 8)
+  const v2Events = stage.calls.filter((c) => c.path === '/event' && c.body?.v === 2)
+  assert.ok(v2Events.length >= 10)
+  for (const call of v2Events) {
+    assertStrictV2Event(call.body!)
+    assert.equal(call.body?.connection_id, 'conn-orca-1')
+    assert.equal(call.rawBody?.includes('/Users/secret'), false)
+    assert.equal(call.rawBody?.includes('/virtual/'), false)
+    assert.equal(call.body?.bot === 'sample-repo', false)
+  }
 
-  const compactEvent = calls.find((c) => c.path === '/event' && c.body?.bot === 'beta' && c.body?.activity === 'compacting')
-  assert.ok(compactEvent)
+  // Note: orca/testing's worker.emit strips undeclared Host API 1.10 fields like parentSessionId,
+  // so verify parent_session_id validation directly (strict rejection of slashes, spaces, bidi, self-ref).
+  assert.equal(main.extractTrustedParentSessionId({ parentSessionId: 'sess-a' }, 'sess-b'), 'sess-a')
+  assert.equal(main.extractTrustedParentSessionId({ parent_session_id: 'sess-parent/bad' }, 'sess-b'), null)
+  assert.equal(main.extractTrustedParentSessionId({ parent_session_id: 'sess parent' }, 'sess-b'), null)
+  assert.equal(main.extractTrustedParentSessionId({ parent_session_id: 'sess\u202ebad' }, 'sess-b'), null)
+  assert.equal(main.extractTrustedParentSessionId({ parentSessionId: 'sess-self' }, 'sess-self'), null)
+  assert.equal(main.extractTrustedParentSessionId({}, 'sess-b'), null)
+  assert.equal(main.sanitizeSessionId('sess/bad'), null)
+  assert.equal(main.sanitizeSessionId('default'), null)
 
-  const interactionCalls = calls.filter((c) => c.path === '/interaction')
-  assert.equal(interactionCalls.length, 2)
-  assert.equal(interactionCalls[0]?.body?.fromBot, 'alpha')
-  assert.equal(interactionCalls[0]?.body?.toBot, 'beta')
-  assert.equal(interactionCalls[0]?.body?.kind, 'handoff')
-  assert.equal(interactionCalls[1]?.body?.kind, 'question')
+  const sessBEvents = v2Events.filter((c) => c.body?.session_id === 'sess-b').map((c) => c.body!)
+  assert.deepEqual(sessBEvents.map((e) => e.state), ['working', 'working', 'done'])
+  assert.equal(sessBEvents[1].call_id, 'call-xyz-1')
+  assert.equal(sessBEvents[1].activity, 'reading')
+  assert.equal(sessBEvents[1].tool_count, 1)
+  assert.equal(sessBEvents[2].outcome, 'success')
+  assert.equal(sessBEvents[2].tool_count, 1)
+  assert.equal(sessBEvents[2].big_task, false)
+  assert.ok((sessBEvents[1].seq as number) > (sessBEvents[0].seq as number))
+  assert.ok((sessBEvents[2].seq as number) > (sessBEvents[1].seq as number))
+  assert.equal(sessBEvents[0].turn_id, sessBEvents[1].turn_id)
+  assert.equal(sessBEvents[1].turn_id, sessBEvents[2].turn_id)
 
-  // Completing the turn emits big_task: true with tool_count: 8 and resets counter to 0
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-alpha',
-    workspaceListId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    paneKey: 'pane-alpha',
-    sessionId: 'sess-alpha-1',
-    state: 'done',
-    receivedAt: fakeNow + 100,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 95 }
+  const selfEvent = v2Events.find((c) => c.body?.session_id === 'sess-self')
+  assert.equal(selfEvent?.body?.state, 'blocked')
+  assert.equal(v2Events.every((c) => !('parent_session_id' in (c.body ?? {}))), true)
+
+  assert.equal(v2Events.some((c) => c.body?.session_id === 'sess-unseen'), false)
+  assert.equal(v2Events.filter((c) => c.body?.session_id === 'sess-cancel').at(-1)?.body?.state, 'idle')
+  assert.equal(v2Events.filter((c) => c.body?.session_id === 'sess-cancel').at(-1)?.body?.outcome, 'cancellation')
+  const supEnd = v2Events.filter((c) => c.body?.session_id === 'sess-sup').at(-1)?.body
+  assert.equal(supEnd?.state, 'idle')
+  assert.equal('outcome' in (supEnd ?? {}), false)
+  const failEnd = v2Events.filter((c) => c.body?.session_id === 'sess-fail').at(-1)?.body
+  assert.equal(failEnd?.state, 'failed')
+  assert.equal(failEnd?.outcome, 'failure')
+
+  // Slim endpoint contracts: empty POST /ui/open-settings and boolean-only POST /orca/presentation.
+  const openRes = await worker.request('stage.openSettings')
+  assert.equal(openRes.ok, true)
+  const openCall = stage.calls.find((c) => c.path === '/ui/open-settings')
+  assert.ok(openCall)
+  assert.equal(openCall.rawBody, undefined)
+  assert.equal(openCall.headers['content-type'], undefined)
+  assert.equal(openCall.redirect, 'manual')
+
+  const cmdMsg = await worker.command('orca-pet-stage.openSettings')
+  assert.equal(cmdMsg, 'Opened pet settings')
+
+  const splitRes = await worker.request('stage.setOrcaPresentation', { orcaSplitNamedBots: false })
+  assert.equal(splitRes.ok, true)
+  assert.equal(splitRes.snapshot.orcaSplitNamedBots, false)
+  const presCall = stage.calls.find((c) => c.path === '/orca/presentation')
+  assert.deepEqual(presCall?.body, { orca_split_named_bots: false })
+
+  // Non-boolean input rejected locally without issuing HTTP request.
+  const presBefore = stage.calls.filter((c) => c.path === '/orca/presentation').length
+  const badRes = await worker.request('stage.setOrcaPresentation', {
+    orcaSplitNamedBots: 'false' as unknown as boolean
   })
-  const doneEvent = calls.filter((c) => c.path === '/event' && c.body?.bot === 'alpha' && c.body?.state === 'done').at(-1)
-  assert.equal(doneEvent?.body?.tool_count, 8)
-  assert.equal(doneEvent?.body?.big_task, true)
+  assert.equal(badRes.ok, false)
+  assert.equal(stage.calls.filter((c) => c.path === '/orca/presentation').length, presBefore)
 
-  // Next turn starts fresh at 1 tool -> big_task: false
+  // Legacy write/config/simulate routes must NEVER be called.
+  for (const forbidden of ['/config', '/reset-positions', '/pet/action', '/simulate', '/reload']) {
+    assert.equal(stage.calls.some((c) => c.path === forbidden), false, `forbidden route called: ${forbidden}`)
+  }
+
+  // Disconnecting Orca clears cached connection_id immediately so subsequent events never send a stale ID.
+  stage.setOrcaConnection('not_connected', 'stale-conn-should-clear')
+  await worker.request('stage.status')
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-alpha',
-    workspaceListId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    paneKey: 'pane-alpha',
-    sessionId: 'sess-alpha-2',
+    workspaceId: 'ws-atlas',
+    workspaceListId: 'ws-atlas',
+    paneKey: 'pane-post-disc',
+    sessionId: 'sess-post-disc',
     state: 'working',
     receivedAt: fakeNow + 200
   })
-  await worker.hooks.fire('agent.tool.before', {
-    agent: 'codex',
-    workspaceId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    tool: 'read_file',
-    input: {}
-  })
   await flushAsyncWork()
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-alpha',
-    workspaceListId: 'ws-alpha',
-    terminalId: 'term-alpha',
-    paneKey: 'pane-alpha',
-    sessionId: 'sess-alpha-2',
-    state: 'done',
-    receivedAt: fakeNow + 300,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 295 }
-  })
-  const secondDone = calls.filter((c) => c.path === '/event' && c.body?.bot === 'alpha' && c.body?.state === 'done').at(-1)
-  assert.equal(secondDone?.body?.tool_count, 1)
-  assert.equal(secondDone?.body?.big_task, false)
+  const postDisc = stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-post-disc').at(-1)
+  assert.ok(postDisc)
+  assert.equal('connection_id' in (postDisc.body ?? {}), false)
 
-  // stage.setConfig forwards only allowlisted safe keys
-  const cfgRes = await worker.request('stage.setConfig', {
-    askingSoundEnabled: false,
-    edgePeekEnabled: false,
-    ...({ crosspetBridgeEnabled: true } as Record<string, unknown>)
-  })
-  assert.equal(cfgRes.ok, true)
-  const lastCfg = calls.filter((c) => c.path === '/config').at(-1)
-  assert.deepEqual(lastCfg?.body, {
-    askingSoundEnabled: false,
-    edgePeekEnabled: false
-  })
-  assert.equal(cfgRes.snapshot.askingSoundEnabled, false)
-  assert.equal(cfgRes.snapshot.edgePeekEnabled, false)
-
-  assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
-test('hook handlers return immediately even when Stage HTTP endpoints hang, and tool.after catches solo commands', async () => {
+test('executes next(event) strictly before bounded async delivery and caps concurrent in-flight requests', async () => {
+  const stage = installStageFetchMock({ useSlimConnectionShape: true, orcaConnectionId: 'conn-slim' })
+  let activeInFlight = 0
+  let maxObservedInFlight = 0
+  let deliveredEvents = 0
+  const releaseCallbacks: Array<() => void> = []
+  const callOrder: string[] = []
+
   const host = mockHost({
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/home/dev/.orca/bots/alpha', branch: null, hostId: 'local' }
+          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -1652,75 +708,429 @@ test('hook handlers return immediately even when Stage HTTP endpoints hang, and 
     }
   })
 
-  installStageFetchMock({ appearanceScope: 'all' })
   const worker = await mountWorker(main, { host })
-  const hangingCalls = installStageFetchMock({ appearanceScope: 'all', hangEventPosts: true })
 
-  const startedAt = performance.now()
-  const decision = await worker.hooks.fire('agent.tool.before', {
+  const innerFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (new URL(url).pathname === '/event') {
+      callOrder.push('fetch')
+      deliveredEvents += 1
+      activeInFlight += 1
+      if (activeInFlight > maxObservedInFlight) {
+        maxObservedInFlight = activeInFlight
+      }
+      return new Promise<Response>((resolve) => {
+        const done = () => {
+          activeInFlight = Math.max(0, activeInFlight - 1)
+          resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+        }
+        releaseCallbacks.push(done)
+        init?.signal?.addEventListener('abort', done, { once: true })
+      })
+    }
+    return innerFetch(input, init)
+  }) as typeof fetch
+
+  // Fire 100 rapid normal tool events while /event stalls:
+  // each hook MUST return immediately (`continue`) with next() executing before fetch,
+  // in-flight <= 4, and queue bounded <= 64.
+  const start = performance.now()
+  const firstPending = worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
     workspaceId: 'ws-alpha',
     terminalId: 'term-alpha',
-    tool: 'edit_file',
+    tool: 'read_file',
     input: {}
   })
-  const elapsedMs = performance.now() - startedAt
-  assert.equal(decision.kind, 'continue')
-  assert.ok(elapsedMs < 50, `Expected non-blocking hook return, got ${elapsedMs}ms`)
+  // Synchronously after hook invocation, async fetch MUST NOT have started yet.
+  callOrder.push('after_sync_call')
+  assert.equal((await firstPending).kind, 'continue')
+  for (let i = 1; i < 100; i += 1) {
+    const decision = await worker.hooks.fire('agent.tool.before', {
+      agent: 'codex',
+      workspaceId: 'ws-alpha',
+      terminalId: 'term-alpha',
+      tool: 'read_file',
+      input: {}
+    })
+    assert.equal(decision.kind, 'continue')
+  }
+  const elapsedMs = performance.now() - start
+  assert.ok(elapsedMs < 250, `Expected non-blocking hook burst, got ${elapsedMs}ms`)
+  assert.equal(callOrder[0], 'after_sync_call')
+  assert.equal(callOrder[1], 'fetch')
 
-  // Observe-only agent.tool.after catches an orchestration command even when tool.before was not fired
-  await worker.hooks.fire('agent.tool.after', {
+  await flushAsyncWork(10)
+  assert.ok(maxObservedInFlight <= 4, `Expected concurrency <= 4, got ${maxObservedInFlight}`)
+
+  // High-priority asking event MUST evict a queued normal item instead of getting dropped.
+  await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
     workspaceId: 'ws-alpha',
     terminalId: 'term-alpha',
-    tool: 'bash',
-    input: { command: 'orca orchestration send --to bot:beta --type reply --subject "All set"' }
+    tool: 'ask_question',
+    input: {}
   })
-  await flushAsyncWork()
-  assert.ok(hangingCalls.some((c) => c.path === '/event'))
-  assert.ok(
-    hangingCalls.some(
-      (c) =>
-        c.path === '/interaction' &&
-        c.body?.fromBot === 'alpha' &&
-        c.body?.toBot === 'beta' &&
-        c.body?.kind === 'reply'
-    )
+  await flushAsyncWork(10)
+
+  // Deactivate aborts in-flight requests and drains queue cleanly.
+  await worker.deactivate()
+  await flushAsyncWork(10)
+  assert.ok(deliveredEvents < 100, `Expected bounded drop under stall, got ${deliveredEvents}`)
+  assert.ok(stage.calls.filter((c) => c.path === '/event' && c.body?.v === 2).length <= 1)
+})
+
+test('calls next(event) strictly before fetch, preserves high-priority asking under saturation, and aborts on HTTP timeout', async () => {
+  const order: string[] = []
+  let releaseGate!: () => void
+  let gateOpen = false
+  let deliveredAsking = false
+  const deliveredBodies: Array<Record<string, unknown>> = []
+  let stalledStateAborted = false
+
+  const capturedHooks = new Map<string, (event: unknown, next?: (e?: unknown) => unknown) => unknown>()
+  const fakeOrca = {
+    api: { major: 1, minor: 10 },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    hooks: {
+      on: (name: string, handler: (event: unknown, next?: (e?: unknown) => unknown) => unknown) => {
+        capturedHooks.set(name, handler)
+        return { dispose() {} }
+      }
+    },
+    host: {
+      has: () => true,
+      call: async (method: string) => {
+        if (method === 'workspace.list') {
+          return {
+            workspaces: [
+              { id: 'ws-a', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+            ],
+            truncated: false
+          }
+        }
+        if (method === 'workspace.readContext') {
+          return { workspaceId: 'ws-a', branch: '', displayName: 'Alpha', terminals: [{ id: 't-1', title: 'Alpha' }] }
+        }
+        if (method === 'agents.list') {
+          return { agents: [] }
+        }
+        return { ok: true }
+      }
+    },
+    panels: {
+      handle: () => ({ dispose() {} }),
+      post: () => {}
+    },
+    storage: {},
+    settings: {},
+    secrets: {},
+    grantedCapabilities: ['workspace:read', 'agent:read'],
+    log: () => {}
+  }
+
+  installStageFetchMock({ orcaConnectionId: 'conn-order' })
+  await main.default(fakeOrca as unknown as Parameters<typeof main.default>[0])
+
+  const innerFetch = globalThis.fetch
+  const gatePromise = new Promise<void>((resolve) => {
+    releaseGate = () => {
+      gateOpen = true
+      resolve()
+    }
+  })
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const pathname = new URL(url).pathname
+    if (pathname === '/event') {
+      order.push('fetch')
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {}
+      deliveredBodies.push(body)
+      if (body.state === 'asking') deliveredAsking = true
+      if (!gateOpen) {
+        await gatePromise
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    if (pathname === '/state') {
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            stalledStateAborted = true
+            reject(new DOMException('aborted', 'AbortError'))
+          },
+          { once: true }
+        )
+      })
+    }
+    return innerFetch(input, init)
+  }) as typeof fetch
+
+  // 1) Verify next(event) runs BEFORE fetch executes.
+  const toolBefore = capturedHooks.get('agent.tool.before')
+  assert.ok(toolBefore)
+  const sentinel = { continued: true }
+  const ret = toolBefore(
+    { agent: 'codex', workspaceId: 'ws-a', terminalId: 't-1', tool: 'read_file', input: {} },
+    () => {
+      order.push('next')
+      return sentinel
+    }
   )
+  assert.equal(ret, sentinel)
+  assert.deepEqual(order, ['next'])
+
+  // 2) Fill the 4 in-flight + 64 queued slots with normal working events, then enqueue asking.
+  for (let i = 0; i < 80; i += 1) {
+    toolBefore(
+      { agent: 'codex', workspaceId: 'ws-a', terminalId: 't-1', tool: 'read_file', input: {} },
+      () => sentinel
+    )
+  }
+  toolBefore(
+    { agent: 'codex', workspaceId: 'ws-a', terminalId: 't-1', tool: 'ask_question', input: {} },
+    () => sentinel
+  )
+  await flushAsyncWork(10)
+  releaseGate()
+  await flushAsyncWork(40)
+  assert.equal(order[0], 'next')
+  assert.equal(order[1], 'fetch')
+  assert.equal(deliveredAsking, true)
+  // At most 4 in-flight + 64 queued (+ 1 evicted slot replaced by asking) = 68 delivered, not 82.
+  assert.ok(deliveredBodies.length <= 68, `Expected <= 68 delivered, got ${deliveredBodies.length}`)
+
+  // 3) Verify hung /state request aborts cleanly via HTTP_TIMEOUT_MS (1000 ms).
+  const startedAt = Date.now()
+  await main.deactivate()
+  const timeoutHost = mockHost({
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.readContext': null,
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+  const timeoutWorker = await mountWorker(main, { host: timeoutHost })
+  const timeoutSnap = await timeoutWorker.request('stage.status')
+  const elapsed = Date.now() - startedAt
+  assert.equal(stalledStateAborted, true)
+  assert.equal(timeoutSnap.stageOnline, false)
+  assert.equal(timeoutSnap.errorKind, 'unreachable')
+  assert.ok(elapsed < 4000, `Expected timeout abort promptly, got ${elapsed}ms`)
+  await timeoutWorker.deactivate()
+})
+
+test('enforces loopback-only auth, rejects redirects and symlinks, reloads token once on 401, and diagnoses conflicts', async () => {
+  const tempHome = makeTempDir('orca-pet-home-')
+  const tokenDir = join(tempHome, '.local', 'share', 'orca-pet-stage')
+  mkdirSync(tokenDir, { recursive: true })
+  const tokenFile = join(tokenDir, 'auth.token')
+  const oldToken = 'old-token-0123456789abcdef0123456789abcdef'
+  const newToken = 'new-token-abcdef0123456789abcdef0123456789'
+  writeFileSync(tokenFile, `${oldToken}\n`)
+  process.env.HOME = tempHome
+  delete process.env.ORCA_PET_STAGE_TOKEN_PATH
+
+  // Loopback validation checks.
+  process.env.ORCA_PET_STAGE_URL = 'https://evil.example.com'
+  assert.equal(main.resolveStageBaseUrl(), null)
+  process.env.ORCA_PET_STAGE_URL = 'http://127.0.0.1.evil.example:19882'
+  assert.equal(main.resolveStageBaseUrl(), null)
+  process.env.ORCA_PET_STAGE_URL = 'http://user:pass@127.0.0.1:19882'
+  assert.equal(main.resolveStageBaseUrl(), null)
+  process.env.ORCA_PET_STAGE_URL = 'http://127.0.0.1:19882/leak'
+  assert.equal(main.resolveStageBaseUrl(), null)
+  process.env.ORCA_PET_STAGE_URL = 'http://localhost:19882/'
+  assert.equal(main.resolveStageBaseUrl(), 'http://localhost:19882')
+  process.env.ORCA_PET_STAGE_URL = 'http://[::1]:19882'
+  assert.equal(main.resolveStageBaseUrl(), 'http://[::1]:19882')
+  delete process.env.ORCA_PET_STAGE_URL
+  process.env.ORCA_PET_STAGE_PORT = '99999'
+  assert.equal(main.resolveStageBaseUrl(), null)
+  process.env.ORCA_PET_STAGE_PORT = 'abc'
+  assert.equal(main.resolveStageBaseUrl(), null)
+  delete process.env.ORCA_PET_STAGE_PORT
+  assert.equal(main.resolveStageBaseUrl(), 'http://127.0.0.1:19882')
+
+  // Non-loopback URL must never send Authorization or hit fetch.
+  const callsBefore: string[] = []
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    callsBefore.push(String(input))
+    return new Response('{}', { status: 200 })
+  }) as typeof fetch
+  process.env.ORCA_PET_STAGE_URL = 'http://example.com:19882'
+  const host = mockHost({
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.readContext': null,
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+  const blockedWorker = await mountWorker(main, { host })
+  const blockedSnap = await blockedWorker.request('stage.status')
+  assert.equal(blockedSnap.stageOnline, false)
+  assert.equal(blockedSnap.errorKind, 'unreachable')
+  assert.equal(callsBefore.length, 0)
+  await blockedWorker.deactivate()
+  delete process.env.ORCA_PET_STAGE_URL
+
+  // 401 rotates token once and succeeds with fresh token.
+  let rotated = false
+  const stage = installStageFetchMock({ requiredToken: newToken })
+  const innerFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const res = await innerFetch(input, init)
+    if (res.status === 401 && !rotated) {
+      rotated = true
+      writeFileSync(tokenFile, `${newToken}\n`)
+    }
+    return res
+  }) as typeof fetch
+
+  const worker = await mountWorker(main, { host })
+  const okSnap = await worker.request('stage.status')
+  assert.equal(okSnap.stageOnline, true)
+  assert.ok(stage.calls.some((c) => c.headers.authorization === `Bearer ${newToken}`))
+
+  // Persistent wrong token retries at most once per request, never loops.
+  const badToken = 'wrong-token-111111111111111111111111111111'
+  writeFileSync(tokenFile, `${badToken}\n`)
+  main.resetAuthTokenCacheForTesting()
+  const countBeforeAuthFail = stage.calls.length
+  const authFailSnap = await worker.request('stage.status')
+  assert.equal(authFailSnap.stageOnline, false)
+  assert.equal(authFailSnap.errorKind, 'auth_failed')
+  assert.equal(stage.calls.length - countBeforeAuthFail, 1)
+
+  // Restore valid token before checking 403, 302, HTML, missing schema, and version mismatch diagnostics.
+  writeFileSync(tokenFile, `${newToken}\n`)
+  main.resetAuthTokenCacheForTesting()
+
+  // 403 does not retry token reload.
+  stage.setStateOverride(() => new Response(JSON.stringify({ ok: false }), { status: 403 }))
+  const countBefore403 = stage.calls.length
+  const forbiddenSnap = await worker.request('stage.status')
+  assert.equal(forbiddenSnap.errorKind, 'auth_failed')
+  assert.equal(stage.calls.length - countBefore403, 1)
+
+  // 302 redirect treated as port_conflict (never followed).
+  stage.setStateOverride(() => new Response(null, { status: 302, headers: { Location: 'https://evil.example' } }))
+  assert.equal((await worker.request('stage.status')).errorKind, 'port_conflict')
+
+  // Missing schema_version / foreign HTML / version mismatch diagnostics.
+  stage.setStateOverride(() => new Response('<html>other app</html>', { status: 200 }))
+  assert.equal((await worker.request('stage.status')).errorKind, 'port_conflict')
+
+  stage.setStateOverride(() => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+  assert.equal((await worker.request('stage.status')).errorKind, 'port_conflict')
+
+  stage.setStateOverride(() => new Response(JSON.stringify({ schema_version: 1, ok: true }), { status: 200 }))
+  assert.equal((await worker.request('stage.status')).errorKind, 'incompatible')
+
+  stage.setStateOverride(() => new Response(JSON.stringify({ schema_version: 3 }), { status: 200 }))
+  assert.equal((await worker.request('stage.status')).errorKind, 'incompatible')
+
+  // Symlinked token file is ignored cleanly.
+  const targetToken = join(tempHome, 'outside.token')
+  writeFileSync(targetToken, `${newToken}\n`)
+  rmSync(tokenFile, { force: true })
+  symlinkSync(targetToken, tokenFile)
+  main.resetAuthTokenCacheForTesting()
+  stage.setStateOverride(null)
+  const symSnap = await worker.request('stage.status')
+  assert.equal(symSnap.errorKind, 'auth_failed')
 
   await worker.deactivate()
 })
 
-test('handoff redaction catches prefixed keys, quoted values, Basic auth, AIza keys, and skips oversized JSON.parse', () => {
-  const secretSummary =
-    'handoff access_token="my super secret" client_secret=\'abc 123\' db_password=hunter2 Basic dXNlcjpwYXNz AIzaSyA12345678901234567890123456789012'
-  const sanitized = sanitizeInteractionSummary(secretSummary, 120)
-  assert.ok(
-    sanitized === undefined ||
-      (!sanitized.includes('my super secret') &&
-        !sanitized.includes('abc 123') &&
-        !sanitized.includes('hunter2') &&
-        !sanitized.includes('dXNlcjpwYXNz') &&
-        !sanitized.includes('AIzaSyA')),
-    `expected redacted summary, got: ${String(sanitized)}`
+test('filters group-* and missing bot.json folders, isolates per-session tool counts, and redacts handoffs', async () => {
+  assert.equal(
+    main.extractBotFromWorkspace({ id: 'ws-grp', name: 'Team Chat', path: '/virtual/.orca/bots/group-team' }),
+    null
+  )
+  assert.equal(
+    main.extractBotFromWorkspace({ id: 'ws-repo', name: 'Repo', path: '/virtual/projects/my-app' }),
+    null
+  )
+  assert.equal(main.normalizeBotId('undefined'), null)
+
+  const root = makeTempDir('orca-pet-bots-')
+  const botsRoot = join(root, '.orca', 'bots')
+  const validBotDir = join(botsRoot, 'alpha')
+  const helperDir = join(botsRoot, 'stamps')
+  mkdirSync(validBotDir, { recursive: true })
+  mkdirSync(helperDir, { recursive: true })
+  writeFileSync(join(validBotDir, 'bot.json'), JSON.stringify({ id: '1', name: 'Alpha' }))
+  assert.deepEqual(
+    main.extractBotFromWorkspace({ id: 'ws-alpha', name: 'Alpha', path: validBotDir }),
+    { botId: 'alpha', displayName: 'Alpha' }
+  )
+  assert.equal(main.extractBotFromWorkspace({ id: 'ws-stamps', name: 'stamps', path: helperDir }), null)
+
+  // Activity classifier & bidi stripping.
+  assert.equal(classifyToolActivity('read_file\u202e')?.tool, 'read_file')
+  assert.equal(isNoiseTool('update_steps'), true)
+  assert.equal(classifyPromptActivity('/compact keep notes'), 'compacting')
+  assert.equal(isCompactPrompt('explain /compact'), false)
+  assert.equal(normalizeActivityKind('big-task'), 'proud')
+
+  const counter = new TurnToolCounter(8, 2)
+  counter.increment('t1')
+  counter.increment('t2')
+  counter.increment('t3')
+  assert.equal(counter.get('t1'), 0)
+
+  // Handoff detector redacts secrets, tokens, and directory paths (including bidi chars).
+  assert.equal(
+    sanitizeInteractionSummary('Check /Users/alice/private-repo and ~/notes token=abc12345'),
+    'Check [path] and [path] [redacted]'
+  )
+  assert.equal(sanitizeInteractionSummary('/Users/alice/only-path'), undefined)
+  assert.equal(
+    sanitizeInteractionSummary('Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'),
+    undefined
+  )
+  assert.equal(
+    sanitizeInteractionSummary('Review\u202e schema'),
+    'Review schema'
+  )
+  const cmdWithIgnoredFlags = detectInteractionFromCommand({
+    command: `orca orchestration send --from bot:alpha --to bot:beta --cwd /Users/alice/repo --message '--to bot:gamma' --type handoff --subject 'Pass /tmp/check'`,
+    senderBot: 'fallback'
+  })
+  assert.deepEqual(cmdWithIgnoredFlags, {
+    fromBot: 'alpha',
+    toBot: 'beta',
+    kind: 'handoff',
+    summary: 'Pass [path]'
+  })
+  assert.equal(
+    detectInteractionFromPrompt({
+      prompt: `{"from":"bot:alpha","type":"handoff","blob":"${'x'.repeat(20_000)}"}`,
+      inputKind: 'orchestration',
+      recipientBot: 'beta'
+    }),
+    null
   )
 
-  // Oversized JSON prompt (>16KB) must skip JSON.parse cleanly without crashing or hanging
-  const hugeJson = `{"from":"bot:alpha","type":"handoff","blob":"${'x'.repeat(20_000)}"}`
-  const res = detectInteractionFromPrompt({
-    prompt: hugeJson,
-    inputKind: 'orchestration',
-    recipientBot: 'beta'
-  })
-  assert.equal(res, null)
-})
+  const deduper = new InteractionDeduper(3000)
+  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 10_000), true)
+  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 12_999), false)
+  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 13_000), true)
 
-test('worker isolates turn tool counts per session so two parallel 4-tool sessions never trigger big_task', async () => {
+  // Two parallel 4-tool sessions never cross-contaminate into big_task: true.
+  let fakeNow = 500_000
+  main.setClockForTesting(() => fakeNow)
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-1' })
   const host = mockHost({
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/home/dev/.orca/bots/alpha', branch: null, hostId: 'local' }
+          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -1734,10 +1144,8 @@ test('worker isolates turn tool counts per session so two parallel 4-tool sessio
     }
   })
 
-  const calls = installStageFetchMock({ appearanceScope: 'all' })
   const worker = await mountWorker(main, { host })
-  const baseMs = Date.now()
-  main.setClockForTesting(() => baseMs + 5000)
+  fakeNow += 4000
 
   await worker.emit('agent.status.changed', {
     workspaceId: 'ws-alpha',
@@ -1745,7 +1153,7 @@ test('worker isolates turn tool counts per session so two parallel 4-tool sessio
     terminalId: 't1',
     sessionId: 's1',
     state: 'working',
-    receivedAt: baseMs + 5000
+    receivedAt: fakeNow
   })
   await worker.emit('agent.status.changed', {
     workspaceId: 'ws-alpha',
@@ -1753,7 +1161,7 @@ test('worker isolates turn tool counts per session so two parallel 4-tool sessio
     terminalId: 't2',
     sessionId: 's2',
     state: 'working',
-    receivedAt: baseMs + 5000
+    receivedAt: fakeNow
   })
 
   for (let i = 0; i < 4; i += 1) {
@@ -1780,8 +1188,8 @@ test('worker isolates turn tool counts per session so two parallel 4-tool sessio
     terminalId: 't1',
     sessionId: 's1',
     state: 'done',
-    receivedAt: baseMs + 6000,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: baseMs + 6000 }
+    receivedAt: fakeNow + 100,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 100 }
   })
   await worker.emit('agent.status.changed', {
     workspaceId: 'ws-alpha',
@@ -1789,15 +1197,624 @@ test('worker isolates turn tool counts per session so two parallel 4-tool sessio
     terminalId: 't2',
     sessionId: 's2',
     state: 'done',
-    receivedAt: baseMs + 6100,
-    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: baseMs + 6100 }
+    receivedAt: fakeNow + 200,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 200 }
   })
   await flushAsyncWork()
 
-  const doneEvents = calls.filter((c) => c.path === '/event' && c.body?.state === 'done')
-  assert.ok(doneEvents.length >= 1)
-  assert.equal(doneEvents.every((c) => c.body?.big_task === false), true)
-  assert.equal(doneEvents[0].body?.tool_count, 4)
+  const doneEvents = stage.calls.filter((c) => c.path === '/event' && c.body?.state === 'done')
+  assert.equal(doneEvents.length, 2)
+  assert.equal(doneEvents.every((c) => c.body?.tool_count === 4 && c.body?.big_task === false), true)
+
+  // Orchestration handoff via tool.after emits snake_case /interaction without v: 2 or connection_id.
+  await worker.hooks.fire('agent.tool.after', {
+    agent: 'codex',
+    workspaceId: 'ws-alpha',
+    terminalId: 't1',
+    tool: 'bash',
+    input: { command: 'orca orchestration send --to bot:beta --type reply --subject "Done /Users/alice/x"' }
+  })
+  await flushAsyncWork()
+  const ixCall = stage.calls.find((c) => c.path === '/interaction')
+  assert.ok(ixCall)
+  assert.equal(ixCall.body?.from_bot, 'alpha')
+  assert.equal(ixCall.body?.to_bot, 'beta')
+  assert.equal(ixCall.body?.kind, 'reply')
+  assert.equal(ixCall.body?.summary, 'Done [path]')
+  assert.equal('v' in (ixCall.body ?? {}), false)
+  assert.equal('connection_id' in (ixCall.body ?? {}), false)
+
+  // /compact prompt emits v2 working/compacting event without prompt text.
+  await worker.hooks.fire('agent.prompt.before', {
+    agent: 'codex',
+    terminalId: 't1',
+    prompt: '/compact sensitive secret text',
+    inputKind: 'driving'
+  })
+  await flushAsyncWork()
+  const compactCall = stage.calls.find((c) => c.path === '/event' && c.body?.activity === 'compacting')
+  assert.ok(compactCall)
+  assertStrictV2Event(compactCall.body!)
+  assert.equal(compactCall.rawBody?.includes('sensitive secret text'), false)
+
+  // Provisional terminal-ID tool event migrates cleanly on real sessionId arrival without clearing asking.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-alpha',
+    terminalId: 't-prov',
+    tool: 'read_file',
+    input: {}
+  })
+  await flushAsyncWork()
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-prov',
+    terminalId: 't-prov',
+    sessionId: 'sess-real',
+    state: 'working',
+    receivedAt: fakeNow + 300
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-prov',
+    terminalId: 't-prov',
+    sessionId: 'sess-real',
+    state: 'done',
+    receivedAt: fakeNow + 400,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 400 }
+  })
+  await flushAsyncWork()
+  const provClose = stage.calls.find((c) => c.path === '/event' && c.body?.session_id === 't-prov' && c.body?.state === 'idle')
+  assert.ok(provClose)
+  assert.equal('connection_id' in (provClose.body ?? {}), false)
+  const realDone = stage.calls.find((c) => c.path === '/event' && c.body?.session_id === 'sess-real' && c.body?.state === 'done')
+  assert.equal(realDone?.body?.tool_count, 1)
 
   await worker.deactivate()
+})
+
+test('does not clear provisional asking session and suppresses startup-grace and stale done celebrations', async () => {
+  let fakeNow = 800_000
+  main.setClockForTesting(() => fakeNow)
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-g' })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-alpha',
+        branch: '',
+        displayName: 'Alpha',
+        terminals: [{ id: 't-ask', title: 'Alpha' }]
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  // Startup grace (< 3s): active -> done emits idle instead of done celebration.
+  fakeNow += 1000
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-g',
+    sessionId: 'sess-grace',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-g',
+    sessionId: 'sess-grace',
+    state: 'done',
+    receivedAt: fakeNow + 100,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 90 }
+  })
+
+  // Move past startup grace; stale stateStartedAt (> 60s old) emits idle instead of done.
+  fakeNow += 4000
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-st',
+    sessionId: 'sess-stale',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-st',
+    sessionId: 'sess-stale',
+    state: 'done',
+    receivedAt: fakeNow + 100,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow - 120_000 }
+  })
+
+  // Provisional asking session MUST NOT be closed by a subsequent real session working event on same terminal.
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'codex',
+    workspaceId: 'ws-alpha',
+    terminalId: 't-ask',
+    tool: 'ask_question',
+    input: {}
+  })
+  await flushAsyncWork()
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha',
+    paneKey: 'p-ask',
+    terminalId: 't-ask',
+    sessionId: 'sess-ask-real',
+    state: 'working',
+    receivedAt: fakeNow + 200
+  })
+  await flushAsyncWork()
+
+  assert.equal(stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-grace').at(-1)?.body?.state, 'idle')
+  assert.equal(stage.calls.filter((c) => c.path === '/event' && c.body?.session_id === 'sess-stale').at(-1)?.body?.state, 'idle')
+  assert.equal(
+    stage.calls.some((c) => c.path === '/event' && c.body?.session_id === 't-ask' && c.body?.state === 'idle'),
+    false
+  )
+  assert.equal(
+    stage.calls.some((c) => c.path === '/event' && c.body?.session_id === 't-ask' && c.body?.state === 'asking'),
+    true
+  )
+
+  await worker.deactivate()
+})
+
+test('terminal.send detects orchestration handoff without sending raw message text', async () => {
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-ts' })
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-beta', kind: 'folder', name: 'Beta', path: '/virtual/.orca/bots/beta', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-beta',
+        branch: '',
+        displayName: 'Beta',
+        terminals: [{ id: 'term-beta', title: 'Beta' }]
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const decision = await worker.hooks.fire('terminal.send', {
+    terminalId: 'term-beta',
+    text: 'From: bot:alpha\nType: question\nSubject: Check build\n\nSecret raw body content',
+    enter: true,
+    inputKind: 'orchestration'
+  })
+  assert.equal(decision.kind, 'continue')
+  await flushAsyncWork()
+
+  const ix = stage.calls.find((c) => c.path === '/interaction')
+  assert.ok(ix)
+  assert.equal(ix.body?.from_bot, 'alpha')
+  assert.equal(ix.body?.to_bot, 'beta')
+  assert.equal(ix.body?.kind, 'question')
+  assert.equal(ix.body?.summary, 'Check build')
+  assert.equal(ix.rawBody?.includes('Secret raw body content'), false)
+
+  await worker.deactivate()
+})
+
+test('detectInteractionFromTool ignores non-command tools', () => {
+  assert.equal(
+    detectInteractionFromTool({
+      tool: 'read_file',
+      input: { CommandLine: 'orca orchestration send --to bot:beta --type handoff' },
+      senderBot: 'alpha'
+    }),
+    null
+  )
+})
+
+test('preserves asking over terminal over normal under saturation and prevents stale queued events from adopting new connection_id', async () => {
+  let fakeNow = 900_000
+  main.setClockForTesting(() => fakeNow)
+
+  const stage = installStageFetchMock({
+    orcaConnectionState: 'connected',
+    orcaConnectionId: 'conn-1'
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-a', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': {
+        workspaceId: 'ws-a',
+        branch: '',
+        displayName: 'Alpha',
+        terminals: [{ id: 't-sat', title: 'Alpha' }]
+      },
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  fakeNow += 4000
+
+  let gateOpen = false
+  let releaseGate!: () => void
+  let gatePromise = new Promise<void>((resolve) => {
+    releaseGate = () => {
+      gateOpen = true
+      resolve()
+    }
+  })
+  const recordedEvents: Array<Record<string, unknown>> = []
+  const resetGate = () => {
+    gateOpen = false
+    gatePromise = new Promise<void>((resolve) => {
+      releaseGate = () => {
+        gateOpen = true
+        resolve()
+      }
+    })
+  }
+
+  const innerFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const pathname = new URL(url).pathname
+    if (pathname === '/event') {
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {}
+      recordedEvents.push(body)
+      if (!gateOpen) {
+        await gatePromise
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return innerFetch(input, init)
+  }) as typeof fetch
+
+  // 1) Normal saturation (80 working) -> both terminal (done) and asking MUST survive.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-term',
+    sessionId: 'sess-term',
+    state: 'working',
+    receivedAt: fakeNow
+  })
+  for (let i = 0; i < 80; i += 1) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-a',
+      paneKey: `p-n-${i}`,
+      sessionId: `sess-n-${i}`,
+      state: 'working',
+      receivedAt: fakeNow + i
+    })
+  }
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-term',
+    sessionId: 'sess-term',
+    state: 'done',
+    receivedAt: fakeNow + 100,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 95 }
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-ask',
+    sessionId: 'sess-ask-sat',
+    state: 'waiting',
+    receivedAt: fakeNow + 110
+  })
+  await flushAsyncWork(10)
+  releaseGate()
+  await flushAsyncWork(40)
+  assert.equal(recordedEvents.some((e) => e.session_id === 'sess-term' && e.state === 'done'), true)
+  assert.equal(recordedEvents.some((e) => e.session_id === 'sess-ask-sat' && e.state === 'waiting'), true)
+  assert.ok(recordedEvents.filter((e) => e.v === 2).length <= 68)
+
+  // 2) Terminal saturation (72 idle/done) -> asking MUST evict a terminal item and survive.
+  recordedEvents.length = 0
+  resetGate()
+  for (let i = 0; i < 72; i += 1) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-a',
+      paneKey: `p-tw-${i}`,
+      sessionId: `sess-tw-${i}`,
+      state: 'working',
+      receivedAt: fakeNow + 200
+    })
+  }
+  for (let i = 0; i < 72; i += 1) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-a',
+      paneKey: `p-tw-${i}`,
+      sessionId: `sess-tw-${i}`,
+      state: 'done',
+      receivedAt: fakeNow + 210 + i,
+      mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 210 + i }
+    })
+  }
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-ask-2',
+    sessionId: 'sess-ask-wins',
+    state: 'blocked',
+    receivedAt: fakeNow + 300
+  })
+  await flushAsyncWork(10)
+  releaseGate()
+  await flushAsyncWork(40)
+  assert.equal(recordedEvents.some((e) => e.session_id === 'sess-ask-wins' && e.state === 'blocked'), true)
+
+  // 3) Asking saturation (72 waiting) -> terminal (done) MUST NOT evict any queued asking item.
+  recordedEvents.length = 0
+  resetGate()
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-keep-ask',
+    sessionId: 'sess-keep-ask-0',
+    state: 'waiting',
+    receivedAt: fakeNow + 400
+  })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-drop-term',
+    sessionId: 'sess-drop-term',
+    state: 'working',
+    receivedAt: fakeNow + 401
+  })
+  for (let i = 1; i <= 70; i += 1) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-a',
+      paneKey: `p-af-${i}`,
+      sessionId: `sess-af-${i}`,
+      state: 'waiting',
+      receivedAt: fakeNow + 401 + i
+    })
+  }
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-drop-term',
+    sessionId: 'sess-drop-term',
+    state: 'done',
+    receivedAt: fakeNow + 500,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: fakeNow + 495 }
+  })
+  await flushAsyncWork(10)
+  releaseGate()
+  await flushAsyncWork(40)
+  assert.equal(recordedEvents.some((e) => e.session_id === 'sess-drop-term' && e.state === 'done'), false)
+
+  // 4) Disconnect -> offline event -> reconnect with conn-2 (pending_handshake):
+  //    queued conn-1 event is purged; offline event never gains conn-2;
+  //    sync/workspace.changed never carry v:2 or connection_id;
+  //    fresh post-reconnect event carries conn-2; no parent_session_id is fabricated.
+  recordedEvents.length = 0
+  resetGate()
+  for (let i = 0; i < 6; i += 1) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-a',
+      paneKey: `p-c1-${i}`,
+      sessionId: `sess-c1-${i}`,
+      state: 'working',
+      receivedAt: fakeNow + 600 + i
+    })
+  }
+  // Disconnect observed via /state failure -> purges queued conn-1 items immediately.
+  stage.setStateOverride(() => new Response(null, { status: 503 }))
+  const offSnap = await worker.request('stage.status')
+  assert.equal(offSnap.stageOnline, false)
+
+  // Event created while offline must stay without connection_id even after reconnecting.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-offline',
+    sessionId: 'sess-offline',
+    state: 'waiting',
+    receivedAt: fakeNow + 650
+  })
+
+  // Reconnect into pending_handshake with a brand new connection_id.
+  stage.setStateOverride(null)
+  stage.setOrcaConnection('pending_handshake', 'conn-2')
+  const reSnap = await worker.request('stage.status')
+  assert.equal(reSnap.stageOnline, true)
+  assert.equal(reSnap.orcaConnectionState, 'pending_handshake')
+
+  // Fresh event after reconnect carries conn-2.
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-a',
+    paneKey: 'p-after',
+    sessionId: 'sess-after-reconnect',
+    state: 'working',
+    receivedAt: fakeNow + 700
+  })
+
+  await flushAsyncWork(10)
+  releaseGate()
+  await flushAsyncWork(50)
+
+  // Stale conn-1 queued items (sess-c1-4/5) were purged and never stamped with conn-2.
+  const conn1WithConn2 = recordedEvents.filter(
+    (e) => typeof e.session_id === 'string' && e.session_id.startsWith('sess-c1-') && e.connection_id === 'conn-2'
+  )
+  assert.equal(conn1WithConn2.length, 0)
+  assert.equal(recordedEvents.some((e) => e.session_id === 'sess-c1-5'), false)
+
+  // Offline event never adopted conn-2.
+  const offlineDelivered = recordedEvents.find((e) => e.session_id === 'sess-offline')
+  assert.ok(offlineDelivered)
+  assert.equal('connection_id' in offlineDelivered, false)
+
+  // Reconnect sync and workspace.changed never carry v: 2 or connection_id (so pending_handshake cannot turn green).
+  const reconnectSyncs = recordedEvents.filter((e) => e.type === 'sync' || e.type === 'workspace.changed')
+  assert.ok(reconnectSyncs.length >= 1)
+  for (const ev of reconnectSyncs) {
+    assert.equal('v' in ev, false)
+    assert.equal('connection_id' in ev, false)
+  }
+
+  // Fresh event after reconnect carries conn-2 and omits parent_session_id when host omits it.
+  const afterDelivered = recordedEvents.find((e) => e.session_id === 'sess-after-reconnect')
+  assert.ok(afterDelivered)
+  assert.equal(afterDelivered.connection_id, 'conn-2')
+  assert.equal('parent_session_id' in afterDelivered, false)
+
+  // 5) Direct connection_id rotation (conn-2 -> conn-3) with no intermediate offline poll purges queued conn-2 items.
+  recordedEvents.length = 0
+  resetGate()
+  for (let i = 0; i < 6; i += 1) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-a',
+      paneKey: `p-c2-${i}`,
+      sessionId: `sess-c2-${i}`,
+      state: 'working',
+      receivedAt: fakeNow + 800 + i
+    })
+  }
+  stage.setOrcaConnection('pending_handshake', 'conn-3')
+  await worker.request('stage.status')
+  await flushAsyncWork(10)
+  releaseGate()
+  await flushAsyncWork(40)
+  assert.equal(recordedEvents.some((e) => e.session_id === 'sess-c2-5'), false)
+  assert.equal(
+    recordedEvents.some((e) => typeof e.session_id === 'string' && e.session_id.startsWith('sess-c2-') && e.connection_id === 'conn-3'),
+    false
+  )
+
+  await worker.deactivate()
+})
+
+test('aligns emitted session_id verbatim with ORCA_AGENT_SESSION_ID UUID and ORCA_TERMINAL_HANDLE for nested folding', async () => {
+  const agentUuid = '550e8400-e29b-41d4-a716-446655440000'
+  const sessionUuid = '6ba7b810-9dad-11d1-80b4-00c04fd430c8'
+  const termHandle = 'pty-handle-42'
+
+  assert.equal(
+    main.buildSessionIdForEvent({
+      agentSessionId: agentUuid,
+      sessionId: sessionUuid,
+      terminalHandle: termHandle,
+      terminalId: 't-1',
+      paneKey: 'p-1',
+      workspaceId: 'ws-1'
+    }),
+    agentUuid
+  )
+  assert.equal(
+    main.buildSessionIdForEvent({
+      sessionId: sessionUuid,
+      terminalHandle: termHandle,
+      terminalId: 't-1'
+    }),
+    sessionUuid
+  )
+  assert.equal(
+    main.buildSessionIdForEvent({
+      terminalHandle: termHandle,
+      terminalId: 't-1'
+    }),
+    termHandle
+  )
+  assert.equal(
+    main.buildSessionIdForEvent({
+      terminalId: 'term-raw-99',
+      paneKey: 'p-1',
+      workspaceId: 'ws-1'
+    }),
+    'term-raw-99'
+  )
+  assert.equal(main.buildSessionIdForEvent({ paneKey: 'p-1', workspaceId: 'ws-1' }), 'pane:p-1')
+  assert.equal(main.buildSessionIdForEvent({ workspaceId: 'ws-1' }), 'ws:ws-1')
+  assert.equal(main.buildSessionIdForEvent({ terminalHandle: 'bad/handle', terminalId: 't-ok' }), 't-ok')
+
+  const capturedEvents = new Map<string, (payload: unknown) => Promise<void> | void>()
+  const fakeOrca = {
+    api: { major: 1, minor: 10 },
+    commands: { register: () => ({ dispose() {} }) },
+    events: {
+      on: (name: string, handler: (payload: unknown) => Promise<void> | void) => {
+        capturedEvents.set(name, handler)
+        return { dispose() {} }
+      }
+    },
+    hooks: { on: () => ({ dispose() {} }) },
+    host: {
+      has: () => true,
+      call: async (method: string) => {
+        if (method === 'workspace.list') {
+          return {
+            workspaces: [
+              { id: 'ws-a', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+            ],
+            truncated: false
+          }
+        }
+        if (method === 'workspace.readContext') {
+          return { workspaceId: 'ws-a', branch: '', displayName: 'Alpha', terminals: [] }
+        }
+        if (method === 'agents.list') {
+          return { agents: [] }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { handle: () => ({ dispose() {} }), post: () => {} },
+    storage: {},
+    settings: {},
+    secrets: {},
+    grantedCapabilities: ['workspace:read', 'agent:read'],
+    log: () => {}
+  }
+
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-align' })
+  await main.default(fakeOrca as unknown as Parameters<typeof main.default>[0])
+
+  const onAgentStatus = capturedEvents.get('agent.status.changed')
+  assert.ok(onAgentStatus)
+  const now = Date.now()
+  await onAgentStatus({
+    workspaceId: 'ws-a',
+    paneKey: 'p-uuid',
+    terminalId: 't-uuid',
+    agentSessionId: agentUuid,
+    sessionId: sessionUuid,
+    terminalHandle: termHandle,
+    state: 'working',
+    receivedAt: now
+  })
+  await onAgentStatus({
+    workspaceId: 'ws-a',
+    paneKey: 'p-handle',
+    terminalId: 't-handle',
+    terminalHandle: termHandle,
+    state: 'waiting',
+    receivedAt: now + 10
+  })
+  await onAgentStatus({
+    workspaceId: 'ws-a',
+    paneKey: 'p-term',
+    terminalId: 't-raw-only',
+    state: 'working',
+    receivedAt: now + 20
+  })
+  await flushAsyncWork()
+
+  const v2Events = stage.calls.filter((c) => c.path === '/event' && c.body?.v === 2)
+  assert.equal(v2Events.some((c) => c.body?.session_id === agentUuid), true)
+  assert.equal(v2Events.some((c) => c.body?.session_id === termHandle), true)
+  assert.equal(v2Events.some((c) => c.body?.session_id === 't-raw-only'), true)
+  assert.equal(v2Events.some((c) => typeof c.body?.session_id === 'string' && c.body.session_id.startsWith('term:')), false)
+
+  await main.deactivate()
 })

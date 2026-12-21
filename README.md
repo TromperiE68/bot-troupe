@@ -1,204 +1,201 @@
-# Orca Pet Stage
+# AI Pet Stage
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-Native macOS interactive 16-bit pixel desktop pets (`OrcaPetStage`) + Orca v2 bridge plugin (`local.orca-pet-stage`).
+Give your AI agents a pixel desktop pet.
 
-- **Zero Accessibility & Zero Screen Recording permissions required** — uses lightweight native `NSPanel` overlays and standard window metadata; never captures your screen or steals keyboard focus.
-- **Zero hardcoded character lists & zero required external assets** — ships built-in CoreGraphics 16-bit pixel companions while automatically discovering `~/.orca/bots/*/bot.json` bots and `.codex-pet` sprite packs.
-- **Smart Edge Docking (Never Blocks Your Chat Input)** — docks to bottom-right on wide windows (`>= 1280pt`), bottom-left on medium windows (`760–1279pt`), or above the composer on narrow windows.
+**AI Pet Stage** (`OrcaPetStage.app`) is a native macOS desktop pet app for local AI coding tools. It runs standalone without Orca, connects to 7 AI tools through local hooks, and offers an optional Orca bridge plugin when you also use Orca.
 
-> **Demo / Showcase Slots**:
-> - _[Screenshot / GIF: Wide-screen bottom-right edge docking + dark-mode retro speech bubbles]_
-> - _[Video: Walkthrough — install, drag-to-pin, tool activities, and voice sync]_
+> Compatibility note: the app display name is **AI Pet Stage**. The bundle filename (`OrcaPetStage.app`), bundle ID (`com.local.orca-pet-stage`), config directory (`~/.config/orca-pet-stage/`), and data directory (`~/.local/share/orca-pet-stage/`) stay unchanged so existing installs keep working.
 
 ## Quick Start
 
-**Requirements**: macOS 13+ (Apple Silicon / Intel), Orca desktop app (`>= 1.4.300`), Xcode Command Line Tools (`swift` 5.9+ to build; Swift 6 / Xcode 16+ for `swift test`).
+**Requirements**: macOS 13+ (Apple Silicon or Intel). Building from source requires Xcode Command Line Tools (`swift` 5.9+; Swift 6 / Xcode 16+ for `swift test`). Installing from a prebuilt bundle via `--app-bundle <path>` does not require Xcode Command Line Tools. Orca is not required.
 
 ```bash
-git clone https://github.com/TromperiE68/orca-pet-stage.git
-cd orca-pet-stage
-
-# 1. Build & install OrcaPetStage.app + LaunchAgent + Orca plugin
+# Build and install AI Pet Stage standalone (does not install the Orca plugin)
 ./scripts/install.sh
 
-# 2. Verify health, auth guard, /state fields, privileged keys, and plugin provenance
-./scripts/smoke.sh
+# Or install from a prebuilt .app bundle
+./scripts/install.sh --app-bundle /path/to/OrcaPetStage.app
+
+# Preview and install hooks for detected AI tools (optional CLI path)
+python3 ./scripts/integrate-tools.py status
+python3 ./scripts/integrate-tools.py install all --dry-run
+python3 ./scripts/integrate-tools.py install all
 ```
 
-**3-Step Check inside Orca**:
-1. Open **Pet Stage** in Orca's right sidebar and confirm the status shows **Running / 运行中**.
-2. Click **Demo / 演示** to summon 3 pixel pets into the safe edge tray.
-3. **Click** a pet to interact, **drag** to pin (`Esc` cancels) or snap to the left/right screen edge for half-body peek, or **Right-Click / `Ctrl+Click`** for the menu.
+You can also connect tools from the native Pet Settings window (`⌘,` or menu bar icon → Settings… → Pets). Every hook write previews a redacted diff and saves a private `0600` backup first.
 
-## Highlights
+Hooks always call the stable installed helper:
 
-- **Per-Pet Independent Transparent `NSPanel`**:
-  - `.borderless` + `.nonactivatingPanel` windows with tight core-torso hit testing (`60% × 84%`) so transparent padding never swallows clicks.
-  - Retro 16-bit pixel speech clouds render in independent click-through panels strictly above sprites, with **Dark/Light adaptation**, **top-of-screen flip**, **multi-bubble anti-collision**, and **150ms spring pop-in**.
-- **8 Fine-Grained Activities & Big-Task Crown**:
-  - `thinking`, `reading`, `coding`, `running_cmd`, `searching`, `compacting`, `asking` (amber highlight, stays bright without fading until resolved), and `proud` (celebration crown for ~5s after a successful turn with `>= 8` tool calls).
-  - Tool-call counters are tracked per `(host, session)` inside a `0700` temp directory (`$TMPDIR/orca-pet-stage-turns` or `~/.local/share/orca-pet-stage/turns`), deduplicated by call ID, and reset on new turn, failure, interrupt, or stop.
-- **Cross-Bot Interactions & `POST /interaction`**:
-  - `POST /interaction` (alias `POST /handoff`) renders pixel dashed links and flying icons between active bots for `handoff`, `question`, `reply`, `dispatch`, `worker_done`, and `collab`.
-  - Send from any script with `./scripts/notify-stage.sh --handoff <fromBot> <toBot> [kind] [summary]` (summary truncated to `<= 80` chars, control chars stripped).
-- **Desktop Polish**:
-  - **`⌥ Option` Hover Passthrough** (`optionPassthroughEnabled`): hold `Option` while hovering a pet to temporarily turn it translucent and click straight through to the app underneath.
-  - **Edge Peek** (`edgePeekEnabled`): drag to the left or right outer screen edge (shared multi-monitor seams ignored) to tuck half-body aside and peek out on hover.
-  - **Fullscreen Hide** (`hideInFullscreen`): hides automatically over fullscreen video/slides while staying visible over allowlisted AI host windows.
-  - **Native Procedural Alert Sounds** (`askingSoundEnabled` default `true`, `doneSoundEnabled` default `false`): 44.1kHz 16-bit mono PCM synthesized in memory (`NSSound(data:)`) with zero bundled audio files; `done` stays off by default so it never competes with TTS.
-  - Honors macOS **Reduce Motion** and **Low Power Mode**; idles at ~9Hz and sleeps at **0% render CPU** when hidden.
-- **Hardened Local HTTP Security (`127.0.0.1:19882`)**:
-  - Loopback-only binding, strict `Host` / `Origin` / `Sec-Fetch-Site` validation, `Content-Type: application/json`, 256KB body cap, 5s idle timeout, 32 max connections, and a 32-byte random Bearer token at `~/.local/share/orca-pet-stage/auth.token` (`0600`).
-  - Privileged fields (`ttsStatusUrl`, `ttsSpeakUrl`, `ttsSpeakCommand`, `petsDirs`, `allowNonLoopbackTts`, `customHostApps`, `crosspetBridgeEnabled`, `crosspetStateDir`, and filesystem paths in `botPets`) can **only** be set in local `~/.config/orca-pet-stage/config.json` or env vars—HTTP `POST /config` returns `403 forbidden_config_fields`.
-  - `GET /health` omits plaintext config; `GET /state` redacts the local home path, omits historical transcripts, and exposes `active_interactions`, `fullscreen_hidden`, and `option_passthrough`.
+```text
+~/.local/share/orca-pet-stage/bin/notify-stage.sh
+```
 
-## One-Click Tool Integration (7 AI Tools)
+`StageHelper` sits beside it in the same directory. Nothing in production points into your git clone, so moving or deleting the source checkout does not affect the app or installed hooks.
 
-Use `scripts/integrate-tools.py` (pure Python 3 standard library, zero dependencies) to safely attach or remove `orca-pet-stage` hooks:
+Optional Orca bridge: if you use Orca (`>= 1.4.300`), opt in explicitly:
 
 ```bash
-# Detect installed tools and hook status (supports --json)
+./scripts/install.sh --with-orca-plugin
+```
+
+`install.sh` never installs, enables, or approves the Orca plugin by default. Even with `--with-orca-plugin`, permission fingerprints are never auto-approved; approve the plugin manually inside Orca when prompted.
+
+Uninstall:
+
+```bash
+# Revokes managed hooks (and the optional Orca plugin if present) before removing binaries.
+# Keeps config.json, state.json, and backups.
+./scripts/uninstall.sh
+
+# Also delete config, state, auth token, logs, and backups
+./scripts/uninstall.sh --purge
+```
+
+## Supported AI Tools & Host Apps
+
+AI Pet Stage tracks two separate registries: 7 first-class AI tools (the agents emitting hook events) and 11 built-in desktop host presets (the macOS apps whose windows pets follow and activate).
+
+### 7 First-Class AI Tools (Harnesses)
+
+Defined in `HarnessID.sevenTools` (`StageContracts.swift`) and configured by `HookInstaller` / `scripts/integrate-tools.py`.
+
+| Tool | ID / Installer key | Config path | Events & notes |
+| --- | --- | --- | --- |
+| Codex | `codex` / `codex` | `~/.codex/hooks.json` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `Interrupt`. Never edits `config.toml`; run `/hooks` inside Codex to trust newly added hooks before events fire. |
+| Claude Code | `claude-code` / `claude` | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `Stop`, `StopFailure`, `PreCompact`, `Notification` (timeout `5s`). |
+| DeepSeek Harness | `deepseek-harness` / `dsh` | `~/.dsh/hooks.json` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `PreCompact`, `Notification`, `Stop`, `Interrupt`. Requires a hook bridge plugin (e.g. `@deepseek-ai/dsh-hooks-codex`) to load `hooks.json`; not installed automatically. |
+| Antigravity | `antigravity` / `antigravity` | `~/.gemini/config/hooks.json` | Writes only under top-level `"orca-pet-stage"`: `PreInvocation`, `PostToolUse`, `Stop` (no `PreToolUse`). Always outputs `{}` and fails open. Separate from Gemini CLI. |
+| Cursor | `cursor` / `cursor` | `~/.cursor/hooks.json` | `version: 1`, `failClosed: false`, timeout `2s`. Events: `beforeSubmitPrompt` (prints `{"continue": true}`), `postToolUse`, `postToolUseFailure`, `preCompact`, `stop`. |
+| Gemini CLI | `gemini-cli` / `gemini` | `~/.gemini/settings.json` | `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, `PreCompress`, `Notification` (timeout `5000ms`). Always outputs `{}`. Separate from Antigravity. |
+| OpenCode | `opencode` / `opencode` | `~/.config/opencode/plugins/orca-pet-stage.js` | Non-blocking ESM plugin spawning the stable helper directly without a shell; forwards session, tool, permission, question, and file-edit events. |
+
+Orca (`orca`) is separate from the 7 tools above: it is an optional multi-bot bridge extension installed only with `--with-orca-plugin`. Unknown or custom emitters isolate into the `external` namespace.
+
+### 11 Built-In Desktop Host Presets
+
+Defined in `WindowTrackerCore.defaultHostPresets` (covering 13 bundle IDs), plus 13 additional candidate terminal/editor bundle IDs (`26` trusted bundle IDs total).
+
+| Group | Preset | Bundle ID(s) | Status |
+| --- | --- | --- | --- |
+| AI / workspace apps (6) | Orca | `com.stablyai.orca` | Verified (`Info.plist`) |
+| AI / workspace apps (6) | Codex | `com.openai.codex` | Verified (`Info.plist`) |
+| AI / workspace apps (6) | Claude | `com.anthropic.claudefordesktop` | Candidate |
+| AI / workspace apps (6) | DeepSeek Harness | `com.deepseek.dsh` | Verified (`Info.plist`) |
+| AI / workspace apps (6) | Cursor | `com.todesktop.230313mzl4w4u92` | Candidate |
+| AI / workspace apps (6) | Antigravity | `com.google.antigravity` | Verified (`Info.plist`) |
+| Terminal / editor apps (5) | Terminal | `com.apple.Terminal` | Verified (`Info.plist`) |
+| Terminal / editor apps (5) | iTerm2 | `com.googlecode.iterm2` | Candidate |
+| Terminal / editor apps (5) | Ghostty | `com.mitchellh.ghostty` | Candidate |
+| Terminal / editor apps (5) | Warp | `dev.warp.Warp-Stable`, `dev.warp.Warp-Preview` | Candidate |
+| Terminal / editor apps (5) | VS Code | `com.microsoft.VSCode`, `com.microsoft.VSCodeInsiders` | Candidate |
+
+13 additional candidate bundle IDs accepted for host tracking and activation: `org.alacritty`, `net.kovidgoyal.kitty`, `com.github.wez.wezterm`, `co.zeit.hyper`, `org.tabby`, `com.exafunction.windsurf`, `dev.zed.Zed`, `com.jetbrains.intellij`, `com.jetbrains.pycharm`, `com.jetbrains.WebStorm`, `com.jetbrains.goland`, `com.jetbrains.CLion`, `com.jetbrains.RustRover`.
+
+CLI tools running inside a terminal or editor (for example Gemini CLI, OpenCode, or Claude Code in a shell) bind to the real ancestor GUI app (`host_bundle`, `host_pid`, `host_started_at`). Over SSH, tmux, screen, or Zellij, host binding is suppressed: active pets appear temporarily with an `Unrecognized terminal` hint instead of guessing Orca.
+
+Double-clicking a pet verifies the running process's UID, regular top-level `.app` path, `Info.plist` bundle ID, and `(host_pid, host_started_at)` start timestamp before activating. It never launches apps or guesses by name, and does not guarantee switching to a specific tab. Custom reverse-DNS bundle IDs can be added locally via `customHostApps` in `config.json`.
+
+## Product Overview
+
+- Persistent menu bar icon & unified menu: A 16×16 (`32×32` at 2×) pixel icon stays in the macOS menu bar. It uses a monochrome template when idle or paused, and switches to amber with a `!` badge when any session is `asking` (with accessible counts). The menu bar menu and pet right-click menu share the same model: up to 5 sessions per tool (overflow opens Settings), skin switcher, pin/hide/unpeek, jump to host app, pause for 1 hour / resume, recall all pets, Settings… (`⌘,`), and Quit (`⌘Q`).
+- Native 3-tab Settings window: There is no local web admin page. The native app is the single writer of `config.json` (`⌘1`/`⌘2`/`⌘3` switch tabs, `⌘W` hides without quitting, `Esc` closes sheets, `orcapet://settings` reopens it):
+  - Pets: 7 tool cards (detected/verified first; cards turn green only after a real authenticated v2 event handshake and remain amber while waiting), optional Orca card when detected or connected, redacted diff preview with `0600` backup before hook writes, skin picker, and reversible Orca stand-in option.
+  - Behavior (4 controls):
+    1. Appear: `Follow AI apps` (default) / `Always on desktop`.
+    2. Alerts: chime when waiting (default on) and when done (default off). PCM audio (`44.1kHz` 16-bit mono) is synthesized in memory with no bundled sound files.
+    3. Voice: `Off` / `System` (`AVSpeechSynthesizer`) / `Custom…` (loopback HTTP URL or direct-argv command requiring local confirmation).
+    4. Launch at login: macOS 13+ `SMAppService.mainApp`.
+  - Advanced (5 rows): open `config.json` (with built-in v2 field reference), open pet assets directory, copy redacted diagnostics, uninstall all hooks, reset all state.
+- Multi-session aggregation & TTL watchdog:
+  - Sessions aggregate strictly by `(harness, session_id)` inside the app; `notify-stage.sh` and `StageHelper` remain stateless. Only Orca expands named bot namespaces (`orca:<slug>`).
+  - Priority arbitration: `asking > failed > working > done > idle`, then newest `occurred_at_ms`, then `event_id`, then canonical session key.
+  - Concurrent session badge `×N` counts only `asking` and `working`, appears when `count >= 2` (capped at `×99+`, amber when `asking`).
+  - Speech bubbles show only the sanitized directory `basename` (max 24 chars, separators/control/bidi characters stripped), never full paths.
+  - Watchdog TTLs run on a continuous clock that advances during sleep: `asking` `600s`, `working` `180s`, `failed` `12s`, `done` `6s`, `idle` `0s`. Active session capacity is `512` (full table rejects new sessions without evicting `asking`).
+- 8 activity states: `thinking`, `reading`, `coding`, `running_cmd`, `searching`, `compacting`, `asking`, and `proud`. `asking` stays bright until resolved and blocks lower-priority bubbles and speech overlays. Stationary `working` poses remain separate from horizontal walking sprites.
+- Desktop controls: Drag to pin (`Esc` cancels) or snap to outer left/right screen edges for half-body peek (shared multi-monitor seams are ignored). Hold `⌥ Option` while hovering to click through to the window underneath. Pets hide automatically over fullscreen non-host apps and run under a single-instance lock. Quitting never respawns the app (`KeepAlive=false`).
+
+## Skins & Assets
+
+Skins are strictly decoupled from tool identity. Choosing a skin changes visual appearance only; it never renames a tool, auto-binds packs by name, or infers which model runs behind a tool.
+
+- Built-in procedural pixel companions: 7 distinct abstract CoreGraphics silhouettes shipped in code, requiring zero external artwork.
+- User custom `.codex-pet` packs: Discovered from `~/.config/orca-pet-stage/pets` (plus local `petsDirs` entries and Orca custom sidekick directories when present). User packs cannot claim reserved harness IDs or shadow preinstalled packs.
+- Optional independent `model-pets` shared skins: Runtime scans `OrcaPetStage.app/Contents/Resources/model-pets/<asset-id>/` dynamically (up to `128` entries) for `pet.json` + static lossless `spritesheet.webp` (`19` rows / `113` frames, `64×70` logical at `3×` = `192×210` physical). Any tool can select any installed pack as `model:<asset-id>`.
+
+Formal releases (`scripts/package-release.sh`) validate `assets/model-pets/manifest.json` fail-closed (SHA-256 digests, approved/public/non-retracted status, non-NC licenses). Missing packs fall back to procedural companions unless `--require-model-pets` is passed.
+
+## Optional Orca Bridge Plugin
+
+`plugin/` provides `local.orca-pet-stage` (Orca `>= 1.4.300`) as an optional extension:
+
+- Declares read-only permissions (`workspace:read`, `agent:read`) and 4 non-blocking `onError: "pass"` hooks (`agent.tool.before`, `agent.tool.after`, `agent.prompt.before`, `terminal.send`).
+- The right-sidebar card contains only runtime status (connected harness count, active session count, persistent errors), Open Pet Settings (`POST /ui/open-settings`, empty body), and Split Orca bots (`POST /orca/presentation`, boolean intent only).
+- Does not install itself, auto-approve permissions, write `config.json`, or aggregate sessions.
+
+## CLI & Direct Usage
+
+```bash
+# Inspect hook status (supports --json)
 python3 ./scripts/integrate-tools.py status
 
-# Preview edits without touching files
-python3 ./scripts/integrate-tools.py install all --dry-run
-
-# Install hooks (creates .bak.<timestamp> preserving original file mode; idempotent)
-python3 ./scripts/integrate-tools.py install all
+# Install or remove hooks for one tool or all detected tools
 python3 ./scripts/integrate-tools.py install claude
-
-# Remove only orca-pet-stage entries, keeping all other user config intact
 python3 ./scripts/integrate-tools.py uninstall all
+
+# Send manual status, bubble, or handoff events through the installed stable helper
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --state working --activity coding --cwd-basename my-repo
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --bubble "Ready for review" --duration 6
+~/.local/share/orca-pet-stage/bin/notify-stage.sh --handoff agent-a agent-b handoff "Pass checks"
 ```
 
-| Tool | Config Path | Hook Events & Notes |
-| --- | --- | --- |
-| `claude` | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `Stop`, `StopFailure`, `PreCompact`, `Notification` (timeout `5s`). |
-| `codex` | `~/.codex/hooks.json` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `Interrupt`. Run `/hooks` in Codex to trust new hooks. Legacy top-level `notify` (`--codex-notify '<json>'`) also stays compatible. |
-| `antigravity` | `~/.gemini/config/hooks.json` | Writes only under top-level key `"orca-pet-stage"`. Registers `PreInvocation`, `PostToolUse`, `Stop` (no `PreToolUse`); always prints `{}` and fails open. |
-| `cursor` | `~/.cursor/hooks.json` | `version: 1`, `failClosed: false`, timeout `2s`. Events: `beforeSubmitPrompt` (prints `{"continue": true}`), `postToolUse`, `postToolUseFailure`, `preCompact`, `stop`. |
-| `gemini` | `~/.gemini/settings.json` | `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, `PreCompress`, `Notification` (timeout `5000ms`); outputs `{}`. |
-| `dsh` | `~/.dsh/hooks.json` | Skipped by `install all` unless `~/.dsh` exists; works with DSH hook bridge plugins (e.g. `@deepseek-ai/dsh-hooks-codex`). |
-| `opencode` | `~/.config/opencode/plugins/orca-pet-stage.js` | Non-blocking ESM forwarding plugin for session/tool/permission events; removed cleanly by `uninstall opencode`. |
+Handoff summaries are capped at `80` characters with control characters stripped. Manual CLI invocations cannot trigger a hook handshake.
 
-### Direct CLI (`scripts/notify-stage.sh`)
+## Security & Privacy
+
+- Zero Accessibility & zero Screen Recording permissions: uses transparent non-activating `NSPanel` windows and standard macOS process/window metadata.
+- Loopback HTTP (`127.0.0.1:19882`): binds strictly to IPv4 loopback; requires a `0600` Bearer token (`~/.local/share/orca-pet-stage/auth.token`, passed via header/fd and never in argv) on every endpoint except minimal public `GET /health` (`401` if unauthenticated), validates `Host`, `Origin`, and `Sec-Fetch-Site`, enforces `Content-Type: application/json` on write endpoints (except empty-body `POST /ui/open-settings`), caps request bodies at `256 KiB`, uses a `5s` idle timeout, and limits concurrency to `32` connections.
+- HTTP config write guard: the native app process itself is the sole writer of `config.json`. Any request to `* /config` is unconditionally rejected with `403 config_write_forbidden` (`401` if unauthenticated), without parsing or mutating configuration. See [docs/security.md](./docs/security.md) for the full route authorization matrix.
+- External events & TTS isolation: external events cannot modify configuration or execute local TTS commands. Custom TTS URLs default to loopback-only with redirects disabled. Custom TTS commands execute directly as executable path + argv (no shell or interpreter wrappers) and require local revision-bound confirmation stored in `~/.local/share/orca-pet-stage/state/tts-command-trust.json` (`0600`); self-reported hashes inside `config.json` are never auto-trusted.
+- Minimal stored data & redaction: v2 `POST /event` rejects sensitive keys (`prompt`, `message`, `last_assistant_message`, `last-assistant-message`, `transcript`, `tool_input`, `tool_output`, `args`, `arguments`, `stdout`, `stderr`, `cwd`, `full_path`, `env`, `command`, `token`, `authorization`, `api_key`, `secret`). The app does not log tokens, raw payloads, `session_id`, full directory paths, or prompts. Hook configs, state, and backups use `0700`/`0600` atomic writes with symlink and hardlink rejection.
+- No restricted bundled assets: contains no third-party restricted sprites or audio files.
+
+## Verification & Documentation
 
 ```bash
-# Generic status with activity, tool metadata, and host app
-./scripts/notify-stage.sh --bot my-agent --state working --activity coding --tool edit_file --tool-count 3 --host-app orca
-
-# Big-task completion (sets activity=proud)
-./scripts/notify-stage.sh --bot my-agent --state done --big-task --message "All checks green"
-
-# Standalone bubble or cross-bot handoff
-./scripts/notify-stage.sh --bot my-agent --bubble "Ready for review" --duration 6
-./scripts/notify-stage.sh --handoff agent-a agent-b handoff "Pass baseline checks"
-```
-
-All hook calls read `~/.local/share/orca-pet-stage/auth.token` over `127.0.0.1:19882` (Bearer header via fd, never exposed in `argv`), enforce bounded stdin reads so unclosed host pipes never hang, and use short curl timeouts (`--connect-timeout 0.5 --max-time 1.2`).
-
-## Local Configuration (`~/.config/orca-pet-stage/config.json`)
-
-All fields are optional. Click **Refresh / 刷新** in the sidebar (`POST /reload`) after editing local `config.json`.
-
-```json
-{
-  "enabled": true,
-  "hostMode": "hosts",
-  "customHostApps": [],
-  "language": "auto",
-  "spriteScale": 1.0,
-  "bubbleDurationSec": 7.0,
-  "dockEdge": "auto",
-  "bottomSafeInset": 156.0,
-  "roamRadiusPt": 75.0,
-  "showDiscoveredBots": false,
-  "appearanceScope": "all",
-  "engagedWindowSec": 600,
-  "maxConcurrentPets": 3,
-  "edgePeekEnabled": true,
-  "hideInFullscreen": true,
-  "optionPassthroughEnabled": true,
-  "askingSoundEnabled": true,
-  "doneSoundEnabled": false,
-  "interactionEffectsEnabled": true,
-  "crosspetBridgeEnabled": false,
-  "crosspetStateDir": "/tmp/crosspet",
-  "ttsStatusUrl": null,
-  "ttsSpeakUrl": null,
-  "ttsSpeakCommand": null,
-  "allowNonLoopbackTts": false,
-  "ttsSpeakEnabled": true,
-  "ttsSpeakEmotion": "neutral",
-  "clickCooldownSec": 3.5,
-  "clickPhrases": null,
-  "botClickPhrases": {}
-}
-```
-
-### Safe HTTP Keys (v0.4.0 Additions)
-
-| Field (`camelCase` / `snake_case`) | Default | Notes |
-| --- | --- | --- |
-| `edgePeekEnabled` / `edge_peek_enabled` | `true` | Snap to left/right outer screen edges and peek out on hover. |
-| `hideInFullscreen` / `hide_in_fullscreen` | `true` | Auto-hide over fullscreen non-agent apps (AI hosts stay exempted). |
-| `optionPassthroughEnabled` / `option_passthrough_enabled` | `true` | Hold `⌥ Option` over a pet to temporarily click through. |
-| `askingSoundEnabled` / `asking_sound_enabled` | `true` | Play native alert chime when a bot enters `asking`. |
-| `doneSoundEnabled` / `done_sound_enabled` | `false` | Play soft two-note chime on completion (off by default to avoid clashing with TTS). |
-| `interactionEffectsEnabled` / `interaction_effects_enabled` | `true` | Show dashed link and icon animations for cross-bot interactions. |
-
-### Privileged Local-Only Keys (Rejected on HTTP `POST /config` with `403`)
-
-| Field | Default | Notes |
-| --- | --- | --- |
-| `customHostApps` | `[]` | Extra desktop bundle IDs or app names for `hostMode: "hosts"`. |
-| `crosspetBridgeEnabled` / `crosspet_bridge_enabled` | `false` | Optional read-only bridge watching CrossPet `*-state.json` files. |
-| `crosspetStateDir` / `crosspet_state_dir` | `"/tmp/crosspet"` | Symlink-rejected directory; caps file size (`<= 65536B`), mtime (`<= 600s`), and timestamp skew (`<= 30s`). |
-| `ttsStatusUrl` / `ttsSpeakUrl` / `ttsSpeakCommand` / `allowNonLoopbackTts` / `petsDirs` | `null` | Loopback-only by default (redirects disabled); `ttsSpeakCommand` runs directly via `Process`, never via shell. |
-
-## Multi-Host Desktop Agents & Standalone Docking
-
-| `hostMode` | Behavior |
-| --- | --- |
-| `"hosts"` (default) | Tracks the frontmost matched desktop agent window and hides on unrelated apps. |
-| `"orca"` | Tracks Orca (`com.stablyai.orca`) only. |
-| `"standalone"` | Docks inside the active screen's `visibleFrame` with no Orca window required; sleeps at 0% render CPU when idle/hidden. |
-
-Built-in presets: Orca (`com.stablyai.orca`), Codex (`com.openai.codex`), Claude Desktop (`com.anthropic.claudefordesktop`), DeepSeek Harness (`com.deepseek.dsh`). External events (anything without `"source": "orca"`) are isolated from Orca's 10-second `sync` reconciliation and expire automatically after a 20-minute TTL unless refreshed or cleared by `done` / `failed` / `idle`.
-
-## Optional Voice Setup: GPT-SoVITS & Fish Audio
-
-Pets run silently by default. For quick testing without extra services, set `"ttsSpeakCommand": "/usr/bin/say {text}"`.
-
-- **Local self-hosted — [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)**: point `ttsStatusUrl` (`http://127.0.0.1:18080/status`) and `ttsSpeakUrl` (`http://127.0.0.1:18080/enqueue`) at your local queue for chunk-by-chunk voice/bubble sync.
-- **Cloud hosted — [Fish Audio](https://fish.audio/)**: run a small local script reading `FISH_API_KEY`, `ORCA_PET_BOT`, and `ORCA_PET_TEXT`, streaming via `https://api.fish.audio/v1/tts` into `afplay`, and set `"ttsSpeakCommand": "/usr/bin/python3 ~/.config/orca-pet-stage/fish_say.py"`. Keep API keys outside version control and respect voice licensing terms.
-
-## Architecture & Common Commands
-
-- **`stage-app/`** (Swift Package, macOS 13+, zero third-party dependencies): core state machine, window tracking, CrossPet read-only bridge parser, `NSPanel` sprites/bubbles, `InteractionOverlayPanel`, `ActivityBadgeRenderer`, `AlertSoundPlayer`, and hardened `LocalHTTPServer`.
-- **`plugin/`** (Orca v2 `trusted-worker` plugin `local.orca-pet-stage`): token-authenticated bridge and minimalist right-sidebar controls.
-
-```bash
-# Offline app + plugin verification (Swift tests, release build, plugin validate/test/check/tsc)
+# Offline app tests, release build, Orca plugin checks, hook tests, and optional shellcheck/tsc
 ./scripts/check.sh
 
-# Offline CLI & 7-tool installer test suite (temp fake HOME + mock HTTP server)
+# Isolated 7-tool hook installer & StageHelper tests (fake HOME + ephemeral loopback listeners)
 bash ./scripts/test-tools.sh
 
-# Build & install locally
-./scripts/install.sh
+# README consistency gate against Swift source registries
+bash ./scripts/test-docs.sh
 
-# Read-only runtime & security smoke check
+# Standalone read-only runtime smoke check (zero Orca required; GET /health and GET /state only)
 ./scripts/smoke.sh
-
-# Uninstall (preserves state.json; pass --purge to remove everything)
-./scripts/uninstall.sh
 ```
 
-## License & Acknowledgments
+| Document | Scope |
+| --- | --- |
+| [docs/connect.md](./docs/connect.md) | Hook installer, backups, rollback, and `--connection-id` handshake |
+| [docs/events.md](./docs/events.md) | `POST /event` v2 wire contract and sensitive field denylist |
+| [docs/sessions.md](./docs/sessions.md) | `(harness, session_id)` aggregation, TTLs, and `SessionStore` |
+| [docs/hosts.md](./docs/hosts.md) | Host presets, process verification, and focus activation |
+| [docs/pets.md](./docs/pets.md) | Skin discovery, `model-pets` contract, and security checks |
+| [docs/settings.md](./docs/settings.md) | Native 3-tab Settings window and TTS trust confirmation |
+| [docs/menu.md](./docs/menu.md) | Menu bar icon, unified menu, single instance, and login item |
+| [docs/stage.md](./docs/stage.md) | Stage projection, locomotion rules, and recall recovery |
+| [docs/orca.md](./docs/orca.md) | Optional Orca bridge plugin protocol and error states |
+| [docs/config.md](./docs/config.md) | `config.json` / `state.json` schema v2 and v1 migration |
+| [docs/adapters.md](./docs/adapters.md) | `StageHelper` hook normalizer and loopback transport |
+| [docs/release.md](./docs/release.md) | Standalone install, uninstall, `model-pets` manifest, and packaging |
+| [docs/security.md](./docs/security.md) | Security architecture, HTTP route matrix, and audit guide |
+| [docs/acceptance.md](./docs/acceptance.md) | Offline gates, standalone/Orca acceptance matrices, and gap rules |
 
-Licensed under the [MIT License](./LICENSE). Independent community project for [Orca](https://github.com/stablyai/orca); not affiliated with or bundled in the upstream Orca repository.
+## Acknowledgments
 
-Architecture ideas for fine-grained tool activities, cross-tool hook integration, and procedural PCM alert waveform parameters draw inspiration from the MIT-licensed open-source project [`lokicorvus/crosspet`](https://github.com/lokicorvus/crosspet). This repository contains **zero** CrossPet sprite or art assets.
+Activity categories, cross-tool hook patterns, and procedural PCM alert waveform parameters draw inspiration from the MIT-licensed project [`lokicorvus/crosspet`](https://github.com/lokicorvus/crosspet). This repository contains zero CrossPet sprites or artwork.

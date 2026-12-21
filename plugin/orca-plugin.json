@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "orca-pet-stage",
-  "name": "Orca Pet Stage",
-  "version": "0.4.0",
-  "description": "Interactive native macOS 16-bit pixel desktop pets for Orca bots with smart edge docking, automatic .codex-pet discovery, dragging, click reactions, and speech bubbles.",
+  "name": "AI Pet Stage",
+  "version": "0.5.0",
+  "description": "Lightweight Orca bridge plugin for AI Pet Stage: forwards non-blocking session lifecycle and cross-bot handoff events and shows a minimal status card.",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -53,30 +53,18 @@
     ],
     "commands": [
       {
-        "id": "orca-pet-stage.toggle",
-        "title": "Toggle Pixel Pets"
-      },
-      {
-        "id": "orca-pet-stage.resetPositions",
-        "title": "Reset Pet Positions"
-      },
-      {
-        "id": "orca-pet-stage.demo",
-        "title": "Demo Pet Stage"
-      },
-      {
-        "id": "orca-pet-stage.clear",
-        "title": "Clear Stage Bubbles"
+        "id": "orca-pet-stage.openSettings",
+        "title": "Open Pet Settings"
       }
     ],
     "statusBarItems": [
       {
-        "id": "pet-stage-toggle",
+        "id": "pet-stage-status",
         "alignment": "right",
         "icon": "bot",
         "text": "Pets",
-        "command": "orca-pet-stage.toggle",
-        "tooltip": "Toggle floating pixel pets (click to show or hide)"
+        "command": "orca-pet-stage.openSettings",
+        "tooltip": "AI Pet Stage status (click to open pet settings)"
       }
     ],
     "panels": [

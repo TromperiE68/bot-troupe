@@ -1,232 +1,90 @@
 import { defineCheck } from 'orca/testing'
 import type { StagePanelSnapshot } from './protocol'
 
-const activeSnapshot: StagePanelSnapshot = {
+const runningSnapshot: StagePanelSnapshot = {
   stageOnline: true,
   errorKind: null,
-  visible: true,
-  visibilityReason: 'ok',
-  enabled: true,
-  dutyBot: null,
-  spriteScale: 1.0,
-  bubbleDurationSec: 7.0,
+  runtimeState: 'running',
   language: 'en',
-  trackAllWorkspaces: false,
-  showDiscoveredBots: false,
-  appearanceScope: 'all',
-  hostMode: 'hosts',
-  activeHost: 'orca',
-  activeHostName: 'Orca',
-  dockEdge: 'auto',
-  resolvedDockMode: 'bottom-right',
-  engagedWindowSec: 600,
-  maxConcurrentPets: 3,
-  edgePeekEnabled: true,
-  hideInFullscreen: true,
-  optionPassthroughEnabled: true,
-  askingSoundEnabled: true,
-  doneSoundEnabled: false,
-  interactionEffectsEnabled: true,
-  fullscreenHidden: false,
-  optionPassthrough: false,
-  activeInteractions: [
-    {
-      id: 'int-1',
-      fromBot: 'atlas',
-      toBot: 'nova',
-      kind: 'handoff',
-      summary: 'Review release check',
-      startedAt: 1730000000,
-      expiresAt: 1730000007
-    }
-  ],
-  discoveredPetsCount: 2,
-  usingProceduralFallback: false,
-  ttsConfigured: false,
-  ttsOnline: false,
-  ttsSpeakConfigured: false,
-  ttsSpeakEnabled: true,
-  focusedBot: 'atlas',
-  activeCount: 2,
-  hiddenBots: ['echo'],
-  discoveredBots: [
-    {
-      id: 'atlas',
-      displayName: 'Atlas',
-      accentColor: '#6C9BD2',
-      explicitPetId: null,
-      assignedPetId: 'fox-pixel',
-      assignedPetName: 'Pixel Fox',
-      isProcedural: false,
-      hidden: false,
-      anchored: true
-    },
-    {
-      id: 'nova',
-      displayName: 'Nova',
-      accentColor: '#D99B52',
-      explicitPetId: 'owl-coder',
-      assignedPetId: 'owl-coder',
-      assignedPetName: 'Owl Coder',
-      isProcedural: false,
-      hidden: false,
-      anchored: false
-    },
-    {
-      id: 'echo',
-      displayName: 'Echo',
-      accentColor: '#68AD7D',
-      explicitPetId: null,
-      assignedPetId: 'fox-pixel',
-      assignedPetName: 'Pixel Fox',
-      isProcedural: false,
-      hidden: true,
-      anchored: false
-    }
-  ],
-  discoveredPets: [
-    { id: 'fox-pixel', displayName: 'Pixel Fox', directoryName: 'fox-pixel.codex-pet' },
-    { id: 'owl-coder', displayName: 'Owl Coder', directoryName: 'owl-coder.codex-pet' }
-  ],
-  activeBots: [
-    {
-      bot: 'atlas',
-      displayName: 'Atlas',
-      accentColor: '#6C9BD2',
-      petPackId: 'fox-pixel',
-      phase: 'roaming',
-      animation: 'idle',
-      anchored: true,
-      simulated: false,
-      bubbleText: null,
-      bubbleKind: null,
-      bubbleFromTTS: false,
-      activity: 'coding',
-      toolCount: 4,
-      facing: 'right',
-      peekEdge: 'none',
-      hostApp: 'orca'
-    },
-    {
-      bot: 'nova',
-      displayName: 'Nova',
-      accentColor: '#D99B52',
-      petPackId: 'owl-coder',
-      phase: 'reviewing',
-      animation: 'review',
-      anchored: false,
-      simulated: true,
-      bubbleText: 'Build finished and tests are green.',
-      bubbleKind: 'tts',
-      bubbleFromTTS: true,
-      activity: 'reading',
-      toolCount: 2,
-      facing: 'left',
-      peekEdge: 'left',
-      hostApp: 'orca'
-    }
-  ]
+  connectedHarnessCount: 3,
+  totalActiveSessions: 2,
+  hasAnyAsking: false,
+  orcaSplitNamedBots: true,
+  orcaConnectionState: 'connected'
 }
 
-const idleFallbackSnapshot: StagePanelSnapshot = {
-  ...activeSnapshot,
-  visible: false,
-  visibilityReason: 'stage_idle',
-  discoveredPetsCount: 0,
-  usingProceduralFallback: true,
-  discoveredPets: [],
-  activeCount: 0,
-  hiddenBots: [],
-  activeBots: []
+const pausedAskingSnapshot: StagePanelSnapshot = {
+  stageOnline: true,
+  errorKind: null,
+  runtimeState: 'running',
+  language: 'zh',
+  connectedHarnessCount: 2,
+  totalActiveSessions: 1,
+  hasAnyAsking: true,
+  orcaSplitNamedBots: false,
+  orcaConnectionState: 'pending_handshake'
 }
 
-const offlineSnapshot: StagePanelSnapshot = {
+const authErrorSnapshot: StagePanelSnapshot = {
   stageOnline: false,
-  errorKind: 'unreachable',
-  visible: false,
-  visibilityReason: 'stage_offline',
-  enabled: true,
-  dutyBot: null,
-  spriteScale: 1.0,
-  bubbleDurationSec: 7.0,
+  errorKind: 'auth_failed',
+  runtimeState: 'disabled',
   language: 'en',
-  trackAllWorkspaces: false,
-  showDiscoveredBots: false,
-  appearanceScope: 'all',
-  hostMode: 'hosts',
-  activeHost: 'orca',
-  activeHostName: 'Orca',
-  dockEdge: 'auto',
-  resolvedDockMode: 'bottom-right',
-  engagedWindowSec: 600,
-  maxConcurrentPets: 3,
-  edgePeekEnabled: true,
-  hideInFullscreen: true,
-  optionPassthroughEnabled: true,
-  askingSoundEnabled: true,
-  doneSoundEnabled: false,
-  interactionEffectsEnabled: true,
-  fullscreenHidden: false,
-  optionPassthrough: false,
-  activeInteractions: [],
-  discoveredPetsCount: 0,
-  usingProceduralFallback: true,
-  ttsConfigured: false,
-  ttsOnline: false,
-  ttsSpeakConfigured: false,
-  ttsSpeakEnabled: true,
-  focusedBot: null,
-  activeCount: 0,
-  hiddenBots: [],
-  activeBots: [],
-  discoveredBots: [],
-  discoveredPets: []
+  connectedHarnessCount: 0,
+  totalActiveSessions: 0,
+  hasAnyAsking: false,
+  orcaSplitNamedBots: true,
+  orcaConnectionState: 'error'
 }
 
-const askingAndCollabSnapshot: StagePanelSnapshot = {
-  ...activeSnapshot,
-  activeBots: [
-    {
-      bot: 'atlas',
-      displayName: 'Atlas',
-      accentColor: '#6C9BD2',
-      petPackId: 'fox-pixel',
-      phase: 'waiting',
-      animation: 'idle',
-      anchored: false,
-      simulated: false,
-      bubbleText: 'Need confirmation',
-      bubbleKind: 'asking',
-      bubbleFromTTS: false,
-      activity: 'asking',
-      toolCount: 8,
-      facing: 'right',
-      peekEdge: 'none',
-      hostApp: 'orca'
-    }
-  ],
-  activeCount: 1
+const portConflictSnapshot: StagePanelSnapshot = {
+  stageOnline: false,
+  errorKind: 'port_conflict',
+  runtimeState: 'disabled',
+  language: 'en',
+  connectedHarnessCount: 0,
+  totalActiveSessions: 0,
+  hasAnyAsking: false,
+  orcaSplitNamedBots: true,
+  orcaConnectionState: 'not_connected'
+}
+
+const incompatibleSnapshot: StagePanelSnapshot = {
+  stageOnline: false,
+  errorKind: 'incompatible',
+  runtimeState: 'disabled',
+  language: 'en',
+  connectedHarnessCount: 0,
+  totalActiveSessions: 0,
+  hasAnyAsking: false,
+  orcaSplitNamedBots: true,
+  orcaConnectionState: 'not_connected'
 }
 
 export default defineCheck({
-  activeStage: {
+  runningStage: {
     requests: {
-      'stage.status': () => activeSnapshot
+      'stage.status': () => runningSnapshot
     }
   },
-  askingAndCollabStage: {
+  askingMergedZhStage: {
     requests: {
-      'stage.status': () => askingAndCollabSnapshot
+      'stage.status': () => pausedAskingSnapshot
     }
   },
-  idleFallbackStage: {
+  authErrorStage: {
     requests: {
-      'stage.status': () => idleFallbackSnapshot
+      'stage.status': () => authErrorSnapshot
     }
   },
-  offlineStage: {
+  portConflictStage: {
     requests: {
-      'stage.status': () => offlineSnapshot
+      'stage.status': () => portConflictSnapshot
+    }
+  },
+  incompatibleStage: {
+    requests: {
+      'stage.status': () => incompatibleSnapshot
     }
   }
 })

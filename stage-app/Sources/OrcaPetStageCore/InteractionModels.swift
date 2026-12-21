@@ -327,3 +327,214 @@ public struct CrossPetParsedEvent: Equatable, Sendable {
         self.message = message
     }
 }
+
+// MARK: - Movement & Animation Policy (Locomotion vs Stationary Office/Idle)
+
+/// Distinguishes actual horizontal displacement from stationary desk/idle poses.
+public enum StageMovementState: String, Equatable, Sendable {
+    case stationary
+    case movingLeft
+    case movingRight
+
+    public var isMoving: Bool {
+        self != .stationary
+    }
+
+    public var locomotionAnimation: PetAnimationName? {
+        switch self {
+        case .stationary: return nil
+        case .movingLeft: return .runningLeft
+        case .movingRight: return .runningRight
+        }
+    }
+
+    public static func from(deltaX: Double, epsilon: Double = StageAnimationPolicy.movementEpsilonPt) -> StageMovementState {
+        guard deltaX.isFinite, abs(deltaX) > max(0.0, epsilon) else {
+            return .stationary
+        }
+        return deltaX > 0.0 ? .movingRight : .movingLeft
+    }
+}
+
+/// Pure deterministic animation resolver separating horizontal locomotion from stationary poses.
+/// Stationary `working` defaults to `.idle` (never loops `.running`) while preserving explicit `activity`
+/// for extended office rows or activity badges.
+public enum StageAnimationPolicy {
+    public static let movementEpsilonPt: Double = 0.25
+
+    public struct AnimationSelection: Equatable, Sendable {
+        public let baseAnimation: PetAnimationName
+        public let preferredExtendedKey: String?
+        public let movement: StageMovementState
+
+        public init(
+            baseAnimation: PetAnimationName,
+            preferredExtendedKey: String?,
+            movement: StageMovementState
+        ) {
+            self.baseAnimation = baseAnimation
+            self.preferredExtendedKey = preferredExtendedKey
+            self.movement = movement
+        }
+    }
+
+    public static func resolve(
+        phase: BotStagePhase,
+        activity: BotActivityKind?,
+        deltaX: Double,
+        isDragging: Bool = false,
+        inClickReaction: Bool = false,
+        clickElapsed: Double = 0.0,
+        clickHopDurationSec: Double = 0.42,
+        inDutyWave: Bool = false,
+        epsilon: Double = movementEpsilonPt
+    ) -> AnimationSelection {
+        if isDragging {
+            return AnimationSelection(baseAnimation: .jumping, preferredExtendedKey: nil, movement: .stationary)
+        }
+        if inClickReaction {
+            let anim: PetAnimationName = clickElapsed < clickHopDurationSec ? .jumping : .waving
+            return AnimationSelection(baseAnimation: anim, preferredExtendedKey: nil, movement: .stationary)
+        }
+
+        let movement = StageMovementState.from(deltaX: deltaX, epsilon: epsilon)
+        if let locomotion = movement.locomotionAnimation {
+            // Strictly isolate horizontal locomotion from static office extended poses.
+            return AnimationSelection(baseAnimation: locomotion, preferredExtendedKey: nil, movement: movement)
+        }
+
+        switch phase {
+        case .entering(let next):
+            return resolveStationary(steady: next, activity: activity, inDutyWave: inDutyWave)
+        case .working:
+            return resolveStationary(steady: .working, activity: activity, inDutyWave: inDutyWave)
+        case .waiting:
+            return resolveStationary(steady: .waiting, activity: activity, inDutyWave: inDutyWave)
+        case .failed:
+            return resolveStationary(steady: .failed, activity: activity, inDutyWave: inDutyWave)
+        case .reviewing:
+            return resolveStationary(steady: .reviewing, activity: activity, inDutyWave: inDutyWave)
+        case .duty:
+            return resolveStationary(steady: .duty, activity: activity, inDutyWave: inDutyWave)
+        case .roaming:
+            return resolveStationary(steady: .roaming, activity: activity, inDutyWave: inDutyWave)
+        case .leaving:
+            return AnimationSelection(baseAnimation: .idle, preferredExtendedKey: nil, movement: .stationary)
+        }
+    }
+
+    private static func resolveStationary(
+        steady: SteadyPhase,
+        activity: BotActivityKind?,
+        inDutyWave: Bool
+    ) -> AnimationSelection {
+        switch steady {
+        case .working:
+            // Never loop `.running` while stationary; `.idle` keeps calm posture and preserves explicit `activity`.
+            if activity == .asking {
+                return AnimationSelection(baseAnimation: .waiting, preferredExtendedKey: "asking", movement: .stationary)
+            }
+            if activity == .proud {
+                return AnimationSelection(baseAnimation: .review, preferredExtendedKey: "proud", movement: .stationary)
+            }
+            return AnimationSelection(
+                baseAnimation: .idle,
+                preferredExtendedKey: activity?.rawValue,
+                movement: .stationary
+            )
+        case .waiting:
+            let extKey = (activity == .asking) ? "asking" : activity?.rawValue
+            return AnimationSelection(baseAnimation: .waiting, preferredExtendedKey: extKey, movement: .stationary)
+        case .failed:
+            return AnimationSelection(baseAnimation: .failed, preferredExtendedKey: nil, movement: .stationary)
+        case .reviewing:
+            let extKey = (activity == .proud) ? "proud" : activity?.rawValue
+            return AnimationSelection(baseAnimation: .review, preferredExtendedKey: extKey, movement: .stationary)
+        case .duty, .roaming:
+            return AnimationSelection(
+                baseAnimation: inDutyWave ? .waving : .idle,
+                preferredExtendedKey: nil,
+                movement: .stationary
+            )
+        }
+    }
+}
+
+// MARK: - Snapshot Projection Report
+
+/// Summary returned by `StageStateMachine.applySnapshot(...)` and `wake(...)` for controller wiring and tests.
+public struct StageProjectionReport: Equatable, Sendable {
+    public let visible: Bool
+    public let visibilityReason: String
+    public let visibleEntityIds: [String]
+    public let activeEntityIds: [String]
+    public let suppressedNestedEntityIds: [String]
+    public let unrecognizedHostHints: [String: String]
+    public let enteredEntityIds: [String]
+    public let updatedEntityIds: [String]
+    public let exitedEntityIds: [String]
+    public let soundAlerts: [SoundAlertEvent]
+
+    public init(
+        visible: Bool,
+        visibilityReason: String,
+        visibleEntityIds: [String],
+        activeEntityIds: [String],
+        suppressedNestedEntityIds: [String],
+        unrecognizedHostHints: [String: String],
+        enteredEntityIds: [String],
+        updatedEntityIds: [String],
+        exitedEntityIds: [String],
+        soundAlerts: [SoundAlertEvent]
+    ) {
+        self.visible = visible
+        self.visibilityReason = visibilityReason
+        self.visibleEntityIds = visibleEntityIds
+        self.activeEntityIds = activeEntityIds
+        self.suppressedNestedEntityIds = suppressedNestedEntityIds
+        self.unrecognizedHostHints = unrecognizedHostHints
+        self.enteredEntityIds = enteredEntityIds
+        self.updatedEntityIds = updatedEntityIds
+        self.exitedEntityIds = exitedEntityIds
+        self.soundAlerts = soundAlerts
+    }
+}
+
+/// Summary returned by `StageStateMachine.recallAllPets(now:)`.
+/// Slice 13 must persist the restored config/state and update `SnapshotContext` with these cleared flags.
+public struct StageRecallResult: Equatable, Sendable {
+    public let restoredEnabled: Bool
+    public let cancelledPause: Bool
+    public let unhiddenEntityIds: [String]
+    public let clearedAnchorCount: Int
+    public let clearedPeekCount: Int
+    public let showcasedEntityIds: [String]
+    public let showedOnboardingGuide: Bool
+    public let visible: Bool
+    public let visibilityReason: String
+    public let showcaseUntil: Double?
+
+    public init(
+        restoredEnabled: Bool,
+        cancelledPause: Bool,
+        unhiddenEntityIds: [String],
+        clearedAnchorCount: Int,
+        clearedPeekCount: Int,
+        showcasedEntityIds: [String],
+        showedOnboardingGuide: Bool,
+        visible: Bool,
+        visibilityReason: String,
+        showcaseUntil: Double?
+    ) {
+        self.restoredEnabled = restoredEnabled
+        self.cancelledPause = cancelledPause
+        self.unhiddenEntityIds = unhiddenEntityIds
+        self.clearedAnchorCount = clearedAnchorCount
+        self.clearedPeekCount = clearedPeekCount
+        self.showcasedEntityIds = showcasedEntityIds
+        self.showedOnboardingGuide = showedOnboardingGuide
+        self.visible = visible
+        self.visibilityReason = visibilityReason
+        self.showcaseUntil = showcaseUntil
+    }
+}

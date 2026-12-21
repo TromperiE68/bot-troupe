@@ -1,10 +1,87 @@
 import AppKit
 import Foundation
+import OrcaPetStageCore
 
 /// Procedural alert sound cues synthesized purely in memory (zero bundled audio assets).
 public enum AlertSoundKind: String, Sendable {
     case asking
     case done
+
+    fileprivate var coreCue: AlertCueKind {
+        switch self {
+        case .asking: return .asking
+        case .done: return .done
+        }
+    }
+}
+
+/// Abstraction over audio playback so unit tests and previews never trigger real hardware audio.
+public protocol AlertSoundBackend: AnyObject {
+    var isPlaying: Bool { get }
+    func play(wavData: Data, onFinish: @escaping @Sendable (Bool) -> Void) -> Bool
+    func stop()
+}
+
+/// Production AppKit backend backed by `NSSound`.
+public final class NSSoundAlertBackend: NSObject, AlertSoundBackend, NSSoundDelegate {
+    private var cachedSounds: [Data: NSSound] = [:]
+    private var activeSound: NSSound?
+    private var finishHandler: (@Sendable (Bool) -> Void)?
+
+    public var isPlaying: Bool {
+        activeSound?.isPlaying == true
+    }
+
+    public func play(wavData: Data, onFinish: @escaping @Sendable (Bool) -> Void) -> Bool {
+        let sound: NSSound
+        if let existing = cachedSounds[wavData] {
+            sound = existing
+        } else if let created = NSSound(data: wavData) {
+            cachedSounds[wavData] = created
+            sound = created
+        } else {
+            return false
+        }
+
+        if let active = activeSound {
+            finishHandler = nil
+            active.stop()
+            activeSound = nil
+        }
+
+        sound.currentTime = 0.0
+        sound.delegate = self
+        finishHandler = onFinish
+        guard sound.play() else {
+            finishHandler = nil
+            return false
+        }
+        activeSound = sound
+        return true
+    }
+
+    deinit {
+        activeSound?.delegate = nil
+        activeSound?.stop()
+        for sound in cachedSounds.values {
+            sound.delegate = nil
+        }
+    }
+
+    public func stop() {
+        finishHandler = nil
+        activeSound?.delegate = nil
+        activeSound?.stop()
+        activeSound = nil
+    }
+
+    public func sound(_ sound: NSSound, didFinishPlaying finished: Bool) {
+        guard activeSound === sound else { return }
+        let handler = finishHandler
+        finishHandler = nil
+        activeSound = nil
+        handler?(finished)
+    }
 }
 
 /// Zero-dependency 44.1kHz / 16-bit mono PCM WAV synthesizer and single-channel alert player.
@@ -14,96 +91,68 @@ public final class AlertSoundPlayer: NSObject, NSSoundDelegate {
     private static let throttleIntervalSec: TimeInterval = 1.0
     private static let maxDedupeEntries: Int = 128
 
+    private let gate: AlertSoundGate
+    private let backend: AlertSoundBackend
     private var cachedWAVData: [AlertSoundKind: Data] = [:]
     private var cachedSounds: [AlertSoundKind: NSSound] = [:]
-    private var lastPlayedAt: [AlertSoundKind: Date] = [:]
-    private var seenDedupeKeys: Set<String> = []
-    private var dedupeQueue: [String] = []
-
     private var currentSound: NSSound?
-    private var currentKind: AlertSoundKind?
 
     public override init() {
+        self.gate = AlertSoundGate(
+            throttleIntervalSec: Self.throttleIntervalSec,
+            maxDedupeEntries: Self.maxDedupeEntries
+        )
+        self.backend = NSSoundAlertBackend()
+        super.init()
+    }
+
+    /// Designated initializer allowing tests and offscreen tools to inject a silent backend double.
+    public init(backend: AlertSoundBackend, gate: AlertSoundGate = AlertSoundGate()) {
+        self.gate = gate
+        self.backend = backend
         super.init()
     }
 
     @discardableResult
     public func play(kind: AlertSoundKind, dedupeKey: String, now: Date = Date()) -> Bool {
-        if !dedupeKey.isEmpty && seenDedupeKeys.contains(dedupeKey) {
+        if !backend.isPlaying && currentSound?.isPlaying != true && gate.activeCue != nil {
+            gate.markStopped()
+        }
+        guard gate.canPlay(cue: kind.coreCue, dedupeKey: dedupeKey, now: now) else {
             return false
         }
 
-        if let last = lastPlayedAt[kind] {
-            let elapsed = now.timeIntervalSince(last)
-            if elapsed >= 0.0 && elapsed < Self.throttleIntervalSec {
-                return false
-            }
+        let wavData = cachedWAVData[kind] ?? Self.makeWAVData(for: kind)
+        cachedWAVData[kind] = wavData
+
+        if backend.isPlaying {
+            backend.stop()
+            gate.markStopped()
         }
 
-        // Single-channel mutual exclusion: an active `.asking` cue must never be cut off by `.done`.
-        if currentSound?.isPlaying == true && currentKind == .asking && kind == .done {
+        let started = backend.play(wavData: wavData) { [weak self] _ in
+            self?.gate.markStopped()
+        }
+        guard started else {
             return false
         }
 
-        guard let sound = cachedSound(for: kind) else {
-            return false
-        }
-
-        if let active = currentSound {
-            active.stop()
-            currentSound = nil
-            currentKind = nil
-        }
-
-        sound.currentTime = 0.0
-        sound.delegate = self
-        guard sound.play() else {
-            return false
-        }
-
-        currentSound = sound
-        currentKind = kind
-        lastPlayedAt[kind] = now
-        if !dedupeKey.isEmpty {
-            recordDedupeKey(dedupeKey)
-        }
+        gate.recordStarted(cue: kind.coreCue, dedupeKey: dedupeKey, now: now)
         return true
     }
 
     public func stop() {
+        backend.stop()
         currentSound?.stop()
         currentSound = nil
-        currentKind = nil
+        gate.markStopped()
     }
 
     public func sound(_ sound: NSSound, didFinishPlaying finished: Bool) {
         if currentSound === sound {
             currentSound = nil
-            currentKind = nil
+            gate.markStopped()
         }
-    }
-
-    private func cachedSound(for kind: AlertSoundKind) -> NSSound? {
-        if let existing = cachedSounds[kind] {
-            return existing
-        }
-        let wavData = cachedWAVData[kind] ?? Self.makeWAVData(for: kind)
-        cachedWAVData[kind] = wavData
-        guard let sound = NSSound(data: wavData) else {
-            return nil
-        }
-        cachedSounds[kind] = sound
-        return sound
-    }
-
-    private func recordDedupeKey(_ key: String) {
-        if seenDedupeKeys.contains(key) { return }
-        if dedupeQueue.count >= Self.maxDedupeEntries {
-            let evicted = dedupeQueue.removeFirst()
-            seenDedupeKeys.remove(evicted)
-        }
-        dedupeQueue.append(key)
-        seenDedupeKeys.insert(key)
     }
 
     /// Generates a 44.1kHz, 16-bit signed little-endian mono PCM WAV in memory.

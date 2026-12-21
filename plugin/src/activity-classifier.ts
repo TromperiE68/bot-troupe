@@ -169,8 +169,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const UNSAFE_CONTROL_OR_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
+
 function sanitizeToolLabel(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim()
+  const cleaned = raw.replace(UNSAFE_CONTROL_OR_BIDI_RE, '').trim()
   if (cleaned.length <= MAX_TOOL_LABEL_LENGTH) return cleaned
   return cleaned.slice(0, MAX_TOOL_LABEL_LENGTH)
 }
@@ -287,14 +290,24 @@ export function classifyPromptActivity(prompt: string | null | undefined): BotAc
 export class TurnToolCounter {
   private readonly counts = new Map<string, number>()
   private readonly threshold: number
+  private readonly maxEntries: number
 
-  constructor(threshold: number = BIG_TASK_TOOL_THRESHOLD) {
+  constructor(threshold: number = BIG_TASK_TOOL_THRESHOLD, maxEntries: number = 512) {
     this.threshold = threshold
+    this.maxEntries = maxEntries
   }
 
   increment(key: string): number {
     if (!key) return 0
     const next = (this.counts.get(key) ?? 0) + 1
+    if (this.counts.has(key)) {
+      this.counts.delete(key)
+    } else if (this.counts.size >= this.maxEntries) {
+      const oldest = this.counts.keys().next().value
+      if (oldest !== undefined) {
+        this.counts.delete(oldest)
+      }
+    }
     this.counts.set(key, next)
     return next
   }

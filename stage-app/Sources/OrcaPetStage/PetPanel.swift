@@ -112,6 +112,11 @@ protocol PetSpriteViewDelegate: AnyObject {
     func petViewMenuItems(_ view: PetSpriteView) -> [PetContextMenuItem]
     func petView(_ view: PetSpriteView, didSelectMenuAction action: PetContextMenuAction)
     func petView(_ view: PetSpriteView, didChangeMenuOpen open: Bool)
+    func petViewContextMenu(_ view: PetSpriteView) -> NSMenu?
+}
+
+extension PetSpriteViewDelegate {
+    func petViewContextMenu(_ view: PetSpriteView) -> NSMenu? { nil }
 }
 
 final class PetSpriteView: NSView {
@@ -120,6 +125,7 @@ final class PetSpriteView: NSView {
 
     private var currentImage: CGImage?
     private var currentBadgeImage: CGImage?
+    private var currentSessionCountBadgeImage: CGImage?
     private var facingMirrored: Bool = false
     private var spriteSize: CGSize = CGSize(width: 96, height: 104)
     private var isDraggingVisual: Bool = false
@@ -232,11 +238,13 @@ final class PetSpriteView: NSView {
         squashScaleX: CGFloat,
         squashScaleY: CGFloat,
         badgeImage: CGImage? = nil,
-        facingMirrored: Bool = false
+        facingMirrored: Bool = false,
+        sessionCountBadgeImage: CGImage? = nil
     ) {
         let sizeOrDragChanged = (self.spriteSize != spriteSize) || (self.isDraggingVisual != isDragging)
         self.currentImage = image
         self.currentBadgeImage = badgeImage
+        self.currentSessionCountBadgeImage = sessionCountBadgeImage
         self.facingMirrored = facingMirrored
         self.spriteSize = spriteSize
         self.isDraggingVisual = isDragging
@@ -323,6 +331,20 @@ final class PetSpriteView: NSView {
             let badgeX = min(bounds.maxX - badgeSize - 1.0, baseRect.maxX - badgeSize * 0.55).rounded()
             let badgeY = min(bounds.maxY - badgeSize - 1.0, baseRect.maxY - badgeSize * 0.52).rounded()
             ctx.draw(badge, in: CGRect(x: badgeX, y: badgeY, width: badgeSize, height: badgeSize))
+            ctx.restoreGState()
+        }
+
+        // Render concurrent-session `×N` badge upright in the top-left corner (never mirrored, overlapping, or clipped).
+        if let countBadge = currentSessionCountBadgeImage, countBadge.height > 0 {
+            ctx.saveGState()
+            ctx.interpolationQuality = .none
+            ctx.setShouldAntialias(false)
+            let targetH = min(max(18.0, (spriteSize.height * 0.20).rounded()), 26.0)
+            let aspect = CGFloat(countBadge.width) / CGFloat(countBadge.height)
+            let badgeW = min(max(targetH, (targetH * aspect).rounded()), max(24.0, bounds.width * 0.55))
+            let badgeX = max(1.0, min(bounds.maxX - badgeW - 1.0, baseRect.minX - badgeW * 0.18)).rounded()
+            let badgeY = max(1.0, min(bounds.maxY - targetH - 1.0, baseRect.maxY - targetH * 0.55)).rounded()
+            ctx.draw(countBadge, in: CGRect(x: badgeX, y: badgeY, width: badgeW, height: targetH))
             ctx.restoreGState()
         }
     }
@@ -439,6 +461,10 @@ final class PetSpriteView: NSView {
     }
 
     private func buildContextMenu() -> NSMenu? {
+        if let unified = delegate?.petViewContextMenu(self) {
+            menuActionsByTag.removeAll()
+            return unified
+        }
         guard let delegate else { return nil }
         let modelItems = delegate.petViewMenuItems(self)
         let menu = NSMenu()
@@ -605,6 +631,32 @@ final class PetWindowPair {
         return CGPoint(x: r.midX, y: r.minY + r.height * 0.56)
     }
 
+    /// Snapshot helper for StageController / integration slice: renders `×N` strictly when `badgeCount >= 2`.
+    static func sessionBadgeForSnapshot(_ snapshot: HarnessSnapshot, darkMode: Bool) -> (image: CGImage?, key: String) {
+        guard let spec = SessionBadgeSpec.from(snapshot: snapshot),
+              let image = ActivityBadgeRenderer.renderSessionCountBadge(count: spec.count, hasAsking: spec.isAmber, darkMode: darkMode) else {
+            return (nil, "")
+        }
+        return (image, "\(spec.label)|\(spec.isAmber)|\(darkMode)")
+    }
+
+    static func sessionBadgeForSnapshot(_ snapshot: NamedBotSnapshot, darkMode: Bool) -> (image: CGImage?, key: String) {
+        guard let spec = SessionBadgeSpec.from(snapshot: snapshot),
+              let image = ActivityBadgeRenderer.renderSessionCountBadge(count: spec.count, hasAsking: spec.isAmber, darkMode: darkMode) else {
+            return (nil, "")
+        }
+        return (image, "\(spec.label)|\(spec.isAmber)|\(darkMode)")
+    }
+
+    /// Snapshot helper: returns the winning session's strictly sanitized directory basename (or `nil`).
+    static func bubbleBasenameForSnapshot(_ snapshot: HarnessSnapshot) -> String? {
+        BubbleTextSanitizer.pickWinningBasename(from: snapshot)
+    }
+
+    static func bubbleBasenameForSnapshot(_ snapshot: NamedBotSnapshot) -> String? {
+        BubbleTextSanitizer.pickWinningBasename(from: snapshot)
+    }
+
     func updateSprite(
         bot: StageBotState,
         pack: LoadedPetPack,
@@ -618,7 +670,9 @@ final class PetWindowPair {
         badgeImage: CGImage? = nil,
         badgeKey: String = "",
         preferredExtendedKey: String? = nil,
-        facingMirrored: Bool = false
+        facingMirrored: Bool = false,
+        sessionCountBadgeImage: CGImage? = nil,
+        sessionCountBadgeKey: String = ""
     ) -> CGFloat {
         guard visible else {
             hideAll(animated: !reduceMotion)
@@ -684,7 +738,7 @@ final class PetWindowPair {
             }
         }
 
-        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(facingMirrored)|\(badgeKey)|\(Int((hopOffset * 10).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))"
+        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(facingMirrored)|\(badgeKey)|\(sessionCountBadgeKey)|\(Int((hopOffset * 10).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))"
         if renderSig != lastRenderSignature {
             lastRenderSignature = renderSig
             let resolved = pack.frame(
@@ -702,7 +756,8 @@ final class PetWindowPair {
                 squashScaleX: squashX,
                 squashScaleY: squashY,
                 badgeImage: badgeImage,
-                facingMirrored: facingMirrored
+                facingMirrored: facingMirrored,
+                sessionCountBadgeImage: sessionCountBadgeImage
             )
         }
 
@@ -744,7 +799,8 @@ final class PetWindowPair {
         screenFrames: [CGRect],
         isDark: Bool,
         reduceMotion: Bool,
-        now: Double
+        now: Double,
+        cwdBasename: String? = nil
     ) -> PlannedBubblePlacement? {
         guard let bubble = bot.bubble,
               let metrics = bubbleRenderer.measureMetrics(
@@ -752,7 +808,8 @@ final class PetWindowPair {
                 language: language,
                 isDark: isDark,
                 isAsking: bubble.kind == .asking,
-                isInteraction: bubble.kind == .interaction
+                isInteraction: bubble.kind == .interaction,
+                cwdBasename: cwdBasename
               ) else {
             return nil
         }
@@ -811,13 +868,18 @@ final class PetWindowPair {
         _ plan: PlannedBubblePlacement?,
         bot: StageBotState,
         language: StageLanguage,
-        isDark: Bool
+        isDark: Bool,
+        cwdBasename: String? = nil
     ) {
         guard let plan else {
             hideBubble()
             return
         }
 
+        let safeBasename = BubbleTextSanitizer.sanitizeBasename(
+            cwdBasename,
+            maxLength: BubbleTextSanitizer.maxBubbleBasenameDisplayLength
+        )
         let tailOffset = plan.screenCenterX - plan.frame.midX
         let isAsking = bot.bubble?.kind == .asking
         let isInteraction = bot.bubble?.kind == .interaction
@@ -829,7 +891,8 @@ final class PetWindowPair {
             isDark: isDark,
             popInProgress: plan.popInProgress,
             isAsking: isAsking,
-            isInteraction: isInteraction
+            isInteraction: isInteraction,
+            cwdBasename: safeBasename
         ) else {
             hideBubble()
             return
@@ -843,7 +906,7 @@ final class PetWindowPair {
 
         let alphaInt = Int((adjustedLayout.alpha * 100.0).rounded())
         let popInt = Int((adjustedLayout.popInProgress * 100.0).rounded())
-        let bubbleSig = "\(bot.displayName)|\(bot.accentColorHex)|\(adjustedLayout.bubbleKind.rawValue)|\(isAsking)|\(isInteraction)|\(adjustedLayout.tailDirection.rawValue)|\(isDark)|\(adjustedLayout.lines.joined(separator: "\n"))|\(alphaInt)|\(popInt)|\(Int(adjustedLayout.tailTipX))"
+        let bubbleSig = "\(bot.displayName)|\(safeBasename ?? "")|\(bot.accentColorHex)|\(adjustedLayout.bubbleKind.rawValue)|\(isAsking)|\(isInteraction)|\(adjustedLayout.tailDirection.rawValue)|\(isDark)|\(adjustedLayout.lines.joined(separator: "\n"))|\(alphaInt)|\(popInt)|\(Int(adjustedLayout.tailTipX))"
         if bubbleSig != lastBubbleSignature {
             lastBubbleSignature = bubbleSig
             bubbleView.update(layout: adjustedLayout)
