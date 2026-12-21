@@ -360,8 +360,10 @@ struct OrcaPetStageCoreTests {
         )
         sm.handleTTSStatus(stoppedPayload, now: tWork + 1.0)
 
-        // Bubble must clear within ttsPostPlayHoldSec
-        sm.tick(dt: 0.1, now: tWork + 4.0)
+        // Bubble must survive the full post-play hold, then clear right after ttsPostPlayHoldSec
+        sm.tick(dt: 0.1, now: tWork + 1.0 + StageStateMachine.ttsPostPlayHoldSec - 0.5)
+        #expect(sm.bots["worker"]?.bubble != nil)
+        sm.tick(dt: 0.1, now: tWork + 1.0 + StageStateMachine.ttsPostPlayHoldSec + 0.2)
         #expect(sm.bots["worker"]?.bubble == nil)
     }
 
@@ -432,7 +434,9 @@ struct OrcaPetStageCoreTests {
         #expect(sm.bots["helper"]?.bubble != nil)
 
         sm.handleTTSOffline(now: t0 + 0.5)
-        sm.tick(dt: 0.1, now: t0 + 3.5)
+        sm.tick(dt: 0.1, now: t0 + 0.5 + StageStateMachine.ttsPostPlayHoldSec - 0.5)
+        #expect(sm.bots["helper"]?.bubble != nil)
+        sm.tick(dt: 0.1, now: t0 + 0.5 + StageStateMachine.ttsPostPlayHoldSec + 0.2)
         #expect(sm.bots["helper"]?.bubble == nil)
 
         sm.handleExternalBubble(bot: "helper", text: "通知消息", durationSec: 10.0, now: t0 + 5.0)

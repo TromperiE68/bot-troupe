@@ -81,6 +81,106 @@ public final class NoOpLaunchAtLoginController: LaunchAtLoginControlling {
     }
 }
 
+// MARK: - Runtime Native App Icon Provider (Never Bundles Third-Party Trademarks)
+
+public final class WorkspaceHarnessAppLocator: HarnessAppLocating, @unchecked Sendable {
+    public init() {}
+
+    public func applicationURL(forBundleIdentifier bundleId: String) -> URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+    }
+
+    public func fileExists(atPath path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+}
+
+public protocol HarnessAppIconProviding: AnyObject {
+    func resolveDescriptor(for harness: HarnessID) -> HarnessAppIconResolution
+    func nativeIcon(for harness: HarnessID, pointSize: CGFloat) -> NSImage?
+}
+
+/// Reads native `.app` icons dynamically from the user's Mac at runtime via `NSWorkspace.shared.icon(forFile:)`.
+/// Returns copies so offscreen/concurrent rendering never mutates shared AppKit image instances.
+public final class WorkspaceHarnessAppIconProvider: HarnessAppIconProviding {
+    private let locator: HarnessAppLocating
+    private let iconLoader: (String) -> NSImage
+    private let lock = NSLock()
+    private var descriptorCache: [HarnessID: HarnessAppIconResolution] = [:]
+    private var imageCache: [String: NSImage] = [:]
+
+    public init(
+        locator: HarnessAppLocating = WorkspaceHarnessAppLocator(),
+        iconLoader: @escaping (String) -> NSImage = { NSWorkspace.shared.icon(forFile: $0) }
+    ) {
+        self.locator = locator
+        self.iconLoader = iconLoader
+    }
+
+    public func resolveDescriptor(for harness: HarnessID) -> HarnessAppIconResolution {
+        lock.lock()
+        if let cached = descriptorCache[harness] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = HarnessAppIconCatalog.resolve(for: harness, locator: locator)
+        lock.lock()
+        descriptorCache[harness] = resolved
+        lock.unlock()
+        return resolved
+    }
+
+    public func nativeIcon(for harness: HarnessID, pointSize: CGFloat = 40) -> NSImage? {
+        guard case .nativeApp(let path, _) = resolveDescriptor(for: harness) else {
+            return nil
+        }
+        let roundedSize = max(1, Int(pointSize.rounded()))
+        let cacheKey = "\(path)|\(roundedSize)"
+        lock.lock()
+        if let cached = imageCache[cacheKey] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let raw = iconLoader(path)
+        let copy = (raw.copy() as? NSImage) ?? raw
+        copy.size = NSSize(width: CGFloat(roundedSize), height: CGFloat(roundedSize))
+        copy.isTemplate = false
+
+        lock.lock()
+        imageCache[cacheKey] = copy
+        lock.unlock()
+        return copy
+    }
+}
+
+/// Safe inert double for tests or offscreen rendering without querying `NSWorkspace`.
+public final class NoOpHarnessAppIconProvider: HarnessAppIconProviding {
+    private let descriptors: [HarnessID: HarnessAppIconResolution]
+    private let images: [HarnessID: NSImage]
+
+    public init(
+        descriptors: [HarnessID: HarnessAppIconResolution] = [:],
+        images: [HarnessID: NSImage] = [:]
+    ) {
+        self.descriptors = descriptors
+        self.images = images
+    }
+
+    public func resolveDescriptor(for harness: HarnessID) -> HarnessAppIconResolution {
+        descriptors[harness] ?? .fallbackSymbol(systemName: HarnessAppIconCatalog.spec(for: harness).fallbackSystemName)
+    }
+
+    public func nativeIcon(for harness: HarnessID, pointSize: CGFloat = 40) -> NSImage? {
+        _ = pointSize
+        return images[harness]
+    }
+}
+
 // MARK: - Injectable Dependencies
 
 public struct SettingsDependencies {
@@ -90,6 +190,8 @@ public struct SettingsDependencies {
     public let petResolver: PetResolver
     public let botRegistry: BotRegistry
     public let launchAtLogin: LaunchAtLoginControlling
+    public let appIconProvider: HarnessAppIconProviding
+    public let orcaAppInstalledProvider: (() -> Bool)?
     public let snapshotProvider: () -> Snapshot?
     public let nowMs: () -> Int64
 
@@ -105,6 +207,24 @@ public struct SettingsDependencies {
     public let onCopyToClipboard: ((String) -> Bool)?
     public let onResetAllState: (() -> Result<Void, Error>)?
     public let onIntentObserver: ((SettingsIntent) -> Void)?
+    /// Exact managed root (`~/.config/orca-pet-stage/pets` in production; isolated temp root in tests).
+    public let managedPetsDirectory: URL
+    /// System Trash directory descriptor source. Production defaults to the volume-appropriate
+    /// system Trash directory; tests inject a temp fake Trash directory so no real files move.
+    public let trashDirectoryProvider: (@Sendable (URL) -> URL?)?
+    /// Legacy path-based test hook retained for source compatibility. Production leaves it nil
+    /// and uses descriptor-relative moves into `trashDirectoryProvider`.
+    public let trashItem: (@Sendable (URL) throws -> URL?)?
+    /// Called after an asset discovery result was published through the shared PetResolver.
+    public let onPetDiscoveryDidChange: (() -> Void)?
+    /// Canonical managed-pack paths currently occupied by an active desktop preview or visible
+    /// stage pet. Deletion rechecks this immediately before confirmation.
+    public let occupiedManagedPackPathsProvider: (() -> Set<String>)?
+
+    /// Optional transient live-preview callbacks for Stage (never persist to disk).
+    /// Both default to `nil` so existing callers keep compiling unchanged.
+    public let onPreviewSkin: ((_ target: PetTarget, _ packId: String?) -> Void)?
+    public let onCancelSkinPreview: ((_ target: PetTarget, _ restorePackId: String?) -> Void)?
 
     public init(
         configStore: ConfigStore,
@@ -113,6 +233,8 @@ public struct SettingsDependencies {
         petResolver: PetResolver,
         botRegistry: BotRegistry,
         launchAtLogin: LaunchAtLoginControlling = SMAppServiceLaunchAtLoginController(),
+        appIconProvider: HarnessAppIconProviding = WorkspaceHarnessAppIconProvider(),
+        orcaAppInstalledProvider: (() -> Bool)? = nil,
         snapshotProvider: @escaping () -> Snapshot? = { nil },
         nowMs: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) },
         onConfigDidChange: ((StageConfig, FileRevision) -> Void)? = nil,
@@ -125,7 +247,14 @@ public struct SettingsDependencies {
         onOpenConfigDocs: (() -> Bool)? = nil,
         onCopyToClipboard: ((String) -> Bool)? = nil,
         onResetAllState: (() -> Result<Void, Error>)? = nil,
-        onIntentObserver: ((SettingsIntent) -> Void)? = nil
+        onIntentObserver: ((SettingsIntent) -> Void)? = nil,
+        onPreviewSkin: ((_ target: PetTarget, _ packId: String?) -> Void)? = nil,
+        onCancelSkinPreview: ((_ target: PetTarget, _ restorePackId: String?) -> Void)? = nil,
+        managedPetsDirectory: URL = PetAssetLoader.defaultManagedPetsDirectory,
+        trashItem: (@Sendable (URL) throws -> URL?)? = nil,
+        onPetDiscoveryDidChange: (() -> Void)? = nil,
+        occupiedManagedPackPathsProvider: (() -> Set<String>)? = nil,
+        trashDirectoryProvider: (@Sendable (URL) -> URL?)? = nil
     ) {
         self.configStore = configStore
         self.hookInstaller = hookInstaller
@@ -133,6 +262,8 @@ public struct SettingsDependencies {
         self.petResolver = petResolver
         self.botRegistry = botRegistry
         self.launchAtLogin = launchAtLogin
+        self.appIconProvider = appIconProvider
+        self.orcaAppInstalledProvider = orcaAppInstalledProvider
         self.snapshotProvider = snapshotProvider
         self.nowMs = nowMs
         self.onConfigDidChange = onConfigDidChange
@@ -146,6 +277,13 @@ public struct SettingsDependencies {
         self.onCopyToClipboard = onCopyToClipboard
         self.onResetAllState = onResetAllState
         self.onIntentObserver = onIntentObserver
+        self.onPreviewSkin = onPreviewSkin
+        self.onCancelSkinPreview = onCancelSkinPreview
+        self.managedPetsDirectory = managedPetsDirectory
+        self.trashItem = trashItem
+        self.onPetDiscoveryDidChange = onPetDiscoveryDidChange
+        self.occupiedManagedPackPathsProvider = occupiedManagedPackPathsProvider
+        self.trashDirectoryProvider = trashDirectoryProvider
     }
 
     /// Thread-safe dynamic trust validator suitable for `TTSSpeaker.trustValidator` (including background queues).
@@ -163,7 +301,26 @@ public struct SettingsDependencies {
 public final class SettingsModel: ObservableObject {
     private static let maxThumbnailCacheEntries = 128
 
+    private struct PackDisplaySnapshot {
+        let id: String
+        let selectionId: String
+        let displayName: String
+        let directoryName: String
+        let bundlePath: String
+        let canonicalPath: String
+        let bundlePathDisplay: String
+        let originKind: PetPackOriginKind
+        let isDeletable: Bool
+        let stableID: String
+        let managedIdentity: ManagedPetPackIdentity?
+    }
+
     @Published public private(set) var state = SettingsViewState()
+
+    /// Tracks whether the settings window is currently visible.
+    /// While hidden, `updateSnapshot(_:)` caches snapshots without running reducer syncs or emitting `@Published` updates.
+    public private(set) var isWindowVisible: Bool = false
+    public private(set) var hasPendingSnapshotSync: Bool = false
 
     public let dependencies: SettingsDependencies
     private var latestStatuses: [HarnessID: HookToolStatus] = [:]
@@ -173,6 +330,10 @@ public final class SettingsModel: ObservableObject {
     private var thumbnailCache: [String: NSImage] = [:]
     private var thumbnailOrder: [String] = []
     private var lastPackSignature: String = ""
+    private var lastPackSignatureDiscoveryVersion: UInt64 = 0
+    private var packDisplayCache: [String: PackDisplaySnapshot] = [:]
+    private var packDisplayCacheDiscoveryVersion: UInt64 = 0
+    private let packDeletionQueue = DispatchQueue(label: "com.local.orca-pet-stage.pack-deletion", qos: .userInitiated)
 
     public init(dependencies: SettingsDependencies) {
         self.dependencies = dependencies
@@ -183,12 +344,27 @@ public final class SettingsModel: ObservableObject {
     // MARK: - Public Integration API (for Slice 13 StageController)
 
     public func openWindowState(tab: SettingsTab = .pets, focusHarness: HarnessID? = nil) {
+        isWindowVisible = true
+        hasPendingSnapshotSync = false
         dispatch(.openWindow(tab: tab, focusHarness: focusHarness))
         refresh()
     }
 
+    public func setWindowVisible(_ visible: Bool) {
+        isWindowVisible = visible
+        if visible && hasPendingSnapshotSync {
+            hasPendingSnapshotSync = false
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+    }
+
     public func updateSnapshot(_ snapshot: Snapshot) {
         latestSnapshot = snapshot
+        guard isWindowVisible else {
+            hasPendingSnapshotSync = true
+            return
+        }
+        hasPendingSnapshotSync = false
         pushSync(configLoad: nil, rescanStatuses: false)
     }
 
@@ -198,6 +374,7 @@ public final class SettingsModel: ObservableObject {
         } else if let provided = dependencies.snapshotProvider() {
             latestSnapshot = provided
         }
+        dependencies.botRegistry.reloadFromDisk()
         let load = dependencies.configStore.loadResult()
         latestConfig = load.config
         latestConfigRevision = load.revision
@@ -250,25 +427,15 @@ public final class SettingsModel: ObservableObject {
                 command: latestConfig.ttsSpeakCommand,
                 configRevision: latestConfigRevision
             ),
-            launchAtLoginState: dependencies.launchAtLogin.currentState
+            launchAtLoginState: dependencies.launchAtLogin.currentState,
+            orcaRosterCount: orcaBotRoster().count
         )
     }
 
-    // MARK: - Thumbnail Rendering (Crisp Nearest-Neighbor, Dynamically Cached)
+    // MARK: - Thumbnail & Native App Icon Rendering
 
-    public func currentThumbnail(for harness: HarnessID) -> NSImage? {
-        let key = "current|\(harness.rawValue)|\(latestConfig.selectedHarnessPet(for: harness) ?? "auto")|\(latestConfig.selectedHarnessColor(for: harness) ?? "")|\(latestConfig.proxyBot(for: harness) ?? "none")"
-        if let cached = thumbnailCache[key] {
-            return cached
-        }
-        let res = dependencies.petResolver.resolveHarness(
-            for: harness,
-            config: latestConfig,
-            orcaBotRegistry: dependencies.botRegistry
-        )
-        let image = Self.makeNearestNeighborThumbnail(from: res.pack)
-        cacheThumbnail(image, forKey: key)
-        return image
+    public func nativeAppIcon(for harness: HarnessID, pointSize: CGFloat = 40) -> NSImage? {
+        dependencies.appIconProvider.nativeIcon(for: harness, pointSize: pointSize)
     }
 
     public func skinOptionThumbnail(for option: SkinOptionItem, harness: HarnessID) -> NSImage? {
@@ -304,6 +471,286 @@ public final class SettingsModel: ObservableObject {
         return image
     }
 
+    // MARK: - Stage Behavior Settings (Global & Per-Bot Overrides)
+
+    /// Valid range for `maxVisiblePets`, sourced directly from `StageConfig.maxConcurrentPetsRange` (`1...20`).
+    public var maxVisiblePetsRange: ClosedRange<Int> {
+        StageConfig.maxConcurrentPetsRange
+    }
+
+    /// Valid range for `lingerSeconds`, sourced directly from `StageConfig.lingerSecondsRange` (`0.0...300.0`).
+    public var lingerSecondsRange: ClosedRange<Double> {
+        StageConfig.lingerSecondsRange
+    }
+
+    /// Global maximum concurrently visible pets on stage (reuses `StageConfig.maxConcurrentPets`, default `3`).
+    public var maxVisiblePets: Int {
+        state.maxVisiblePets
+    }
+
+    /// Global stage visibility while working (`false` = existing on-demand behavior, `true` = keep visible while working).
+    public var keepVisibleWhileWorking: Bool {
+        state.keepVisibleWhileWorking
+    }
+
+    /// Global linger duration in seconds after a task completes (`0.0` = immediate exit, default `6.0`).
+    public var lingerSeconds: Double {
+        state.lingerSeconds
+    }
+
+    /// Updates and persists the global maximum visible pet count (clamped to `maxVisiblePetsRange`).
+    @discardableResult
+    public func setMaxVisiblePets(_ value: Int) -> Bool {
+        let clamped = StageConfig.clampMaxConcurrentPets(value)
+        let ok = writeConfigUpdate { cfg in
+            cfg.maxConcurrentPets = clamped
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Updates and persists global working-state visibility (`false` = on-demand, `true` = keep visible while working).
+    @discardableResult
+    public func setKeepVisibleWhileWorking(_ value: Bool) -> Bool {
+        let ok = writeConfigUpdate { cfg in
+            cfg.keepVisibleWhileWorking = value
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Updates and persists global post-task linger seconds (`0.0` = immediate exit; finite values clamped to `lingerSecondsRange`).
+    /// Rejects non-finite values (`NaN`, `±Inf`) without mutating config.
+    @discardableResult
+    public func setLingerSeconds(_ value: Double) -> Bool {
+        guard value.isFinite else { return false }
+        let clamped = StageConfig.clampLingerSeconds(value)
+        let ok = writeConfigUpdate { cfg in
+            cfg.lingerSeconds = clamped
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Reads the optional per-bot `keepVisibleWhileWorking` override (`nil` = inherit global).
+    /// Accepts stable roster IDs (`orca:<slug>`) and canonical/alias harness IDs without cross-wiring.
+    public func botKeepVisibleWhileWorking(_ id: String) -> Bool? {
+        state.botKeepVisibleWhileWorking(id)
+    }
+
+    /// Reads the optional per-bot `lingerSeconds` override in seconds (`nil` = inherit global).
+    /// Accepts stable roster IDs (`orca:<slug>`) and canonical/alias harness IDs without cross-wiring.
+    public func botLingerSeconds(_ id: String) -> Double? {
+        state.botLingerSeconds(id)
+    }
+
+    /// Persists an optional per-bot `keepVisibleWhileWorking` override (`nil` restores inheritance).
+    /// Returns `false` for invalid, group, or guide IDs, or when config write fails.
+    @discardableResult
+    public func setBotKeepVisibleWhileWorking(_ value: Bool?, for id: String) -> Bool {
+        guard StageConfig.canonicalBehaviorBotKey(for: id) != nil else {
+            return false
+        }
+        let ok = writeConfigUpdate { cfg in
+            cfg = cfg.settingBotKeepVisibleWhileWorking(value, for: id)
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Persists an optional per-bot `lingerSeconds` override (`nil` restores inheritance; finite values clamped to `lingerSecondsRange`).
+    /// Returns `false` for invalid/non-persistable IDs, non-finite values, or config write failure.
+    @discardableResult
+    public func setBotLingerSeconds(_ value: Double?, for id: String) -> Bool {
+        guard StageConfig.canonicalBehaviorBotKey(for: id) != nil else {
+            return false
+        }
+        if let value, !value.isFinite {
+            return false
+        }
+        let ok = writeConfigUpdate { cfg in
+            cfg = cfg.settingBotLingerSeconds(value, for: id)
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Unified global speech bubble style (retained for cross-branch compatibility; always `.orange`).
+    public var bubbleStyle: BubbleStyle {
+        .orange
+    }
+
+    /// Compatibility setter retained for cross-branch compilation; never reverts below unified `.orange`.
+    @discardableResult
+    public func setBubbleStyle(_ style: BubbleStyle) -> Bool {
+        _ = style
+        let ok = writeConfigUpdate { cfg in
+            cfg.bubbleStyle = .orange
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    // MARK: - Dynamic Orca Bot Roster Query & Skin Binding API
+
+    /// Returns the full dynamic Orca Bot roster (including inactive bots that have never opened a chat).
+    /// Uses only minimal public roster fields (`botId`, `displayName`, `accentColorHex`) merged with live session status.
+    public func orcaBotRoster() -> [OrcaBotRosterItem] {
+        buildOrcaBotRoster()
+    }
+
+    /// Re-scans the local Orca bots directory and refreshes Settings state immediately.
+    public func reloadOrcaBotRoster() {
+        dependencies.botRegistry.reloadFromDisk()
+        let load = dependencies.configStore.loadResult()
+        latestConfig = load.config
+        latestConfigRevision = load.revision
+        invalidateThumbnailCacheIfNeeded()
+        pushSync(configLoad: load, rescanStatuses: false)
+    }
+
+    /// Refreshes thumbnails, selected/deleted-pack reconciliation and counts after the shared
+    /// `PetResolver` published a newer discovery snapshot. Collapse state is preserved across refresh.
+    public func applyPublishedPetDiscoveryRefresh() {
+        let load = dependencies.configStore.loadResult()
+        latestConfig = load.config
+        latestConfigRevision = load.revision
+        invalidateThumbnailCacheIfNeeded()
+        pushSync(configLoad: load, rescanStatuses: false)
+    }
+
+    /// Returns selectable installed pet packs for an Orca named bot (`Auto`, `Built-in pixel`, preinstalled, model, and user packs).
+    public func availableOrcaBotSkinOptions(for rawBotId: String) -> [SkinOptionItem] {
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: rawBotId),
+              BotRegistry.isPersistable(botId: slug),
+              !BotIdNormalizer.isGroupBotSlug(slug) else {
+            return []
+        }
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        let selected = latestConfig.selectedOrcaBotPet(for: entityId)
+        let autoConfig = latestConfig.settingOrcaBotPet(for: entityId, to: nil)
+        let autoProfile = dependencies.botRegistry.profile(for: entityId, config: autoConfig)
+        let autoResolved = dependencies.petResolver.resolveOrcaBot(for: autoProfile, config: autoConfig)
+        let discovered = dependencies.petResolver.availableSkinOptions(for: nil).map { pack in
+            SettingsSkinDescriptor(
+                id: pack.selectionId,
+                displayName: pack.manifest.displayName,
+                isPreinstalled: pack.isPreinstalled,
+                preinstalledHarness: pack.preinstalledHarness,
+                modelAssetId: pack.modelAssetId
+            )
+        }
+        return SettingsReducer.buildOrcaBotSkinOptions(
+            selectedPackId: selected,
+            autoResolvedPetName: autoResolved.assignedPetName,
+            discoveredPacks: discovered,
+            language: state.language
+        )
+    }
+
+    /// Persists an independent pet appearance binding for one Orca named bot under canonical key `"orca:<slug>"`.
+    /// Passing `nil` or empty string restores automatic resolution. Never modifies chat models or other bots/harnesses.
+    @discardableResult
+    public func setOrcaBotSkin(for rawBotId: String, to packId: String?) -> Bool {
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: rawBotId),
+              BotRegistry.isPersistable(botId: slug),
+              !BotIdNormalizer.isGroupBotSlug(slug) else {
+            return false
+        }
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        let ok = writeConfigUpdate { cfg in
+            cfg = cfg.settingOrcaBotPet(for: entityId, to: packId)
+        }
+        if ok {
+            pushSync(configLoad: nil, rescanStatuses: false)
+        }
+        return ok
+    }
+
+    /// Renders and caches a nearest-neighbor thumbnail for an Orca bot skin option (for UI skin picker rows).
+    public func skinOptionThumbnail(for option: SkinOptionItem, orcaBotId: String) -> NSImage? {
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: orcaBotId),
+              BotRegistry.isPersistable(botId: slug) else {
+            return nil
+        }
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        let key = "orca|\(entityId)|\(option.id)|\(latestConfig.selectedOrcaBotColor(for: entityId) ?? "")"
+        if let cached = thumbnailCache[key] {
+            return cached
+        }
+        let pack: LoadedPetPack
+        switch option.kind {
+        case .auto:
+            let autoCfg = latestConfig.settingOrcaBotPet(for: entityId, to: nil)
+            let autoProfile = dependencies.botRegistry.profile(for: entityId, config: autoCfg)
+            pack = dependencies.petResolver.resolveOrcaBot(for: autoProfile, config: autoCfg).pack
+        case .procedural:
+            let profile = dependencies.botRegistry.profile(for: entityId, config: latestConfig)
+            pack = dependencies.petResolver.proceduralPack(for: profile)
+        case .preinstalled, .preinstalledModel, .userPack:
+            let tempCfg = latestConfig.settingOrcaBotPet(for: entityId, to: option.packIdForIntent)
+            let tempProfile = dependencies.botRegistry.profile(for: entityId, config: tempCfg)
+            pack = dependencies.petResolver.resolveOrcaBot(for: tempProfile, config: tempCfg).pack
+        }
+        let image = Self.makeNearestNeighborThumbnail(from: pack)
+        cacheThumbnail(image, forKey: key)
+        return image
+    }
+
+    private func buildOrcaBotRoster() -> [OrcaBotRosterItem] {
+        var liveBySlug: [String: NamedBotSnapshot] = [:]
+        if let orca = latestSnapshot?.harnesses.first(where: { $0.harness == .orca }) {
+            for bot in orca.namedBots {
+                if let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: bot.botId) {
+                    liveBySlug[slug] = bot
+                }
+            }
+        }
+        // Only include real roster bots (discovered on disk / runtime) and any explicitly bound config bots;
+        // deduplicate strictly by canonical slug so `orca:<slug>` and bare `<slug>` never duplicate.
+        let profiles = dependencies.botRegistry.orcaNamedBotProfiles(config: latestConfig)
+        return profiles.compactMap { profile -> OrcaBotRosterItem? in
+            guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: profile.id),
+                  BotRegistry.isPersistable(botId: slug),
+                  !BotIdNormalizer.isGroupBotSlug(slug) else {
+                return nil
+            }
+            let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+            let selected = latestConfig.selectedOrcaBotPet(for: entityId)
+            let resolved = dependencies.petResolver.resolveOrcaBot(for: profile, config: latestConfig)
+            let live = liveBySlug[slug]
+            let isActive = (live?.sessions.isEmpty == false)
+            return OrcaBotRosterItem(
+                botId: slug,
+                entityId: entityId,
+                displayName: profile.displayName,
+                accentColorHex: profile.accentColorHex,
+                selectedPetPackId: selected,
+                assignedPetPackId: resolved.assignedPetPackId,
+                assignedSelectionId: resolved.assignedSelectionId,
+                assignedPetName: resolved.assignedPetName,
+                isProcedural: resolved.isProcedural,
+                isActive: isActive,
+                urgency: live?.urgency ?? .idle,
+                activeSessionCount: live?.sessions.count ?? 0,
+                isSelectedPackMissing: resolved.isSelectedPackMissing,
+                source: profile.source
+            )
+        }
+    }
+
     public func openSkinPicker(for harness: HarnessID) {
         let discovered = dependencies.petResolver.availableSkinOptions(for: harness).map { pack in
             SettingsSkinDescriptor(
@@ -317,12 +764,601 @@ public final class SettingsModel: ObservableObject {
         dispatch(.openSkinPicker(harness: harness, options: discovered))
     }
 
+    /// Opens the skin picker sheet for an Orca named bot directly backed by `availableOrcaBotSkinOptions(for:)`.
+    public func openSkinPicker(for bot: OrcaBotRosterItem) {
+        let options = availableOrcaBotSkinOptions(for: bot.botId)
+        dispatch(
+            .openOrcaBotSkinPicker(
+                botId: bot.botId,
+                displayName: bot.displayName,
+                selectedPackId: bot.selectedPetPackId,
+                options: options
+            )
+        )
+    }
+
+    /// Renders a row thumbnail for an Orca bot by delegating to `skinOptionThumbnail(for:orcaBotId:)`.
+    public func botRowThumbnail(for bot: OrcaBotRosterItem) -> NSImage? {
+        let option: SkinOptionItem
+        if bot.isProcedural {
+            option = SkinOptionItem(
+                id: "procedural",
+                kind: .procedural,
+                displayName: SettingsStrings.builtInPixelLabel(state.language),
+                packIdForIntent: PetResolver.proceduralPackToken,
+                isSelected: false
+            )
+        } else {
+            option = SkinOptionItem(
+                id: "pack:\(bot.assignedSelectionId.lowercased())",
+                kind: .userPack,
+                displayName: bot.assignedPetName,
+                packIdForIntent: bot.assignedSelectionId,
+                isSelected: false
+            )
+        }
+        return skinOptionThumbnail(for: option, orcaBotId: bot.botId)
+    }
+
     public func requestUninstallAllConfirmation() {
         let affected = latestStatuses.values
             .filter { $0.configInstalled || $0.hookEntries > 0 || $0.connection.state != .notConnected }
             .map { $0.configPathDisplay }
             .sorted()
         dispatch(.requestUninstallAll(affectedPaths: affected))
+    }
+
+    // MARK: - Managed User Skin Packs (Safe Deletion & Reveal)
+
+    public func managedPackThumbnail(for row: ManagedPetPackRow) -> NSImage? {
+        let key = "managed|\(row.stableID)|\(row.selectionId.lowercased())"
+        if let cached = thumbnailCache[key] {
+            return cached
+        }
+        guard let pack = exactUserPack(for: row) else {
+            return nil
+        }
+        let image = Self.makeNearestNeighborThumbnail(from: pack, targetSize: 36)
+        cacheThumbnail(image, forKey: key)
+        return image
+    }
+
+    public func revealPetPackInFinder(row: ManagedPetPackRow) {
+        let path = row.managedIdentity?.canonicalPath ?? row.bundlePath
+        guard !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else {
+            let msg = state.language == .zh ? "找不到这个皮肤包目录。" : "Could not find this skin pack folder."
+            dispatch(.setActionError(msg))
+            return
+        }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func activeSettingsPreviewPackPath() -> String? {
+        guard let session = state.skinPicker else { return nil }
+        let previewConfig = StagePreviewCoordinator.previewConfig(
+            base: latestConfig,
+            target: session.target,
+            petPackId: session.draftPackId
+        )
+        let previewPack: LoadedPetPack
+        switch session.target {
+        case .harness(let harness):
+            previewPack = dependencies.petResolver.resolveHarness(
+                for: harness,
+                config: previewConfig,
+                orcaBotRegistry: dependencies.botRegistry
+            ).pack
+        case .orcaBot(let rawSlug):
+            let entityId = StagePreviewCoordinator.canonicalEntityId(for: .orcaBot(botId: rawSlug))
+            let profile = dependencies.botRegistry.profile(for: entityId, config: previewConfig)
+            previewPack = dependencies.petResolver.resolvePack(for: profile, config: previewConfig)
+        }
+        return PetPackBindingResolver.userCanonicalPath(for: previewPack)
+    }
+
+    private func occupiedManagedPackPaths() -> Set<String> {
+        var occupied = Set<String>()
+        if let providerPaths = dependencies.occupiedManagedPackPathsProvider?() {
+            for path in providerPaths {
+                let canonical = Self.canonicalPath(path)
+                if !canonical.isEmpty {
+                    occupied.insert(canonical)
+                }
+            }
+        }
+        if let previewPath = activeSettingsPreviewPackPath() {
+            occupied.insert(previewPath)
+        }
+        return occupied
+    }
+
+    private func isManagedPackOccupied(_ row: ManagedPetPackRow) -> Bool {
+        let targetPath = row.managedIdentity?.canonicalPath ?? Self.canonicalPath(row.bundlePath)
+        guard !targetPath.isEmpty else { return false }
+        return occupiedManagedPackPaths().contains(targetPath)
+    }
+
+    private func occupiedPetPackMessage(_ lang: StageLanguage) -> String {
+        lang == .zh
+            ? "该皮肤包正在预览或舞台使用中，请先结束预览并让占用它的宠物退出后再试。"
+            : "This pack is being previewed or used on stage. End the preview and let its pets exit first."
+    }
+
+    public func requestDeletePetPack(_ row: ManagedPetPackRow) {
+        guard !isManagedPackOccupied(row) else {
+            dispatch(.setActionError(occupiedPetPackMessage(state.language)))
+            return
+        }
+        dispatch(.requestDeletePetPack(stableID: row.stableID))
+    }
+
+    public func cancelDeletePetPack() {
+        dispatch(.cancelDeletePetPack)
+    }
+
+    public func confirmAndDeletePendingPetPack() {
+        guard let pending = state.pendingDeletePack else { return }
+        confirmAndDeletePetPack(pending)
+    }
+
+    /// Moves the explicitly confirmed whole pack directory to the injectable system Trash, clears only
+    /// the exact bindings that truly resolve to it under a revision-checked config snapshot, and restores
+    /// the pack from Trash if the config write fails. Stable identity is the exact canonical directory,
+    /// device/inode and manifest digest — never a redacted path or manifest-id alias fallback.
+    public func confirmAndDeletePetPack(_ packRow: ManagedPetPackRow) {
+        guard !state.isDeletingPetPack else { return }
+        let lang = state.language
+        guard packRow.isDeletable else {
+            dispatch(.petPackDeleteFinished(
+                stableID: packRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: SettingsStrings.deletePetPackReadOnlyHint(lang)
+            ))
+            return
+        }
+        guard !packRow.hasAmbiguousBindings else {
+            dispatch(.petPackDeleteFinished(
+                stableID: packRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: SettingsStrings.deletePetPackAmbiguousHint(lang)
+            ))
+            return
+        }
+
+        // Revalidate the complete row identity before re-arming or prompting; stable IDs alone
+        // must not let an old confirmation target a replacement pack at the same path.
+        let matchingRows = state.managedPetPacks.filter { $0.stableID == packRow.stableID }
+        guard matchingRows.count == 1, let currentRow = matchingRows.first, currentRow == packRow else {
+            dispatch(.petPackDeleteFinished(
+                stableID: packRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: lang == .zh ? "皮肤包已变化，请重新确认。" : "Pack changed. Review it again."
+            ))
+            refresh()
+            return
+        }
+        guard !isManagedPackOccupied(currentRow) else {
+            dispatch(.petPackDeleteFinished(
+                stableID: currentRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: occupiedPetPackMessage(lang)
+            ))
+            return
+        }
+
+        // Re-arm after SwiftUI's alert Binding.set(false), then require the same stable selection.
+        if state.pendingDeletePack == nil {
+            dispatch(.requestDeletePetPack(stableID: currentRow.stableID))
+        }
+        guard state.pendingDeletePack == currentRow else {
+            dispatch(.petPackDeleteFinished(
+                stableID: currentRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: lang == .zh ? "选择已变化，请重新确认。" : "Selection changed. Review it again."
+            ))
+            return
+        }
+
+        let load = dependencies.configStore.loadResult()
+        guard load.revision == state.currentConfigRevision else {
+            dispatch(.petPackDeleteFinished(
+                stableID: packRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: lang == .zh
+                    ? "配置已变化，请重新审阅受影响绑定。"
+                    : "Config changed. Review the affected bindings again."
+            ))
+            refresh()
+            return
+        }
+
+        let resolutions = PetPackBindingResolver.resolve(
+            resolver: dependencies.petResolver,
+            config: load.config,
+            botRegistry: dependencies.botRegistry
+        )
+        let targetPath = currentRow.managedIdentity?.canonicalPath ?? Self.canonicalPath(currentRow.bundlePath)
+        let ambiguous = resolutions.contains { resolution in
+            resolution.isAmbiguous
+                && (resolution.resolvedCanonicalPath == targetPath
+                    || resolution.candidateUserCanonicalPaths.contains(targetPath))
+        }
+        guard !ambiguous else {
+            dispatch(.petPackDeleteFinished(
+                stableID: packRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: SettingsStrings.deletePetPackAmbiguousHint(lang)
+            ))
+            refresh()
+            return
+        }
+        let freshBindings = resolutions
+            .filter { !$0.isAmbiguous && $0.resolvedCanonicalPath == targetPath }
+            .map { $0.binding() }
+            .sorted { $0.rawKey < $1.rawKey }
+        let expectedBindings = currentRow.bindings
+            .sorted { $0.rawKey < $1.rawKey }
+        guard expectedBindings == freshBindings else {
+            dispatch(.petPackDeleteFinished(
+                stableID: currentRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: lang == .zh
+                    ? "受影响绑定已变化，请重新审阅后再移走。"
+                    : "Affected bindings changed. Review them again before moving the pack."
+            ))
+            refresh()
+            return
+        }
+
+        guard !isManagedPackOccupied(currentRow) else {
+            dispatch(.petPackDeleteFinished(
+                stableID: currentRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: occupiedPetPackMessage(lang)
+            ))
+            return
+        }
+
+        let plan: ManagedPetPackDeletionPlan
+        do {
+            var mutablePlan = try PetAssetLoader.makeManagedPackDeletionPlan(
+                row: currentRow,
+                managedRootURL: dependencies.managedPetsDirectory
+            )
+            mutablePlan = ManagedPetPackDeletionPlan(
+                identity: mutablePlan.identity,
+                bindings: freshBindings,
+                matchingPackIds: mutablePlan.matchingPackIds
+            )
+            plan = mutablePlan
+        } catch {
+            let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            dispatch(.petPackDeleteFinished(
+                stableID: packRow.stableID,
+                clearedEntityIds: [],
+                errorMessage: lang == .zh ? "没有移走皮肤包：\(detail)" : "Pack was not moved: \(detail)"
+            ))
+            refresh()
+            return
+        }
+
+        dispatch(.confirmDeletePetPack)
+
+        let expectedConfig = load.config
+        let expectedRevision = load.revision
+        let previousCommand = load.config.ttsSpeakCommand
+        let wasTrusted = dependencies.trustStore.isTrusted(
+            command: previousCommand,
+            configRevision: expectedRevision
+        )
+        let configStore = dependencies.configStore
+        let resolver = dependencies.petResolver
+        let managedRoot = dependencies.managedPetsDirectory
+        let configuredTrashDirectoryProvider = dependencies.trashDirectoryProvider
+        let legacyTrashHook = dependencies.trashItem
+
+        packDeletionQueue.async { [weak self] in
+            let service: ManagedPetPackDeletionService
+            if let configuredTrashDirectoryProvider {
+                service = ManagedPetPackDeletionService(
+                    configStore: configStore,
+                    managedRootURL: managedRoot,
+                    trashDirectoryProvider: configuredTrashDirectoryProvider
+                )
+            } else if let legacyTrashHook {
+                service = ManagedPetPackDeletionService(
+                    configStore: configStore,
+                    managedRootURL: managedRoot,
+                    trashItem: legacyTrashHook
+                )
+            } else {
+                service = ManagedPetPackDeletionService(
+                    configStore: configStore,
+                    managedRootURL: managedRoot,
+                    trashDirectoryProvider: { sourceURL in
+                        PetAssetLoader.systemTrashDirectory(for: sourceURL)
+                    }
+                )
+            }
+            let outcome = service.execute(
+                plan: plan,
+                expectedConfig: expectedConfig,
+                expectedRevision: expectedRevision
+            )
+
+            var nextDiscovery: PetDiscoveryResult?
+            let requiresRecoveryDiscovery: Bool = {
+                switch outcome.status {
+                case .recoveryRequired, .recoveryLocationUnconfirmed: return true
+                default: return false
+                }
+            }()
+            if outcome.deleteResult != nil || requiresRecoveryDiscovery {
+                let configForDiscovery = outcome.configWriteResult?.config ?? expectedConfig
+                let generation = resolver.beginDiscoveryGeneration()
+                let discovered = PetAssetLoader.discoverForStage(
+                    config: configForDiscovery,
+                    bundle: .main
+                )
+                if resolver.publishDiscovery(discovered, generation: generation) {
+                    nextDiscovery = discovered
+                }
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.finishPackDeletion(
+                    outcome: outcome,
+                    nextDiscovery: nextDiscovery,
+                    plan: plan,
+                    previousRevision: expectedRevision,
+                    previousCommand: previousCommand,
+                    wasTrusted: wasTrusted
+                )
+            }
+        }
+    }
+
+    private func finishPackDeletion(
+        outcome: ManagedPetPackDeletionOutcome,
+        nextDiscovery: PetDiscoveryResult?,
+        plan: ManagedPetPackDeletionPlan,
+        previousRevision: FileRevision?,
+        previousCommand: String?,
+        wasTrusted: Bool
+    ) {
+        let lang = state.language
+        var errorMessage: String?
+        switch outcome.status {
+        case .movedToTrash(let clearedEntityIds, _):
+            if let write = outcome.configWriteResult {
+                latestConfig = write.config
+                latestConfigRevision = write.revision
+                if wasTrusted,
+                   let previousRevision,
+                   write.config.ttsSpeakCommand == previousCommand,
+                   let previousCommand {
+                    dependencies.trustStore.rebindRevisionIfCommandUnchanged(
+                        previousRevision: previousRevision,
+                        newRevision: write.revision,
+                        command: previousCommand,
+                        nowMs: dependencies.nowMs()
+                    )
+                }
+                dependencies.onConfigDidChange?(write.config, write.revision)
+            }
+            dispatch(.petPackDeleteFinished(
+                stableID: plan.stableID,
+                clearedEntityIds: clearedEntityIds,
+                errorMessage: nil
+            ))
+
+        case .rolledBack(let reason, _):
+            errorMessage = lang == .zh
+                ? "保存配置失败，皮肤包已从废纸篓自动移回：\(reason)"
+                : "Saving config failed. The pack was moved back from the Trash: \(reason)"
+            dispatch(.petPackDeleteFinished(
+                stableID: plan.stableID,
+                clearedEntityIds: [],
+                errorMessage: errorMessage
+            ))
+
+        case .recoveryRequired(let reason, let hint, let trashedPath):
+            let originalDisplay = SettingsDiffRedactor.redactPath(plan.identity.canonicalPath)
+            let recoveryDisplay: String
+            if let trashedPath, !trashedPath.isEmpty {
+                recoveryDisplay = SettingsDiffRedactor.redactPath(trashedPath)
+            } else {
+                recoveryDisplay = lang == .zh
+                    ? "系统未返回位置（请检查废纸篓或 staging 目录）"
+                    : "location not returned (check the Trash or staging folder)"
+            }
+            errorMessage = lang == .zh
+                ? "自动恢复未完成，皮肤包保留在可找回位置：\(recoveryDisplay)。原位置：\(originalDisplay)。原因：\(reason)；\(hint)"
+                : "Automatic recovery did not complete. The pack remains at recoverable location: \(recoveryDisplay). Original location: \(originalDisplay). Reason: \(reason); \(hint)"
+            dispatch(.petPackDeleteFinished(
+                stableID: plan.stableID,
+                clearedEntityIds: [],
+                errorMessage: errorMessage
+            ))
+
+        case .recoveryLocationUnconfirmed(let reason):
+            errorMessage = lang == .zh
+                ? "自动恢复未完成，无法确认原件位置。原件可能已被外部移动或替换；已保留现有绑定并重新扫描列表。原因：\(reason)"
+                : "Automatic recovery did not complete and the original pack location is unconfirmed. The original may have been moved or replaced externally; existing bindings were preserved and the list will be rescanned. Reason: \(reason)"
+            dispatch(.petPackDeleteFinished(
+                stableID: plan.stableID,
+                clearedEntityIds: [],
+                errorMessage: errorMessage
+            ))
+
+        case .rejected(let reason):
+            let localizedReason: String
+            switch reason {
+            case "configuration_changed":
+                localizedReason = lang == .zh
+                    ? "配置已变化，请重新审阅后再试。"
+                    : "Config changed. Review it again."
+            case "bindings_changed":
+                localizedReason = lang == .zh
+                    ? "绑定已变化，请重新审阅后再试。"
+                    : "Bindings changed. Review them again."
+            default:
+                localizedReason = reason
+            }
+            errorMessage = lang == .zh
+                ? "没有移走皮肤包：\(localizedReason)"
+                : "Pack was not moved: \(localizedReason)"
+            dispatch(.petPackDeleteFinished(
+                stableID: plan.stableID,
+                clearedEntityIds: [],
+                errorMessage: errorMessage
+            ))
+        }
+
+        invalidateThumbnailCacheIfNeeded()
+        refresh()
+        let requiresRecoveryStageRefresh: Bool = {
+            switch outcome.status {
+            case .recoveryRequired, .recoveryLocationUnconfirmed: return true
+            default: return false
+            }
+        }()
+        if nextDiscovery != nil || outcome.deleteResult != nil || requiresRecoveryStageRefresh {
+            dependencies.onPetDiscoveryDidChange?()
+        }
+    }
+
+    private func exactUserPack(for row: ManagedPetPackRow) -> LoadedPetPack? {
+        let targetPath = Self.canonicalPath(row.managedIdentity?.canonicalPath ?? row.bundlePath)
+        guard !targetPath.isEmpty else { return nil }
+        return dependencies.petResolver.discovery.userPacks.first { pack in
+            guard pack.id == row.id,
+                  pack.selectionId == row.selectionId,
+                  let packPath = PetPackBindingResolver.userCanonicalPath(for: pack) else {
+                return false
+            }
+            return packPath == targetPath
+        }
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        return PetAssetLoader.canonicalFilesystemPath(path) ?? ""
+    }
+
+    private func buildManagedPetPacks(
+        orcaRoster: [OrcaBotRosterItem],
+        bindingResolutions: [PetPackBindingResolution]
+    ) -> [ManagedPetPackRow] {
+        _ = orcaRoster // Full roster is already represented by resolved botPets (including offline bots).
+        let managedRoot = dependencies.managedPetsDirectory
+        let resolver = dependencies.petResolver
+        let discoveryVersion = resolver.discoveryVersion
+        if packDisplayCacheDiscoveryVersion != discoveryVersion {
+            packDisplayCache.removeAll(keepingCapacity: true)
+            packDisplayCacheDiscoveryVersion = discoveryVersion
+        }
+
+        var bindingsByPath: [String: [ManagedPetPackBinding]] = [:]
+        var ambiguousPaths = Set<String>()
+        for resolution in bindingResolutions {
+            if resolution.isAmbiguous {
+                if let path = resolution.resolvedCanonicalPath {
+                    ambiguousPaths.insert(path)
+                }
+                for path in resolution.candidateUserCanonicalPaths {
+                    ambiguousPaths.insert(path)
+                }
+                continue
+            }
+            guard let path = resolution.resolvedCanonicalPath else { continue }
+            bindingsByPath[path, default: []].append(resolution.binding())
+        }
+
+        var seen = Set<String>()
+        var rows: [ManagedPetPackRow] = []
+        rows.reserveCapacity(resolver.discovery.userPacks.count)
+
+        for pack in resolver.discovery.userPacks {
+            // Cache/dedup keys are exact-case. Only the canonical on-disk path may collapse two
+            // spellings of the same directory (case-insensitive filesystems); distinct case-sensitive
+            // directories must remain two separate rows with distinct identities.
+            let cacheKey = "\(pack.bundlePath)\u{1F}\(pack.selectionId)\u{1F}\(pack.id)"
+            let display: PackDisplaySnapshot
+            if let cached = packDisplayCache[cacheKey] {
+                display = cached
+            } else {
+                let canonicalPath = PetPackBindingResolver.userCanonicalPath(for: pack) ?? pack.bundlePath
+                let origin = pack.originKind(managedPetsDir: managedRoot)
+                var identity: ManagedPetPackIdentity?
+                if origin == .managedUserImported {
+                    identity = try? PetAssetLoader.makeManagedPetPackIdentity(
+                        pack: pack,
+                        managedRootURL: managedRoot
+                    )
+                }
+                let snapshot = PackDisplaySnapshot(
+                    id: pack.id,
+                    selectionId: pack.selectionId,
+                    displayName: pack.manifest.displayName,
+                    directoryName: pack.directoryName,
+                    bundlePath: pack.bundlePath,
+                    canonicalPath: canonicalPath,
+                    bundlePathDisplay: SettingsDiffRedactor.redactPath(pack.bundlePath),
+                    originKind: origin,
+                    isDeletable: origin.isDeletable,
+                    stableID: identity?.stableID
+                        ?? "\(origin.rawValue)|\(pack.directoryName)|\(canonicalPath)",
+                    managedIdentity: identity
+                )
+                packDisplayCache[cacheKey] = snapshot
+                display = snapshot
+            }
+
+            let dedupKey = "\(display.canonicalPath)\u{1F}\(display.selectionId)\u{1F}\(display.id)"
+            guard seen.insert(dedupKey).inserted else { continue }
+
+            let targetBindings = (bindingsByPath[display.canonicalPath] ?? []).sorted {
+                if $0.displayName != $1.displayName {
+                    return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+                }
+                return $0.rawKey < $1.rawKey
+            }
+            let boundNames = targetBindings.map { $0.displayName }
+            let hasAmbiguous = ambiguousPaths.contains(display.canonicalPath)
+
+            rows.append(
+                ManagedPetPackRow(
+                    id: display.id,
+                    selectionId: display.selectionId,
+                    displayName: display.displayName,
+                    directoryName: display.directoryName,
+                    bundlePathDisplay: display.bundlePathDisplay,
+                    originKind: display.originKind,
+                    isDeletable: display.isDeletable,
+                    boundBotNames: boundNames,
+                    stableID: display.stableID,
+                    managedIdentity: display.managedIdentity,
+                    bindings: targetBindings,
+                    hasAmbiguousBindings: hasAmbiguous,
+                    bundlePath: display.bundlePath
+                )
+            )
+        }
+
+        return rows.sorted { lhs, rhs in
+            if lhs.isDeletable != rhs.isDeletable {
+                return lhs.isDeletable && !rhs.isDeletable
+            }
+            let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.directoryName.localizedCaseInsensitiveCompare(rhs.directoryName) == .orderedAscending
+        }
     }
 
     // MARK: - Action Dispatch
@@ -439,6 +1475,37 @@ public final class SettingsModel: ObservableObject {
             } else {
                 dispatch(.resetAllStateFinished(errorMessage: nil))
                 refresh()
+            }
+
+        case .previewSkin(let target, let packId):
+            dependencies.onPreviewSkin?(target, packId)
+
+        case .cancelSkinPreview(let target, let restorePackId):
+            dependencies.onCancelSkinPreview?(target, restorePackId)
+
+        case .commitSkin(let target, let packId):
+            switch target {
+            case .orcaBot(let botId):
+                if setOrcaBotSkin(for: botId, to: packId) {
+                    dispatch(.skinSaveSucceeded(target: target, packId: packId))
+                } else {
+                    let msg = state.actionErrorMessage
+                        ?? (state.language == .zh ? "保存形象失败。" : "Failed to save skin.")
+                    dispatch(.skinSaveFailed(message: msg))
+                }
+            case .harness(let harness):
+                dependencies.onIntentObserver?(.selectSkin(harness: harness, packId: packId))
+                let ok = writeConfigUpdate { cfg in
+                    cfg = cfg.settingHarnessPet(for: harness, to: packId)
+                }
+                if ok {
+                    dispatch(.skinSaveSucceeded(target: target, packId: packId))
+                    pushSync(configLoad: nil, rescanStatuses: false)
+                } else {
+                    let msg = state.actionErrorMessage
+                        ?? (state.language == .zh ? "保存形象失败。" : "Failed to save skin.")
+                    dispatch(.skinSaveFailed(message: msg))
+                }
             }
         }
     }
@@ -669,12 +1736,17 @@ public final class SettingsModel: ObservableObject {
                 config: latestConfig,
                 orcaBotRegistry: dependencies.botRegistry
             )
-            let autoConfig = latestConfig.settingHarnessPet(for: harness, to: nil)
-            let autoResolved = dependencies.petResolver.resolveHarness(
-                for: harness,
-                config: autoConfig,
-                orcaBotRegistry: dependencies.botRegistry
-            )
+            let autoResolved: HarnessPetResolution
+            if latestConfig.selectedHarnessPet(for: harness) == nil {
+                autoResolved = resolved
+            } else {
+                let autoConfig = latestConfig.settingHarnessPet(for: harness, to: nil)
+                autoResolved = dependencies.petResolver.resolveHarness(
+                    for: harness,
+                    config: autoConfig,
+                    orcaBotRegistry: dependencies.botRegistry
+                )
+            }
             skinInfo[harness] = SettingsHarnessSkinInfo(
                 assignedPackId: resolved.assignedPetPackId,
                 assignedSelectionId: resolved.assignedSelectionId,
@@ -685,14 +1757,29 @@ public final class SettingsModel: ObservableObject {
             )
         }
 
-        let proxyBots = dependencies.botRegistry.orcaNamedBotProfiles(config: latestConfig).map {
-            ProxyBotOption(id: $0.id, displayName: $0.displayName)
+        let orcaRoster = buildOrcaBotRoster()
+        let bindingResolutions = PetPackBindingResolver.resolve(
+            resolver: dependencies.petResolver,
+            config: latestConfig,
+            botRegistry: dependencies.botRegistry
+        )
+        let managedPacks = buildManagedPetPacks(
+            orcaRoster: orcaRoster,
+            bindingResolutions: bindingResolutions
+        )
+        let proxyBots = orcaRoster.map {
+            ProxyBotOption(id: $0.entityId, displayName: $0.displayName)
         }
         let trusted = dependencies.trustStore.isTrusted(
             command: latestConfig.ttsSpeakCommand,
             configRevision: latestConfigRevision
         )
         let configErr = configLoad?.error.map { "\($0)" }
+
+        let orcaAppInstalled = dependencies.orcaAppInstalledProvider?()
+            ?? dependencies.appIconProvider.resolveDescriptor(for: .orca).isNativeApp
+
+        hasPendingSnapshotSync = false
 
         let effects = SettingsReducer.reduce(
             state: &state,
@@ -706,7 +1793,10 @@ public final class SettingsModel: ObservableObject {
                 proxyBots: proxyBots,
                 ttsCommandTrusted: trusted,
                 launchAtLoginState: dependencies.launchAtLogin.currentState,
-                nowMs: dependencies.nowMs()
+                nowMs: dependencies.nowMs(),
+                orcaAppInstalled: orcaAppInstalled,
+                orcaBotRoster: orcaRoster,
+                managedPetPacks: managedPacks
             )
         )
         for effect in effects {
@@ -722,9 +1812,15 @@ public final class SettingsModel: ObservableObject {
     }
 
     private func invalidateThumbnailCacheIfNeeded() {
-        let ids = dependencies.petResolver.discoveredPackIds.sorted().joined(separator: "|")
-        if ids != lastPackSignature {
-            lastPackSignature = ids
+        let version = dependencies.petResolver.discoveryVersion
+        guard version != lastPackSignatureDiscoveryVersion else { return }
+        lastPackSignatureDiscoveryVersion = version
+        let packs = dependencies.petResolver.discovery.packs
+        let signature = packs.map {
+            "\($0.source)|\($0.id)|\($0.selectionId)|\($0.bundlePath)"
+        }.sorted().joined(separator: "|")
+        if signature != lastPackSignature {
+            lastPackSignature = signature
             thumbnailCache.removeAll()
             thumbnailOrder.removeAll()
         }

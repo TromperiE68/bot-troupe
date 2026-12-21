@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Standalone installer for AI Pet Stage (OrcaPetStage.app).
+# Standalone installer for Stage (OrcaPetStage.app).
 # - Works with zero Orca dependency (Orca plugin is explicit opt-in via --with-orca-plugin,
 #   and permission fingerprints are NEVER auto-approved).
 # - Installs co-located stable helpers into ~/.local/share/orca-pet-stage/bin/{notify-stage.sh,StageHelper}
@@ -13,11 +13,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DISPLAY_NAME="AI Pet Stage"
+DISPLAY_NAME="Stage"
 APP_BUNDLE_NAME="OrcaPetStage.app"
 DEFAULT_BUNDLE_ID="com.local.orca-pet-stage"
-DEFAULT_VERSION="0.5.0"
-DEFAULT_BUILD_NUMBER="5"
+DEFAULT_VERSION="1.0.0"
+DEFAULT_BUILD_NUMBER="6"
 DEFAULT_LIVE_PORT="19882"
 DEFAULT_LIVE_LABEL="com.local.orca-pet-stage"
 
@@ -48,7 +48,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Standalone installer for AI Pet Stage (OrcaPetStage.app). Orca is optional and
+Standalone installer for Stage (OrcaPetStage.app). Orca is optional and
 never required to build, install, or run the desktop stage.
 
 Options:
@@ -64,8 +64,8 @@ Options:
   --log-path <file>            Log file path (default: ~/Library/Logs/orca-pet-stage.log)
   --port <port>                Local HTTP port (default: 19882; must differ in --isolated)
   --bundle-id <id>             CFBundleIdentifier (default: com.local.orca-pet-stage)
-  --version <ver>              CFBundleShortVersionString (default: 0.5.0)
-  --build-number <num>         CFBundleVersion (default: 5)
+  --version <ver>              CFBundleShortVersionString (default: 1.0.0)
+  --build-number <num>         CFBundleVersion (default: 6)
   --prebuilt-dir <dir>         Install prebuilt OrcaPetStage and StageHelper binaries
   --app-bundle <path>          Install from an existing OrcaPetStage.app bundle (no CLT needed)
   --model-pets-dir <dir>       Optional approved assets/model-pets directory
@@ -146,7 +146,7 @@ PREBUILT_DIR="$(normalize_path "${PREBUILT_DIR}")"
 SOURCE_APP_BUNDLE="$(normalize_path "${SOURCE_APP_BUNDLE}")"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  fail "AI Pet Stage requires macOS 13 or newer."
+  fail "Stage requires macOS 13 or newer."
 fi
 
 MACOS_MAJOR="$(sw_vers -productVersion | awk -F. '{print $1}')"
@@ -932,14 +932,15 @@ if [[ "${NO_LAUNCH}" != "1" ]]; then
     done
     if [[ -z "${HEALTH_JSON}" ]]; then
       tail -n 30 "${LOG_PATH}" 2>/dev/null || true
-      fail "AI Pet Stage did not respond on http://127.0.0.1:${STAGE_PORT}/health"
+      fail "Stage did not respond on http://127.0.0.1:${STAGE_PORT}/health"
     fi
     if command -v python3 >/dev/null 2>&1; then
       python3 -c '
 import json, sys
 data = json.loads(sys.argv[1])
 assert data.get("ok") is True and data.get("status") == "ok", f"bad health: {data}"
-print(f"   Health OK: v{data.get(\"version\", \"?\")}")
+ver = data.get("version", "?")
+print(f"   Health OK: v{ver}")
 ' "${HEALTH_JSON}"
     fi
   fi

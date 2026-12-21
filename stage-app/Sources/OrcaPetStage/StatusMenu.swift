@@ -132,7 +132,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         self.statusItemHostFactory = statusItemHostFactory
         self.isDarkModeProvider = isDarkModeProvider
         self.assertMainThread = assertMainThread
-        self.rootMenu = NSMenu(title: "AI Pet Stage")
+        self.rootMenu = NSMenu(title: "Stage")
         super.init()
         self.rootMenu.autoenablesItems = false
         self.rootMenu.delegate = self

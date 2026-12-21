@@ -26,6 +26,7 @@ final class PixelBubbleRenderer {
         let isDark: Bool
         let isAsking: Bool
         let isInteraction: Bool
+        let bubbleStyle: BubbleStyle
     }
 
     struct SingleBubbleLayout {
@@ -44,6 +45,7 @@ final class PixelBubbleRenderer {
         let popInProgress: CGFloat // 0...1
         let isAsking: Bool
         let isInteraction: Bool
+        let bubbleStyle: BubbleStyle
 
         init(
             bubbleRect: CGRect,
@@ -60,7 +62,8 @@ final class PixelBubbleRenderer {
             isDark: Bool,
             popInProgress: CGFloat,
             isAsking: Bool = false,
-            isInteraction: Bool = false
+            isInteraction: Bool = false,
+            bubbleStyle: BubbleStyle = .orange
         ) {
             self.bubbleRect = bubbleRect
             self.panelSize = panelSize
@@ -85,6 +88,9 @@ final class PixelBubbleRenderer {
             self.popInProgress = popInProgress
             self.isAsking = isAsking
             self.isInteraction = isInteraction
+            // Unified warm-orange pixel bubble style across all Stage Bots and tools.
+            self.bubbleStyle = .orange
+            _ = bubbleStyle
         }
     }
 
@@ -101,34 +107,7 @@ final class PixelBubbleRenderer {
         let failedTag: NSColor
         let accentStripe: NSColor?
 
-        static let light = BubblePalette(
-            ink: NSColor(srgbRed: 0x26 / 255.0, green: 0x21 / 255.0, blue: 0x35 / 255.0, alpha: 1.0),
-            bg: NSColor(srgbRed: 0xFF / 255.0, green: 0xFD / 255.0, blue: 0xF4 / 255.0, alpha: 0.96),
-            innerShadow: NSColor(srgbRed: 0xEE / 255.0, green: 0xE5 / 255.0, blue: 0xD1 / 255.0, alpha: 0.94),
-            innerHighlight: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92),
-            dropShadow: NSColor(srgbRed: 0x1A / 255.0, green: 0x14 / 255.0, blue: 0x28 / 255.0, alpha: 0.22),
-            headerText: NSColor(srgbRed: 0x26 / 255.0, green: 0x21 / 255.0, blue: 0x35 / 255.0, alpha: 1.0),
-            bodyText: NSColor(srgbRed: 0x22 / 255.0, green: 0x1D / 255.0, blue: 0x30 / 255.0, alpha: 1.0),
-            mutedTag: NSColor(srgbRed: 0x6D / 255.0, green: 0x64 / 255.0, blue: 0x7E / 255.0, alpha: 1.0),
-            waitingTag: NSColor(srgbRed: 0.68, green: 0.44, blue: 0.12, alpha: 1.0),
-            failedTag: NSColor(srgbRed: 0.74, green: 0.22, blue: 0.26, alpha: 1.0),
-            accentStripe: nil
-        )
-
-        static let dark = BubblePalette(
-            ink: NSColor(srgbRed: 0x52 / 255.0, green: 0x4A / 255.0, blue: 0x6B / 255.0, alpha: 0.96),
-            bg: NSColor(srgbRed: 0x2B / 255.0, green: 0x27 / 255.0, blue: 0x38 / 255.0, alpha: 0.92),
-            innerShadow: NSColor(srgbRed: 0x1F / 255.0, green: 0x1C / 255.0, blue: 0x2A / 255.0, alpha: 0.92),
-            innerHighlight: NSColor(srgbRed: 0x3E / 255.0, green: 0x38 / 255.0, blue: 0x52 / 255.0, alpha: 0.90),
-            dropShadow: NSColor(srgbRed: 0x0A / 255.0, green: 0x08 / 255.0, blue: 0x12 / 255.0, alpha: 0.38),
-            headerText: NSColor(srgbRed: 0xF2 / 255.0, green: 0xEC / 255.0, blue: 0xDF / 255.0, alpha: 1.0),
-            bodyText: NSColor(srgbRed: 0xEA / 255.0, green: 0xE4 / 255.0, blue: 0xD7 / 255.0, alpha: 1.0),
-            mutedTag: NSColor(srgbRed: 0xB3 / 255.0, green: 0xAB / 255.0, blue: 0xC2 / 255.0, alpha: 1.0),
-            waitingTag: NSColor(srgbRed: 0xEB / 255.0, green: 0xBA / 255.0, blue: 0x66 / 255.0, alpha: 1.0),
-            failedTag: NSColor(srgbRed: 0xF0 / 255.0, green: 0x7A / 255.0, blue: 0x82 / 255.0, alpha: 1.0),
-            accentStripe: nil
-        )
-
+        // Unified warm-orange pixel bubble palette used across all Stage Bots and tools.
         static let askingLight = BubblePalette(
             ink: NSColor(srgbRed: 0xC4 / 255.0, green: 0x73 / 255.0, blue: 0x0A / 255.0, alpha: 1.0),
             bg: NSColor(srgbRed: 0xFF / 255.0, green: 0xF8 / 255.0, blue: 0xE6 / 255.0, alpha: 0.98),
@@ -157,32 +136,33 @@ final class PixelBubbleRenderer {
             accentStripe: NSColor(srgbRed: 0xF5 / 255.0, green: 0xB0 / 255.0, blue: 0x41 / 255.0, alpha: 1.0)
         )
 
-        static let interactionLight = BubblePalette(
-            ink: NSColor(srgbRed: 0x4F / 255.0, green: 0x7B / 255.0, blue: 0x8F / 255.0, alpha: 1.0),
-            bg: NSColor(srgbRed: 0xF4 / 255.0, green: 0xF9 / 255.0, blue: 0xFB / 255.0, alpha: 0.96),
-            innerShadow: NSColor(srgbRed: 0xDC / 255.0, green: 0xE8 / 255.0, blue: 0xEE / 255.0, alpha: 0.92),
-            innerHighlight: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92),
-            dropShadow: NSColor(srgbRed: 0x16 / 255.0, green: 0x26 / 255.0, blue: 0x30 / 255.0, alpha: 0.18),
-            headerText: NSColor(srgbRed: 0x26 / 255.0, green: 0x42 / 255.0, blue: 0x50 / 255.0, alpha: 1.0),
-            bodyText: NSColor(srgbRed: 0x23 / 255.0, green: 0x33 / 255.0, blue: 0x3D / 255.0, alpha: 1.0),
-            mutedTag: NSColor(srgbRed: 0x3E / 255.0, green: 0x6E / 255.0, blue: 0x82 / 255.0, alpha: 1.0),
-            waitingTag: NSColor(srgbRed: 0.68, green: 0.44, blue: 0.12, alpha: 1.0),
-            failedTag: NSColor(srgbRed: 0.74, green: 0.22, blue: 0.26, alpha: 1.0),
-            accentStripe: nil
+        // Error bubbles preserve the warm amber family while clearly signaling failures with a red frame and `×` badge.
+        static let orangeFailedLight = BubblePalette(
+            ink: askingLight.failedTag,
+            bg: askingLight.bg,
+            innerShadow: askingLight.innerShadow,
+            innerHighlight: askingLight.innerHighlight,
+            dropShadow: askingLight.dropShadow,
+            headerText: askingLight.headerText,
+            bodyText: askingLight.bodyText,
+            mutedTag: askingLight.mutedTag,
+            waitingTag: askingLight.waitingTag,
+            failedTag: askingLight.failedTag,
+            accentStripe: askingLight.failedTag
         )
 
-        static let interactionDark = BubblePalette(
-            ink: NSColor(srgbRed: 0x5B / 255.0, green: 0x8D / 255.0, blue: 0xA3 / 255.0, alpha: 0.95),
-            bg: NSColor(srgbRed: 0x23 / 255.0, green: 0x2E / 255.0, blue: 0x36 / 255.0, alpha: 0.93),
-            innerShadow: NSColor(srgbRed: 0x19 / 255.0, green: 0x22 / 255.0, blue: 0x29 / 255.0, alpha: 0.92),
-            innerHighlight: NSColor(srgbRed: 0x36 / 255.0, green: 0x49 / 255.0, blue: 0x57 / 255.0, alpha: 0.90),
-            dropShadow: NSColor(srgbRed: 0x07 / 255.0, green: 0x0C / 255.0, blue: 0x10 / 255.0, alpha: 0.34),
-            headerText: NSColor(srgbRed: 0xE2 / 255.0, green: 0xF0 / 255.0, blue: 0xF5 / 255.0, alpha: 1.0),
-            bodyText: NSColor(srgbRed: 0xD6 / 255.0, green: 0xE5 / 255.0, blue: 0xEC / 255.0, alpha: 1.0),
-            mutedTag: NSColor(srgbRed: 0x88 / 255.0, green: 0xBD / 255.0, blue: 0xD1 / 255.0, alpha: 1.0),
-            waitingTag: NSColor(srgbRed: 0xEB / 255.0, green: 0xBA / 255.0, blue: 0x66 / 255.0, alpha: 1.0),
-            failedTag: NSColor(srgbRed: 0xF0 / 255.0, green: 0x7A / 255.0, blue: 0x82 / 255.0, alpha: 1.0),
-            accentStripe: nil
+        static let orangeFailedDark = BubblePalette(
+            ink: askingDark.failedTag,
+            bg: askingDark.bg,
+            innerShadow: askingDark.innerShadow,
+            innerHighlight: askingDark.innerHighlight,
+            dropShadow: askingDark.dropShadow,
+            headerText: askingDark.headerText,
+            bodyText: askingDark.bodyText,
+            mutedTag: askingDark.mutedTag,
+            waitingTag: askingDark.waitingTag,
+            failedTag: askingDark.failedTag,
+            accentStripe: askingDark.failedTag
         )
     }
 
@@ -224,7 +204,8 @@ final class PixelBubbleRenderer {
         isDark: Bool,
         isAsking: Bool = false,
         isInteraction: Bool = false,
-        cwdBasename: String? = nil
+        cwdBasename: String? = nil,
+        bubbleStyle: BubbleStyle = .orange
     ) -> CachedMetrics? {
         guard let bubble = bot.bubble, bubble.alpha > 0.01, !bubble.text.isEmpty else {
             return nil
@@ -251,8 +232,10 @@ final class PixelBubbleRenderer {
             language: language,
             isDark: isDark,
             isAsking: flags.asking,
-            isInteraction: flags.interaction
+            isInteraction: flags.interaction,
+            bubbleStyle: .orange
         )
+        _ = bubbleStyle
         if let cached = metricsCache[key] {
             return cached
         }
@@ -272,8 +255,9 @@ final class PixelBubbleRenderer {
             }
         }()
 
-        let extraLeftPad: CGFloat = flags.asking ? 4.0 : 0.0
-        let iconLeadWidth: CGFloat = flags.asking ? 18.0 : (flags.interaction ? 18.0 : 14.0)
+        let isFailed = (bubble.kind == .failed)
+        let extraLeftPad: CGFloat = 4.0
+        let iconLeadWidth: CGFloat = (flags.asking || flags.interaction || isFailed) ? 18.0 : 14.0
         let maxTextWidth = maxBubbleWidth - horizontalPadding * 2 - px * 2 - extraLeftPad
         let lines = wrapText(safeText, maxWidth: maxTextWidth)
         let bodyLineHeight: CGFloat = 16.5
@@ -323,7 +307,8 @@ final class PixelBubbleRenderer {
         popInProgress: CGFloat = 1.0,
         isAsking: Bool = false,
         isInteraction: Bool = false,
-        cwdBasename: String? = nil
+        cwdBasename: String? = nil,
+        bubbleStyle: BubbleStyle = .orange
     ) -> SingleBubbleLayout? {
         guard let bubble = bot.bubble, bubble.alpha > 0.01, !bubble.text.isEmpty,
               let metrics = measureMetrics(
@@ -332,7 +317,8 @@ final class PixelBubbleRenderer {
                 isDark: isDark,
                 isAsking: isAsking,
                 isInteraction: isInteraction,
-                cwdBasename: cwdBasename
+                cwdBasename: cwdBasename,
+                bubbleStyle: bubbleStyle
               ) else {
             return nil
         }
@@ -352,6 +338,7 @@ final class PixelBubbleRenderer {
         let idealTailX = rect.midX + tailTipOffsetFromCenter
         let tailTipX = snapToGrid(min(max(idealTailX, tailMinX), max(tailMinX, tailMaxX)))
 
+        _ = bubbleStyle
         return SingleBubbleLayout(
             bubbleRect: rect,
             panelSize: metrics.panelSize,
@@ -367,19 +354,18 @@ final class PixelBubbleRenderer {
             isDark: isDark,
             popInProgress: min(max(popInProgress, 0.0), 1.0),
             isAsking: flags.asking,
-            isInteraction: flags.interaction
+            isInteraction: flags.interaction,
+            bubbleStyle: .orange
         )
     }
 
     func draw(_ layout: SingleBubbleLayout, in ctx: CGContext) {
+        let isFailed = (layout.bubbleKind == .failed)
         let pal: BubblePalette = {
-            if layout.isAsking {
-                return layout.isDark ? .askingDark : .askingLight
+            if isFailed {
+                return layout.isDark ? .orangeFailedDark : .orangeFailedLight
             }
-            if layout.isInteraction {
-                return layout.isDark ? .interactionDark : .interactionLight
-            }
-            return layout.isDark ? .dark : .light
+            return layout.isDark ? .askingDark : .askingLight
         }()
 
         ctx.saveGState()
@@ -434,12 +420,36 @@ final class PixelBubbleRenderer {
             blue: layout.accentColor.b,
             alpha: 1.0
         )
-        let extraLeftPad: CGFloat = layout.isAsking ? 4.0 : 0.0
+        let extraLeftPad: CGFloat = (pal.accentStripe != nil) ? 4.0 : 0.0
         let contentStartX = r.minX + horizontalPadding + p + extraLeftPad
         let headerBaselineY = r.maxY - topPadding - p - 13.0
         let nameX: CGFloat
 
-        if layout.isAsking {
+        if isFailed {
+            // Crisp 10x10 error pixel `×` badge distinguishing failures inside the unified warm-orange dialog style.
+            let badgeRect = CGRect(
+                x: snapToGrid(contentStartX),
+                y: snapToGrid(headerBaselineY + 1.0),
+                width: p * 5,
+                height: p * 5
+            )
+            let badgeFill = pal.failedTag.cgColor
+            let markColor = layout.isDark
+                ? CGColor(srgbRed: 0x2B / 255.0, green: 0x1B / 255.0, blue: 0x05 / 255.0, alpha: 1.0)
+                : CGColor(srgbRed: 1.0, green: 0.99, blue: 0.94, alpha: 1.0)
+            ctx.setFillColor(pal.ink.cgColor)
+            ctx.fill(badgeRect)
+            ctx.setFillColor(badgeFill)
+            ctx.fill(badgeRect.insetBy(dx: 1.0, dy: 1.0))
+            ctx.setFillColor(markColor)
+            // Pixel `×` glyph (crisp 2px arms)
+            ctx.fill(CGRect(x: badgeRect.minX + 2.0, y: badgeRect.minY + 2.0, width: 2.0, height: 2.0))
+            ctx.fill(CGRect(x: badgeRect.minX + 6.0, y: badgeRect.minY + 2.0, width: 2.0, height: 2.0))
+            ctx.fill(CGRect(x: badgeRect.minX + 4.0, y: badgeRect.minY + 4.0, width: 2.0, height: 2.0))
+            ctx.fill(CGRect(x: badgeRect.minX + 2.0, y: badgeRect.minY + 6.0, width: 2.0, height: 2.0))
+            ctx.fill(CGRect(x: badgeRect.minX + 6.0, y: badgeRect.minY + 6.0, width: 2.0, height: 2.0))
+            nameX = badgeRect.maxX + 6.0
+        } else if layout.isAsking {
             // Crisp 10x10 amber pixel `!` reminder badge
             let badgeRect = CGRect(
                 x: snapToGrid(contentStartX),
@@ -512,8 +522,10 @@ final class PixelBubbleRenderer {
         ]
         let namePoint = NSPoint(x: nameX, y: headerBaselineY)
         let maxHeaderW = max(24.0, r.maxX - horizontalPadding - p - namePoint.x)
-        let headerReserveForSuffix: CGFloat = (layout.sanitizedBasename != nil || layout.statusTag != nil) ? 56.0 : 0.0
-        let effectiveHeaderMaxW = max(24.0, min(maxHeaderW, max(24.0, maxHeaderW - headerReserveForSuffix)))
+        let measuredTagW: CGFloat = layout.statusTag.map { measureWidth("· \($0)", font: tagFont) + 6.0 } ?? 0.0
+        let measuredBaseW: CGFloat = layout.sanitizedBasename.map { measureWidth("· \($0)", font: tagFont) + 4.0 } ?? 0.0
+        let headerReserveForSuffix: CGFloat = min(measuredTagW + measuredBaseW, max(0.0, maxHeaderW - 24.0))
+        let effectiveHeaderMaxW = max(24.0, maxHeaderW - headerReserveForSuffix)
         let headerStr = truncateLine(layout.headerText, font: headerFont, maxWidth: effectiveHeaderMaxW)
         (headerStr as NSString).draw(at: namePoint, withAttributes: nameAttrs)
 

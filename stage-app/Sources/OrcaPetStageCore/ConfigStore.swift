@@ -231,6 +231,29 @@ public enum DisplayMode: String, Codable, Equatable, Sendable, CaseIterable {
     }
 }
 
+/// Global speech bubble visual style.
+/// Unified to `.orange`; `.default` is retained solely for source/config compatibility and always resolves to `.orange`.
+public enum BubbleStyle: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case `default` = "default"
+    case orange = "orange"
+
+    public init(fuzzy raw: String?) {
+        _ = raw
+        self = .orange
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        _ = try? container.decode(String.self)
+        self = .orange
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(BubbleStyle.orange.rawValue)
+    }
+}
+
 public enum AppearanceScope: String, Codable, Equatable, Sendable, CaseIterable {
     case engaged
     case focused
@@ -1004,7 +1027,9 @@ enum SecureConfigFileIO {
                   !name.contains("\\"),
                   !name.contains(".."),
                   !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { continue }
-            guard let botId = BotIdNormalizer.normalize(name), botId == name.lowercased() else { continue }
+            guard let botId = BotIdNormalizer.normalize(name),
+                  botId == name.lowercased(),
+                  !BotIdNormalizer.isGroupBotSlug(botId) else { continue }
 
             let botDirFD = name.withCString { cName in
                 openat(dirFD, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -1284,6 +1309,10 @@ final class DirectoryFileWatcher: @unchecked Sendable {
 
 public struct StageConfig: Codable, Equatable, Sendable {
     public static let currentSchemaVersion: Int = 2
+    public static let maxConcurrentPetsRange: ClosedRange<Int> = 1...20
+    public static let defaultMaxConcurrentPets: Int = 3
+    public static let lingerSecondsRange: ClosedRange<Double> = 0.0...300.0
+    public static let defaultLingerSeconds: Double = SessionAggregationPolicy.doneTTLSec
 
     public var schemaVersion: Int
     /// Simplified v0.5.0 display mode (`follow` or `desktop`).
@@ -1305,6 +1334,14 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var dutyBot: String?
     public var spriteScale: Double
     public var bubbleDurationSec: Double
+    /// Unified global speech bubble style (always `.orange`; legacy `"default"`/missing/unknown values resolve to `.orange`).
+    public var bubbleStyle: BubbleStyle {
+        didSet {
+            if bubbleStyle != .orange {
+                bubbleStyle = .orange
+            }
+        }
+    }
     /// Explicit language override (`"en"` or `"zh"`). When `nil`, resolves automatically from system locale.
     public var languageOverride: StageLanguage?
     public var petsDirs: [String]
@@ -1327,8 +1364,16 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var appearanceScope: AppearanceScope
     /// Rolling engagement window (seconds) for `engaged` scope (default 600s = 10 min).
     public var engagedWindowSec: Double
-    /// Maximum number of concurrent non-resident pets on stage (default 3).
+    /// Maximum number of concurrent visible non-resident pets on stage (default 3, range 1...20).
     public var maxConcurrentPets: Int
+    /// Global stage appearance mode while working (`false` = existing on-demand/follow behavior, `true` = keep visible while working).
+    public var keepVisibleWhileWorking: Bool
+    /// Global linger duration in seconds after a task finishes (`0.0` = immediate exit, default `6.0` matching `SessionAggregationPolicy.doneTTLSec`, range `0.0...300.0`).
+    public var lingerSeconds: Double
+    /// Optional per-bot overrides for `keepVisibleWhileWorking`, keyed by canonical ID (`orca:<slug>` or canonical harness ID). Missing key inherits global.
+    public var botKeepVisibleWhileWorking: [String: Bool]
+    /// Optional per-bot overrides for `lingerSeconds`, keyed by canonical ID (`orca:<slug>` or canonical harness ID). Missing key inherits global.
+    public var botLingerSeconds: [String: Double]
     /// Smart edge docking mode (`auto`, `bottom-left`, `bottom-right`, `above-composer`).
     public var dockEdge: DockEdge
     /// Default bottom safety margin (pt) above Orca's bottom edge when using `above-composer` / narrow windows.
@@ -1375,6 +1420,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         "dutyBot", "duty_bot",
         "spriteScale", "sprite_scale",
         "bubbleDurationSec", "bubble_duration_sec",
+        "bubbleStyle", "bubble_style",
         "language",
         "languageOverride", "language_override",
         "petsDirs", "pets_dirs",
@@ -1395,6 +1441,11 @@ public struct StageConfig: Codable, Equatable, Sendable {
         "appearanceScope", "appearance_scope",
         "engagedWindowSec", "engaged_window_sec",
         "maxConcurrentPets", "max_concurrent_pets",
+        "maxVisiblePets", "max_visible_pets",
+        "keepVisibleWhileWorking", "keep_visible_while_working",
+        "lingerSeconds", "linger_seconds",
+        "botKeepVisibleWhileWorking", "bot_keep_visible_while_working",
+        "botLingerSeconds", "bot_linger_seconds",
         "dockEdge", "dock_edge",
         "bottomSafeInset", "bottom_safe_inset",
         "roamRadiusPt", "roam_radius_pt",
@@ -1422,6 +1473,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         case dutyBot
         case spriteScale
         case bubbleDurationSec
+        case bubbleStyle
         case language
         case languageOverride
         case petsDirs
@@ -1442,6 +1494,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         case appearanceScope
         case engagedWindowSec
         case maxConcurrentPets
+        case keepVisibleWhileWorking
+        case lingerSeconds
+        case botKeepVisibleWhileWorking
+        case botLingerSeconds
         case dockEdge
         case bottomSafeInset
         case roamRadiusPt
@@ -1461,6 +1517,12 @@ public struct StageConfig: Codable, Equatable, Sendable {
         languageOverride ?? StageLanguage.systemPreferred()
     }
 
+    /// Convenience alias reusing `maxConcurrentPets` as single source of truth.
+    public var maxVisiblePets: Int {
+        get { maxConcurrentPets }
+        set { maxConcurrentPets = Self.clampMaxConcurrentPets(newValue) }
+    }
+
     public static let `default` = StageConfig(
         schemaVersion: StageConfig.currentSchemaVersion,
         displayMode: .follow,
@@ -1474,6 +1536,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         dutyBot: nil,
         spriteScale: 1.0,
         bubbleDurationSec: 7.0,
+        bubbleStyle: .orange,
         languageOverride: nil,
         petsDirs: defaultPetsDirs,
         botPets: [:],
@@ -1492,7 +1555,11 @@ public struct StageConfig: Codable, Equatable, Sendable {
         showDiscoveredBots: false,
         appearanceScope: .all,
         engagedWindowSec: 600.0,
-        maxConcurrentPets: 3,
+        maxConcurrentPets: defaultMaxConcurrentPets,
+        keepVisibleWhileWorking: false,
+        lingerSeconds: defaultLingerSeconds,
+        botKeepVisibleWhileWorking: [:],
+        botLingerSeconds: [:],
         dockEdge: .auto,
         bottomSafeInset: 156.0,
         roamRadiusPt: 75.0,
@@ -1521,6 +1588,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         dutyBot: String? = nil,
         spriteScale: Double = 1.0,
         bubbleDurationSec: Double = 7.0,
+        bubbleStyle: BubbleStyle = .orange,
         languageOverride: StageLanguage? = nil,
         language: StageLanguage? = nil,
         petsDirs: [String] = StageConfig.defaultPetsDirs,
@@ -1540,7 +1608,11 @@ public struct StageConfig: Codable, Equatable, Sendable {
         showDiscoveredBots: Bool = false,
         appearanceScope: AppearanceScope = .all,
         engagedWindowSec: Double = 600.0,
-        maxConcurrentPets: Int = 3,
+        maxConcurrentPets: Int = StageConfig.defaultMaxConcurrentPets,
+        keepVisibleWhileWorking: Bool = false,
+        lingerSeconds: Double = StageConfig.defaultLingerSeconds,
+        botKeepVisibleWhileWorking: [String: Bool] = [:],
+        botLingerSeconds: [String: Double] = [:],
         dockEdge: DockEdge = .auto,
         bottomSafeInset: Double = 156.0,
         roamRadiusPt: Double = 75.0,
@@ -1575,6 +1647,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.dutyBot = PersistedEntityKey.normalize(dutyBot)
         self.spriteScale = Self.clampScale(spriteScale)
         self.bubbleDurationSec = Self.clampBubbleDuration(bubbleDurationSec)
+        _ = bubbleStyle
+        self.bubbleStyle = .orange
         self.languageOverride = languageOverride ?? language
         self.petsDirs = petsDirs
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1645,6 +1719,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.appearanceScope = appearanceScope
         self.engagedWindowSec = Self.clampEngagedWindowSec(engagedWindowSec)
         self.maxConcurrentPets = Self.clampMaxConcurrentPets(maxConcurrentPets)
+        self.keepVisibleWhileWorking = keepVisibleWhileWorking
+        self.lingerSeconds = Self.clampLingerSeconds(lingerSeconds)
+        self.botKeepVisibleWhileWorking = Self.normalizeBotKeepVisibleMap(botKeepVisibleWhileWorking)
+        self.botLingerSeconds = Self.normalizeBotLingerMap(botLingerSeconds)
         self.dockEdge = dockEdge
         self.bottomSafeInset = Self.clampBottomSafeInset(bottomSafeInset)
         self.roamRadiusPt = Self.clampRoamRadius(roamRadiusPt)
@@ -1694,6 +1772,85 @@ public struct StageConfig: Codable, Equatable, Sendable {
         let decodedConfirmedHash = try c.decodeIfPresent(String.self, forKey: .ttsCommandConfirmedHash)
         let decodedPending = try c.decodeIfPresent(Bool.self, forKey: .ttsCommandPendingConfirmation) ?? (decodedSchema < 2 && decodedCommand != nil)
 
+        let decodedBubbleStyle: BubbleStyle = .orange
+
+        func decodeJSONValue(keys: [String]) -> JSONValue? {
+            for key in keys {
+                if let codingKey = DynamicCodingKey(stringValue: key),
+                   dynamicContainer.contains(codingKey),
+                   let val = try? dynamicContainer.decode(JSONValue.self, forKey: codingKey) {
+                    return val
+                }
+            }
+            return nil
+        }
+
+        let decodedMaxConcurrentPets: Int = {
+            if let val = decodeJSONValue(keys: ["maxConcurrentPets", "max_concurrent_pets", "maxVisiblePets", "max_visible_pets"]) {
+                switch val {
+                case .int(let i) where i >= Int64(Int.min) && i <= Int64(Int.max):
+                    return Int(i)
+                case .double(let d) where d.isFinite && d >= Double(Int.min) && d <= Double(Int.max):
+                    return Int(d)
+                default:
+                    return d.maxConcurrentPets
+                }
+            }
+            return d.maxConcurrentPets
+        }()
+
+        let decodedKeepVisible: Bool = {
+            if case .bool(let b)? = decodeJSONValue(keys: ["keepVisibleWhileWorking", "keep_visible_while_working"]) {
+                return b
+            }
+            return d.keepVisibleWhileWorking
+        }()
+
+        let decodedLingerSeconds: Double = {
+            if let val = decodeJSONValue(keys: ["lingerSeconds", "linger_seconds"]) {
+                switch val {
+                case .double(let x) where x.isFinite:
+                    return x
+                case .int(let i):
+                    return Double(i)
+                default:
+                    return d.lingerSeconds
+                }
+            }
+            return d.lingerSeconds
+        }()
+
+        let decodedBotKeepVisible: [String: Bool] = {
+            if case .object(let map)? = decodeJSONValue(keys: ["botKeepVisibleWhileWorking", "bot_keep_visible_while_working"]) {
+                var raw: [String: Bool] = [:]
+                for (k, v) in map {
+                    if case .bool(let b) = v {
+                        raw[k] = b
+                    }
+                }
+                return Self.normalizeBotKeepVisibleMap(raw)
+            }
+            return d.botKeepVisibleWhileWorking
+        }()
+
+        let decodedBotLingerSeconds: [String: Double] = {
+            if case .object(let map)? = decodeJSONValue(keys: ["botLingerSeconds", "bot_linger_seconds"]) {
+                var raw: [String: Double] = [:]
+                for (k, v) in map {
+                    switch v {
+                    case .double(let x) where x.isFinite:
+                        raw[k] = x
+                    case .int(let i):
+                        raw[k] = Double(i)
+                    default:
+                        break
+                    }
+                }
+                return Self.normalizeBotLingerMap(raw)
+            }
+            return d.botLingerSeconds
+        }()
+
         self.init(
             schemaVersion: decodedSchema < 2 ? Self.currentSchemaVersion : decodedSchema,
             displayMode: decodedDisplayMode,
@@ -1707,6 +1864,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
             dutyBot: try c.decodeIfPresent(String.self, forKey: .dutyBot),
             spriteScale: try c.decodeIfPresent(Double.self, forKey: .spriteScale) ?? d.spriteScale,
             bubbleDurationSec: try c.decodeIfPresent(Double.self, forKey: .bubbleDurationSec) ?? d.bubbleDurationSec,
+            bubbleStyle: decodedBubbleStyle,
             languageOverride: resolvedLangOverride,
             petsDirs: try c.decodeIfPresent([String].self, forKey: .petsDirs) ?? d.petsDirs,
             botPets: try c.decodeIfPresent([String: String].self, forKey: .botPets) ?? d.botPets,
@@ -1725,7 +1883,11 @@ public struct StageConfig: Codable, Equatable, Sendable {
             showDiscoveredBots: try c.decodeIfPresent(Bool.self, forKey: .showDiscoveredBots) ?? d.showDiscoveredBots,
             appearanceScope: try c.decodeIfPresent(AppearanceScope.self, forKey: .appearanceScope) ?? d.appearanceScope,
             engagedWindowSec: try c.decodeIfPresent(Double.self, forKey: .engagedWindowSec) ?? d.engagedWindowSec,
-            maxConcurrentPets: try c.decodeIfPresent(Int.self, forKey: .maxConcurrentPets) ?? d.maxConcurrentPets,
+            maxConcurrentPets: decodedMaxConcurrentPets,
+            keepVisibleWhileWorking: decodedKeepVisible,
+            lingerSeconds: decodedLingerSeconds,
+            botKeepVisibleWhileWorking: decodedBotKeepVisible,
+            botLingerSeconds: decodedBotLingerSeconds,
             dockEdge: try c.decodeIfPresent(DockEdge.self, forKey: .dockEdge) ?? d.dockEdge,
             bottomSafeInset: try c.decodeIfPresent(Double.self, forKey: .bottomSafeInset) ?? d.bottomSafeInset,
             roamRadiusPt: try c.decodeIfPresent(Double.self, forKey: .roamRadiusPt) ?? d.roamRadiusPt,
@@ -1763,6 +1925,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         try c.encode(dutyBot, forKey: .dutyBot)
         try c.encode(spriteScale, forKey: .spriteScale)
         try c.encode(bubbleDurationSec, forKey: .bubbleDurationSec)
+        try c.encode(bubbleStyle.rawValue, forKey: .bubbleStyle)
         try c.encode(languageOverride?.rawValue ?? "auto", forKey: .language)
         try c.encode(petsDirs, forKey: .petsDirs)
         try c.encode(botPets, forKey: .botPets)
@@ -1784,6 +1947,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         try c.encode(appearanceScope, forKey: .appearanceScope)
         try c.encode(engagedWindowSec, forKey: .engagedWindowSec)
         try c.encode(maxConcurrentPets, forKey: .maxConcurrentPets)
+        try c.encode(keepVisibleWhileWorking, forKey: .keepVisibleWhileWorking)
+        try c.encode(lingerSeconds, forKey: .lingerSeconds)
+        try c.encode(botKeepVisibleWhileWorking, forKey: .botKeepVisibleWhileWorking)
+        try c.encode(botLingerSeconds, forKey: .botLingerSeconds)
         try c.encode(dockEdge, forKey: .dockEdge)
         try c.encode(bottomSafeInset, forKey: .bottomSafeInset)
         try c.encode(roamRadiusPt, forKey: .roamRadiusPt)
@@ -1926,7 +2093,190 @@ public struct StageConfig: Codable, Equatable, Sendable {
     }
 
     public static func clampMaxConcurrentPets(_ value: Int) -> Int {
-        min(max(value, 1), 20)
+        min(max(value, maxConcurrentPetsRange.lowerBound), maxConcurrentPetsRange.upperBound)
+    }
+
+    public static func clampLingerSeconds(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultLingerSeconds }
+        let clamped = min(max(value, lingerSecondsRange.lowerBound), lingerSecondsRange.upperBound)
+        return clamped == 0.0 ? 0.0 : clamped
+    }
+
+    /// Canonicalizes an entity identifier for per-bot behavior overrides.
+    /// - `"orca:<slug>"` (and bare non-harness `"<slug>"`) canonicalize to `"orca:<slug>"`.
+    /// - Harness IDs and legacy aliases (`"codex"`, `"claude"`, `"dsh"`, `"gemini"`, etc.) canonicalize to `harness.rawValue`, strictly isolated from `"orca:<slug>"`.
+    /// - Rejects group workspaces, guide pets, path separators, control characters, and malformed colons.
+    public static func canonicalBehaviorBotKey(for rawId: String?) -> String? {
+        guard let rawId else { return nil }
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        if trimmed.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix) {
+            guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: trimmed),
+                  BotRegistry.isPersistable(botId: slug),
+                  !BotIdNormalizer.isGroupBotSlug(slug) else {
+                return nil
+            }
+            return "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        }
+        guard !trimmed.contains(":") else { return nil }
+        if let harness = HarnessIdNormalizer.normalize(trimmed) {
+            return harness.rawValue
+        }
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: trimmed),
+              BotRegistry.isPersistable(botId: slug),
+              !BotIdNormalizer.isGroupBotSlug(slug) else {
+            return nil
+        }
+        return "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+    }
+
+    public static func normalizeBotKeepVisibleMap(_ raw: [String: Bool]) -> [String: Bool] {
+        var result: [String: Bool] = [:]
+        // Pass 1: legacy / alias keys (lower precedence).
+        for (rawKey, val) in raw.sorted(by: { $0.key < $1.key }) {
+            guard let canonical = canonicalBehaviorBotKey(for: rawKey) else { continue }
+            if rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != canonical {
+                result[canonical] = val
+            }
+        }
+        // Pass 2: canonical keys always win deterministically.
+        for (rawKey, val) in raw.sorted(by: { $0.key < $1.key }) {
+            guard let canonical = canonicalBehaviorBotKey(for: rawKey) else { continue }
+            if rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == canonical {
+                result[canonical] = val
+            }
+        }
+        return result
+    }
+
+    public static func normalizeBotLingerMap(_ raw: [String: Double]) -> [String: Double] {
+        var result: [String: Double] = [:]
+        // Pass 1: legacy / alias keys (lower precedence).
+        for (rawKey, val) in raw.sorted(by: { $0.key < $1.key }) {
+            guard val.isFinite, let canonical = canonicalBehaviorBotKey(for: rawKey) else { continue }
+            if rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != canonical {
+                result[canonical] = clampLingerSeconds(val)
+            }
+        }
+        // Pass 2: canonical keys always win deterministically.
+        for (rawKey, val) in raw.sorted(by: { $0.key < $1.key }) {
+            guard val.isFinite, let canonical = canonicalBehaviorBotKey(for: rawKey) else { continue }
+            if rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == canonical {
+                result[canonical] = clampLingerSeconds(val)
+            }
+        }
+        return result
+    }
+
+    private static func behaviorLookupKeys(for canonicalKey: String) -> [String] {
+        if let slug = HarnessIdNormalizer.orcaNamedBotSlug(from: canonicalKey) {
+            if !HarnessIdNormalizer.isHarnessOrAlias(slug) {
+                return [canonicalKey, slug]
+            }
+            return [canonicalKey]
+        }
+        if let harness = HarnessIdNormalizer.normalize(canonicalKey) {
+            return HarnessIdNormalizer.aliases(for: harness)
+        }
+        return [canonicalKey]
+    }
+
+    /// Reads the optional per-bot `keepVisibleWhileWorking` override (`nil` = inherit global).
+    public func botKeepVisibleWhileWorkingOverride(for rawBotId: String) -> Bool? {
+        guard let canonical = Self.canonicalBehaviorBotKey(for: rawBotId) else { return nil }
+        for key in Self.behaviorLookupKeys(for: canonical) {
+            if let value = botKeepVisibleWhileWorking[key] {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// Resolves effective `keepVisibleWhileWorking` for a bot (override if set, otherwise global default).
+    public func effectiveKeepVisibleWhileWorking(for rawBotId: String) -> Bool {
+        botKeepVisibleWhileWorkingOverride(for: rawBotId) ?? keepVisibleWhileWorking
+    }
+
+    /// Returns a copy with one bot's `keepVisibleWhileWorking` override updated (`nil` restores inheritance).
+    /// Invalid, group, or guide IDs return `self` unchanged.
+    public func settingBotKeepVisibleWhileWorking(_ value: Bool?, for rawBotId: String) -> StageConfig {
+        guard let canonical = Self.canonicalBehaviorBotKey(for: rawBotId) else { return self }
+        var next = self
+        for key in Self.behaviorLookupKeys(for: canonical) {
+            next.botKeepVisibleWhileWorking.removeValue(forKey: key)
+        }
+        if let value {
+            next.botKeepVisibleWhileWorking[canonical] = value
+        }
+        return next
+    }
+
+    /// Reads the optional per-bot `lingerSeconds` override (`nil` = inherit global).
+    public func botLingerSecondsOverride(for rawBotId: String) -> Double? {
+        guard let canonical = Self.canonicalBehaviorBotKey(for: rawBotId) else { return nil }
+        for key in Self.behaviorLookupKeys(for: canonical) {
+            if let value = botLingerSeconds[key], value.isFinite {
+                return Self.clampLingerSeconds(value)
+            }
+        }
+        return nil
+    }
+
+    /// Resolves effective `lingerSeconds` for a bot (override if set, otherwise global default).
+    public func effectiveLingerSeconds(for rawBotId: String) -> Double {
+        botLingerSecondsOverride(for: rawBotId) ?? Self.clampLingerSeconds(lingerSeconds)
+    }
+
+    /// Returns a copy with one bot's `lingerSeconds` override updated (`nil` restores inheritance; finite values clamp to `0.0...300.0`).
+    /// Invalid, group, guide IDs, or non-finite values return `self` unchanged.
+    public func settingBotLingerSeconds(_ value: Double?, for rawBotId: String) -> StageConfig {
+        guard let canonical = Self.canonicalBehaviorBotKey(for: rawBotId) else { return self }
+        if let value, !value.isFinite {
+            return self
+        }
+        var next = self
+        for key in Self.behaviorLookupKeys(for: canonical) {
+            next.botLingerSeconds.removeValue(forKey: key)
+        }
+        if let value {
+            next.botLingerSeconds[canonical] = Self.clampLingerSeconds(value)
+        }
+        return next
+    }
+
+    /// Clears only the exact `botPets` entries that were resolved and confirmed against one pack.
+    /// A raw key is removed only when its current value still equals the confirmed snapshot value;
+    /// unrelated tools/bots and lookalike pack names are never touched.
+    public func clearingPetPackBindings(
+        _ bindings: [ManagedPetPackBinding]
+    ) -> (config: StageConfig, clearedEntityIds: [String]) {
+        guard !bindings.isEmpty else {
+            return (config: self, clearedEntityIds: [])
+        }
+        var next = self
+        var cleared: [String] = []
+        var seenCleared = Set<String>()
+        for binding in bindings {
+            let rawKey = binding.rawKey
+            let expected = binding.rawValue
+            guard !rawKey.isEmpty,
+                  let current = botPets[rawKey],
+                  current == expected else {
+                continue
+            }
+            next.botPets.removeValue(forKey: rawKey)
+            if seenCleared.insert(binding.canonicalEntityId).inserted {
+                cleared.append(binding.canonicalEntityId)
+            }
+        }
+        cleared.sort()
+        return (config: next, clearedEntityIds: cleared)
     }
 
     public func effectiveTTSStatusURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
@@ -1976,6 +2326,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         payload["dutyBot"] = dutyBot as Any? ?? NSNull()
         payload["spriteScale"] = spriteScale
         payload["bubbleDurationSec"] = bubbleDurationSec
+        payload["bubbleStyle"] = bubbleStyle.rawValue
         payload["language"] = languageOverride?.rawValue ?? "auto"
         payload["petsDirs"] = petsDirs
         payload["botPets"] = botPets
@@ -1994,6 +2345,10 @@ public struct StageConfig: Codable, Equatable, Sendable {
         payload["appearanceScope"] = appearanceScope.rawValue
         payload["engagedWindowSec"] = engagedWindowSec
         payload["maxConcurrentPets"] = maxConcurrentPets
+        payload["keepVisibleWhileWorking"] = keepVisibleWhileWorking
+        payload["lingerSeconds"] = lingerSeconds
+        payload["botKeepVisibleWhileWorking"] = botKeepVisibleWhileWorking
+        payload["botLingerSeconds"] = botLingerSeconds
         payload["dockEdge"] = dockEdge.rawValue
         payload["bottomSafeInset"] = bottomSafeInset
         payload["roamRadiusPt"] = roamRadiusPt
@@ -2054,6 +2409,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "spriteScale": spriteScale,
             "bubble_duration_sec": bubbleDurationSec,
             "bubbleDurationSec": bubbleDurationSec,
+            "bubble_style": bubbleStyle.rawValue,
+            "bubbleStyle": bubbleStyle.rawValue,
             "language": language.rawValue,
             "language_override": languageOverride?.rawValue as Any? ?? NSNull(),
             "languageOverride": languageOverride?.rawValue as Any? ?? NSNull(),
@@ -2098,6 +2455,16 @@ public struct StageConfig: Codable, Equatable, Sendable {
             "engagedWindowSec": engagedWindowSec,
             "max_concurrent_pets": maxConcurrentPets,
             "maxConcurrentPets": maxConcurrentPets,
+            "max_visible_pets": maxConcurrentPets,
+            "maxVisiblePets": maxConcurrentPets,
+            "keep_visible_while_working": keepVisibleWhileWorking,
+            "keepVisibleWhileWorking": keepVisibleWhileWorking,
+            "linger_seconds": lingerSeconds,
+            "lingerSeconds": lingerSeconds,
+            "bot_keep_visible_while_working": botKeepVisibleWhileWorking,
+            "botKeepVisibleWhileWorking": botKeepVisibleWhileWorking,
+            "bot_linger_seconds": botLingerSeconds,
+            "botLingerSeconds": botLingerSeconds,
             "dock_edge": dockEdge.rawValue,
             "dockEdge": dockEdge.rawValue,
             "bottom_safe_inset": bottomSafeInset,
@@ -2148,6 +2515,7 @@ public struct StageConfigPatch: Sendable {
     public var dutyBot: OptionalPatch<String>
     public var spriteScale: Double?
     public var bubbleDurationSec: Double?
+    public var bubbleStyle: BubbleStyle?
     public var languageOverride: OptionalPatch<StageLanguage>
     public var petsDirs: [String]?
     public var botPetsUpdates: [String: String?]?
@@ -2167,6 +2535,10 @@ public struct StageConfigPatch: Sendable {
     public var appearanceScope: AppearanceScope?
     public var engagedWindowSec: Double?
     public var maxConcurrentPets: Int?
+    public var keepVisibleWhileWorking: Bool?
+    public var lingerSeconds: Double?
+    public var botKeepVisibleWhileWorkingUpdates: [String: Bool?]?
+    public var botLingerSecondsUpdates: [String: Double?]?
     public var dockEdge: DockEdge?
     public var bottomSafeInset: Double?
     public var roamRadiusPt: Double?
@@ -2193,6 +2565,7 @@ public struct StageConfigPatch: Sendable {
         dutyBot: OptionalPatch<String> = .unchanged,
         spriteScale: Double? = nil,
         bubbleDurationSec: Double? = nil,
+        bubbleStyle: BubbleStyle? = nil,
         languageOverride: OptionalPatch<StageLanguage> = .unchanged,
         petsDirs: [String]? = nil,
         botPetsUpdates: [String: String?]? = nil,
@@ -2212,6 +2585,10 @@ public struct StageConfigPatch: Sendable {
         appearanceScope: AppearanceScope? = nil,
         engagedWindowSec: Double? = nil,
         maxConcurrentPets: Int? = nil,
+        keepVisibleWhileWorking: Bool? = nil,
+        lingerSeconds: Double? = nil,
+        botKeepVisibleWhileWorkingUpdates: [String: Bool?]? = nil,
+        botLingerSecondsUpdates: [String: Double?]? = nil,
         dockEdge: DockEdge? = nil,
         bottomSafeInset: Double? = nil,
         roamRadiusPt: Double? = nil,
@@ -2237,6 +2614,7 @@ public struct StageConfigPatch: Sendable {
         self.dutyBot = dutyBot
         self.spriteScale = spriteScale
         self.bubbleDurationSec = bubbleDurationSec
+        self.bubbleStyle = bubbleStyle
         self.languageOverride = languageOverride
         self.petsDirs = petsDirs
         self.botPetsUpdates = botPetsUpdates
@@ -2256,6 +2634,10 @@ public struct StageConfigPatch: Sendable {
         self.appearanceScope = appearanceScope
         self.engagedWindowSec = engagedWindowSec
         self.maxConcurrentPets = maxConcurrentPets
+        self.keepVisibleWhileWorking = keepVisibleWhileWorking
+        self.lingerSeconds = lingerSeconds
+        self.botKeepVisibleWhileWorkingUpdates = botKeepVisibleWhileWorkingUpdates
+        self.botLingerSecondsUpdates = botLingerSecondsUpdates
         self.dockEdge = dockEdge
         self.bottomSafeInset = bottomSafeInset
         self.roamRadiusPt = roamRadiusPt
@@ -2323,6 +2705,84 @@ public struct StageConfigPatch: Sendable {
             sanitizedObj["botPets"] = allowedUpdates
         }
 
+        if obj.keys.contains("bot_keep_visible_while_working") || obj.keys.contains("botKeepVisibleWhileWorking") {
+            let rawAny = obj["bot_keep_visible_while_working"] ?? obj["botKeepVisibleWhileWorking"]
+            if let rawBotKeep = rawAny as? [String: Any] {
+                var allowedKeep: [String: Any] = [:]
+                let sortedEntries = rawBotKeep.sorted(by: { $0.key < $1.key })
+                for (rawBot, rawVal) in sortedEntries {
+                    guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot) else {
+                        rejected.append("botKeepVisibleWhileWorking.\(rawBot)")
+                        continue
+                    }
+                    guard rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != key else { continue }
+                    if rawVal is NSNull {
+                        allowedKeep[key] = rawVal
+                    } else if let boolVal = JSONTypeHelper.bool(rawVal) {
+                        allowedKeep[key] = boolVal
+                    } else {
+                        rejected.append("botKeepVisibleWhileWorking.\(rawBot)")
+                    }
+                }
+                for (rawBot, rawVal) in sortedEntries {
+                    guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot),
+                          rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key else { continue }
+                    if rawVal is NSNull {
+                        allowedKeep[key] = rawVal
+                    } else if let boolVal = JSONTypeHelper.bool(rawVal) {
+                        allowedKeep[key] = boolVal
+                    } else {
+                        rejected.append("botKeepVisibleWhileWorking.\(rawBot)")
+                    }
+                }
+                sanitizedObj.removeValue(forKey: "bot_keep_visible_while_working")
+                sanitizedObj["botKeepVisibleWhileWorking"] = allowedKeep
+            } else {
+                rejected.append("botKeepVisibleWhileWorking")
+                sanitizedObj.removeValue(forKey: "bot_keep_visible_while_working")
+                sanitizedObj.removeValue(forKey: "botKeepVisibleWhileWorking")
+            }
+        }
+
+        if obj.keys.contains("bot_linger_seconds") || obj.keys.contains("botLingerSeconds") {
+            let rawAny = obj["bot_linger_seconds"] ?? obj["botLingerSeconds"]
+            if let rawBotLinger = rawAny as? [String: Any] {
+                var allowedLinger: [String: Any] = [:]
+                let sortedEntries = rawBotLinger.sorted(by: { $0.key < $1.key })
+                for (rawBot, rawVal) in sortedEntries {
+                    guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot) else {
+                        rejected.append("botLingerSeconds.\(rawBot)")
+                        continue
+                    }
+                    guard rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != key else { continue }
+                    if rawVal is NSNull {
+                        allowedLinger[key] = rawVal
+                    } else if let dblVal = JSONTypeHelper.double(rawVal) {
+                        allowedLinger[key] = StageConfig.clampLingerSeconds(dblVal)
+                    } else {
+                        rejected.append("botLingerSeconds.\(rawBot)")
+                    }
+                }
+                for (rawBot, rawVal) in sortedEntries {
+                    guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot),
+                          rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key else { continue }
+                    if rawVal is NSNull {
+                        allowedLinger[key] = rawVal
+                    } else if let dblVal = JSONTypeHelper.double(rawVal) {
+                        allowedLinger[key] = StageConfig.clampLingerSeconds(dblVal)
+                    } else {
+                        rejected.append("botLingerSeconds.\(rawBot)")
+                    }
+                }
+                sanitizedObj.removeValue(forKey: "bot_linger_seconds")
+                sanitizedObj["botLingerSeconds"] = allowedLinger
+            } else {
+                rejected.append("botLingerSeconds")
+                sanitizedObj.removeValue(forKey: "bot_linger_seconds")
+                sanitizedObj.removeValue(forKey: "botLingerSeconds")
+            }
+        }
+
         for key in privilegedHTTPKeys {
             sanitizedObj.removeValue(forKey: key)
         }
@@ -2385,6 +2845,9 @@ public struct StageConfigPatch: Sendable {
         }
         if let dur = JSONTypeHelper.double(obj["bubble_duration_sec"] ?? obj["bubbleDurationSec"]) {
             patch.bubbleDurationSec = dur
+        }
+        if obj.keys.contains("bubble_style") || obj.keys.contains("bubbleStyle") {
+            patch.bubbleStyle = .orange
         }
 
         // Prefer explicit `language_override` / `languageOverride` over `language` to prevent round-trip lock-in
@@ -2531,8 +2994,65 @@ public struct StageConfigPatch: Sendable {
         if let engagedWin = JSONTypeHelper.double(obj["engaged_window_sec"] ?? obj["engagedWindowSec"]) {
             patch.engagedWindowSec = engagedWin
         }
-        if let maxPets = JSONTypeHelper.int(obj["max_concurrent_pets"] ?? obj["maxConcurrentPets"]) {
+        if let maxPets = JSONTypeHelper.int(
+            obj["maxConcurrentPets"]
+                ?? obj["max_concurrent_pets"]
+                ?? obj["maxVisiblePets"]
+                ?? obj["max_visible_pets"]
+        ) {
             patch.maxConcurrentPets = maxPets
+        }
+        if let keepWorking = JSONTypeHelper.bool(obj["keep_visible_while_working"] ?? obj["keepVisibleWhileWorking"]) {
+            patch.keepVisibleWhileWorking = keepWorking
+        }
+        if let linger = JSONTypeHelper.double(obj["linger_seconds"] ?? obj["lingerSeconds"]) {
+            patch.lingerSeconds = linger
+        }
+        if let rawBotKeep = (obj["bot_keep_visible_while_working"] ?? obj["botKeepVisibleWhileWorking"]) as? [String: Any] {
+            var updates: [String: Bool?] = [:]
+            let sortedEntries = rawBotKeep.sorted(by: { $0.key < $1.key })
+            for (rawBot, rawVal) in sortedEntries {
+                guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot),
+                      rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != key else { continue }
+                if rawVal is NSNull {
+                    updates.updateValue(nil, forKey: key)
+                } else if let b = JSONTypeHelper.bool(rawVal) {
+                    updates.updateValue(b, forKey: key)
+                }
+            }
+            for (rawBot, rawVal) in sortedEntries {
+                guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot),
+                      rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key else { continue }
+                if rawVal is NSNull {
+                    updates.updateValue(nil, forKey: key)
+                } else if let b = JSONTypeHelper.bool(rawVal) {
+                    updates.updateValue(b, forKey: key)
+                }
+            }
+            patch.botKeepVisibleWhileWorkingUpdates = updates
+        }
+        if let rawBotLinger = (obj["bot_linger_seconds"] ?? obj["botLingerSeconds"]) as? [String: Any] {
+            var updates: [String: Double?] = [:]
+            let sortedEntries = rawBotLinger.sorted(by: { $0.key < $1.key })
+            for (rawBot, rawVal) in sortedEntries {
+                guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot),
+                      rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != key else { continue }
+                if rawVal is NSNull {
+                    updates.updateValue(nil, forKey: key)
+                } else if let d = JSONTypeHelper.double(rawVal) {
+                    updates.updateValue(StageConfig.clampLingerSeconds(d), forKey: key)
+                }
+            }
+            for (rawBot, rawVal) in sortedEntries {
+                guard let key = StageConfig.canonicalBehaviorBotKey(for: rawBot),
+                      rawBot.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key else { continue }
+                if rawVal is NSNull {
+                    updates.updateValue(nil, forKey: key)
+                } else if let d = JSONTypeHelper.double(rawVal) {
+                    updates.updateValue(StageConfig.clampLingerSeconds(d), forKey: key)
+                }
+            }
+            patch.botLingerSecondsUpdates = updates
         }
         if let rawDock = (obj["dock_edge"] ?? obj["dockEdge"]) as? String,
            let parsedDock = DockEdge(fuzzy: rawDock) {
@@ -2646,6 +3166,7 @@ public struct StageConfigPatch: Sendable {
         }
         if let spriteScale { next.spriteScale = StageConfig.clampScale(spriteScale) }
         if let bubbleDurationSec { next.bubbleDurationSec = StageConfig.clampBubbleDuration(bubbleDurationSec) }
+        if let bubbleStyle { next.bubbleStyle = bubbleStyle }
         switch languageOverride {
         case .unchanged: break
         case .set(let lang): next.languageOverride = lang
@@ -2749,6 +3270,18 @@ public struct StageConfigPatch: Sendable {
         if let appearanceScope { next.appearanceScope = appearanceScope }
         if let engagedWindowSec { next.engagedWindowSec = StageConfig.clampEngagedWindowSec(engagedWindowSec) }
         if let maxConcurrentPets { next.maxConcurrentPets = StageConfig.clampMaxConcurrentPets(maxConcurrentPets) }
+        if let keepVisibleWhileWorking { next.keepVisibleWhileWorking = keepVisibleWhileWorking }
+        if let lingerSeconds { next.lingerSeconds = StageConfig.clampLingerSeconds(lingerSeconds) }
+        if let botKeepVisibleWhileWorkingUpdates {
+            for (botId, valOpt) in botKeepVisibleWhileWorkingUpdates.sorted(by: { $0.key < $1.key }) {
+                next = next.settingBotKeepVisibleWhileWorking(valOpt, for: botId)
+            }
+        }
+        if let botLingerSecondsUpdates {
+            for (botId, valOpt) in botLingerSecondsUpdates.sorted(by: { $0.key < $1.key }) {
+                next = next.settingBotLingerSeconds(valOpt, for: botId)
+            }
+        }
         if let dockEdge { next.dockEdge = dockEdge }
         if let bottomSafeInset { next.bottomSafeInset = StageConfig.clampBottomSafeInset(bottomSafeInset) }
         if let roamRadiusPt { next.roamRadiusPt = StageConfig.clampRoamRadius(roamRadiusPt) }

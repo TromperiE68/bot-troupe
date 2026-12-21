@@ -54,7 +54,7 @@ private final class WeakStageControllerRef: @unchecked Sendable {
 }
 
 final class StageController: PetSpriteViewDelegate {
-    static let versionString = "0.5.0"
+    static let versionString = "1.0.0"
     private static let orcaSplitStorageKey = "orca_split_named_bots"
 
     let startedAt: Double = Date().timeIntervalSince1970
@@ -78,6 +78,11 @@ final class StageController: PetSpriteViewDelegate {
     private let interactionOverlay: InteractionOverlayPanel
     private let httpServer: LocalHTTPServer
     private var routeDispatcher: StageRouteDispatcher?
+    private let structuredWorkerReader: OrcaStructuredWorkerReader?
+    private let structuredWorkerDataDirOverridden: Bool
+    private let structuredWorkerQueue = DispatchQueue(label: "orca-pet-stage.structured-worker-poll", qos: .utility)
+    private var structuredWorkerTimer: DispatchSourceTimer?
+    private let structuredWorkerPollGate = OrcaStructuredWorkerPollGate()
 
     private var statusMenu: StatusMenuController?
     private var ownsStatusMenu: Bool = false
@@ -91,6 +96,9 @@ final class StageController: PetSpriteViewDelegate {
     private var latestDisplayDecision: StageDisplayDecision?
     private var detectedHarnesses: Set<HarnessID> = []
     private var detectedUnconnectedHarnesses: [HarnessID] = []
+    private let orcaAppInstalledProvider: () -> Bool = {
+        HarnessAppIconCatalog.isAppInstalled(for: .orca, locator: WorkspaceHarnessAppLocator())
+    }
     private var lastConfigError: String?
     private var lastTokenHealth: TokenHealth
     private var orcaSplitNamedBots: Bool
@@ -99,6 +107,14 @@ final class StageController: PetSpriteViewDelegate {
     private var isStarted: Bool = false
 
     private var petWindows: [String: PetWindowPair] = [:]
+    private let previewCoordinator = StagePreviewCoordinator()
+    private var previewWindowPair: PetWindowPair?
+    private var previewWindowEntityId: String?
+    private var previewExpiryTimer: DispatchSourceTimer?
+    private var previewAnimationTimer: DispatchSourceTimer?
+    private var previewFrameIndex: Int = 0
+    private var previewFrameElapsed: Double = 0.0
+    private var previewLastTickTime: Double = 0.0
     private var renderTimer: DispatchSourceTimer?
     private var pauseExpiryTimer: DispatchSourceTimer?
     private var optionPassthroughTimer: DispatchSourceTimer?
@@ -111,10 +127,14 @@ final class StageController: PetSpriteViewDelegate {
     private var lastOrcaAppKitFrame: CGRect = CGRect(x: 100, y: 100, width: 1280, height: 760)
     private var lastScreenFrames: [CGRect] = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
     private var draggingBotId: String?
+    private var frozenStationaryPositionsDuringDrag: [String: CGPoint] = [:]
+    private var lastResolvedPositionsByBot: [String: CGPoint] = [:]
     private var isMenuOpen: Bool = false
     private var smoothedPeekOffsetByBot: [String: Double] = [:]
     private var lastCrosspetSignatureByBot: [String: String] = [:]
     private var transientFocusNotices: [String: (text: String, expiresAt: Double)] = [:]
+    private let assetReloadQueue = DispatchQueue(label: "com.local.orca-pet-stage.asset-reload", qos: .userInitiated)
+    private var lastOverlayHadLinks: Bool = false
 
     init() {
         let env = ProcessInfo.processInfo.environment
@@ -238,6 +258,31 @@ final class StageController: PetSpriteViewDelegate {
         self.interactionOverlay = InteractionOverlayPanel()
         self.httpServer = LocalHTTPServer(port: port, authToken: authToken)
 
+        let explicitOrcaDataDir = env["ORCA_PET_STAGE_ORCA_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitBotsDir = env["ORCA_PET_STAGE_ORCA_BOTS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBotsDir: URL = {
+            if let explicitBotsDir, !explicitBotsDir.isEmpty {
+                return URL(fileURLWithPath: explicitBotsDir, isDirectory: true)
+            }
+            return OrcaStructuredWorkerReader.defaultBotsDir()
+        }()
+        if let explicitOrcaDataDir, !explicitOrcaDataDir.isEmpty {
+            self.structuredWorkerDataDirOverridden = true
+            self.structuredWorkerReader = OrcaStructuredWorkerReader(
+                orcaDataDir: URL(fileURLWithPath: explicitOrcaDataDir, isDirectory: true),
+                botsDir: resolvedBotsDir
+            )
+        } else if isIsolatedMode {
+            self.structuredWorkerDataDirOverridden = false
+            self.structuredWorkerReader = nil
+        } else {
+            self.structuredWorkerDataDirOverridden = false
+            self.structuredWorkerReader = OrcaStructuredWorkerReader(
+                orcaDataDir: OrcaStructuredWorkerReader.defaultOrcaDataDir(),
+                botsDir: resolvedBotsDir
+            )
+        }
+
         let smRef = stateMachine
         let registryRef = botRegistry
         let resolverRef = petResolver
@@ -247,6 +292,19 @@ final class StageController: PetSpriteViewDelegate {
             let pack = resolverRef.resolvePack(for: profile, config: cfg)
             let extKey = smRef?.preferredExtendedKey(for: botId)
             return pack.durations(for: anim, preferredExtendedKey: extKey)
+        }
+        self.stateMachine.setShouldLoopProvider { [weak smRef] botId, anim, extKey in
+            let cfg = smRef?.config ?? initialConfig
+            let profile = registryRef.profile(for: botId, config: cfg)
+            let pack = resolverRef.resolvePack(for: profile, config: cfg)
+            return pack.shouldLoop(for: anim, preferredExtendedKey: extKey)
+        }
+        self.stateMachine.setHasExtendedAnimationProvider { [weak smRef] botId, extKey in
+            guard let extKey else { return false }
+            let cfg = smRef?.config ?? initialConfig
+            let profile = registryRef.profile(for: botId, config: cfg)
+            let pack = resolverRef.resolvePack(for: profile, config: cfg)
+            return pack.hasExtendedAnimation(extKey)
         }
     }
 
@@ -268,6 +326,7 @@ final class StageController: PetSpriteViewDelegate {
             }
         }
         recoverExistingHookConnections()
+        registerOrcaBridgeIfNeeded(now: now)
 
         // 2. Wire shared pure HTTP route dispatcher (zero legacy /config write, /simulate, /reload, or /pet/action).
         let dispatcher = StageRouteDispatcher(
@@ -376,6 +435,7 @@ final class StageController: PetSpriteViewDelegate {
         )
         windowTracker.start()
         ttsClient.start()
+        syncStructuredWorkerPollingState(now: now)
         syncCrossPetTimer()
         syncPauseExpiryTimer(now: now)
         syncRuntimeState(now: now)
@@ -388,10 +448,12 @@ final class StageController: PetSpriteViewDelegate {
 
     func stop() {
         isStarted = false
+        clearPreviewOverlay()
         stopRenderTimer()
         stopPauseExpiryTimer()
         stopOptionPassthroughTimer()
         stopCrossPetTimer()
+        stopStructuredWorkerPolling(now: Date().timeIntervalSince1970)
         sessionStore.stopPeriodicSweep()
         configStore.stopWatching()
         stateStore.stopWatching()
@@ -470,6 +532,7 @@ final class StageController: PetSpriteViewDelegate {
                 petResolver: petResolver,
                 botRegistry: botRegistry,
                 launchAtLogin: loginAdapter,
+                orcaAppInstalledProvider: orcaAppInstalledProvider,
                 snapshotProvider: { [weak self] in self?.latestSnapshot },
                 onConfigDidChange: { [weak self] updatedConfig, _ in
                     self?.applyUpdatedConfigFromSettings(updatedConfig)
@@ -495,6 +558,18 @@ final class StageController: PetSpriteViewDelegate {
                 onResetAllState: { [weak self] in
                     guard let self else { return .success(()) }
                     return self.resetAllStageState()
+                },
+                onPreviewSkin: { [weak self] target, packId in
+                    self?.previewPetAppearance(target: target, petPackId: packId)
+                },
+                onCancelSkinPreview: { [weak self] target, _ in
+                    self?.restorePetAppearanceAfterPreview(target: target)
+                },
+                onPetDiscoveryDidChange: { [weak self] in
+                    self?.refreshStageAfterPublishedDiscovery()
+                },
+                occupiedManagedPackPathsProvider: { [weak self] in
+                    self?.occupiedManagedPackPaths() ?? []
                 }
             )
             let model = SettingsModel(dependencies: deps)
@@ -529,6 +604,7 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     private func presentSettingsWindow(tab: SettingsTab, focusHarness: HarnessID?) {
+        botRegistry.reloadFromDisk()
         runOnMainActor {
             settingsModel?.updateSnapshot(latestSnapshot)
             settingsWindowController?.show(tab: tab, focusHarness: focusHarness)
@@ -579,6 +655,24 @@ final class StageController: PetSpriteViewDelegate {
         }
     }
 
+    private func registerOrcaBridgeIfNeeded(now: Double) {
+        guard orcaAppInstalledProvider() else { return }
+        // Never auto-register or bypass an explicit user disconnect or hook uninstall (including via resetAllStageState).
+        guard !sessionStore.isOrcaExplicitlyDisconnected else { return }
+        let existing = sessionStore.connectionSnapshot(for: .orca)
+        if existing.state == .connected && existing.isHandshakeVerified && !(existing.connectionId ?? "").isEmpty {
+            return
+        }
+        if existing.state == .pendingHandshake && !(existing.connectionId ?? "").isEmpty {
+            return
+        }
+        _ = sessionStore.beginPendingHandshake(
+            harness: .orca,
+            connectionId: "orca-\(UUID().uuidString.lowercased())",
+            hookWrittenAtMs: Int64((now * 1000.0).rounded())
+        )
+    }
+
     private func refreshHookStatuses() {
         let statuses = hookInstaller.detectAllStatuses()
         updateDetectedSets(from: statuses)
@@ -593,6 +687,11 @@ final class StageController: PetSpriteViewDelegate {
             if !conn.isHandshakeVerified {
                 unconnected.append(status.harness)
             }
+        }
+        // Keep HookInstaller and HarnessID.sevenTools strictly for the 7 hook tools;
+        // detect Orca desktop app presence independently without marking it as an unconnected hook tool.
+        if orcaAppInstalledProvider() {
+            detected.insert(.orca)
         }
         self.detectedHarnesses = detected
         self.detectedUnconnectedHarnesses = unconnected
@@ -664,6 +763,7 @@ final class StageController: PetSpriteViewDelegate {
             break
         }
         refreshHookStatuses()
+        syncStructuredWorkerPollingState(now: now)
         syncFromSessionStore(emitSoundAlerts: false, now: now)
     }
 
@@ -704,7 +804,11 @@ final class StageController: PetSpriteViewDelegate {
             reloadAssetsAndBots(config: nextConfig, now: now)
         }
         syncPauseExpiryTimer(now: now)
+        syncStructuredWorkerPollingState(now: now)
         syncFromSessionStore(emitSoundAlerts: false, now: now)
+        runOnMainActor {
+            settingsModel?.reloadOrcaBotRoster()
+        }
     }
 
     private func handleStateFileChange(_ event: StateChangeEvent) {
@@ -724,6 +828,7 @@ final class StageController: PetSpriteViewDelegate {
         let now = Date().timeIntervalSince1970
         let prevPetsDirs = stateMachine.config.petsDirs
         lastConfigError = nil
+        clearPreviewOverlay()
         let nextSplit = Self.extractOrcaSplitNamedBots(from: updated)
         if nextSplit != orcaSplitNamedBots {
             orcaSplitNamedBots = nextSplit
@@ -735,6 +840,7 @@ final class StageController: PetSpriteViewDelegate {
             reloadAssetsAndBots(config: updated, now: now)
         }
         syncPauseExpiryTimer(now: now)
+        syncStructuredWorkerPollingState(now: now)
         syncFromSessionStore(emitSoundAlerts: false, now: now)
     }
 
@@ -823,14 +929,17 @@ final class StageController: PetSpriteViewDelegate {
             return .failure(err)
         }
         try? trustStore.clearRecord()
+        clearPreviewOverlay()
         orcaSplitNamedBots = true
         stateMachine.updateConfig(resetConfig, now: now)
         stateMachine.resetAllProjectionState(now: now)
         _ = sessionStore.resetAll(context: buildSnapshotContext(now: now))
         _ = sessionStore.setOrcaSplitNamedBots(true, context: buildSnapshotContext(now: now))
         recoverExistingHookConnections()
+        registerOrcaBridgeIfNeeded(now: now)
         syncTTSClients(config: resetConfig)
         syncPauseExpiryTimer(now: now)
+        syncStructuredWorkerPollingState(now: now, forceReset: true)
         syncFromSessionStore(emitSoundAlerts: false, now: now)
         return .success(())
     }
@@ -933,12 +1042,14 @@ final class StageController: PetSpriteViewDelegate {
             stateMachine.pause(durationSec: durationSec, now: now)
             persistConfig(stateMachine.config)
             syncPauseExpiryTimer(now: now)
+            syncStructuredWorkerPollingState(now: now)
             syncFromSessionStore(emitSoundAlerts: false, now: now)
 
         case .resume:
             stateMachine.resume(now: now)
             persistConfig(stateMachine.config)
             syncPauseExpiryTimer(now: now)
+            syncStructuredWorkerPollingState(now: now)
             syncFromSessionStore(emitSoundAlerts: false, now: now)
 
         case .setOrcaSplitNamedBots(let split):
@@ -959,19 +1070,18 @@ final class StageController: PetSpriteViewDelegate {
         case .harness(let harness):
             nextConfig = nextConfig.settingHarnessPet(for: harness, to: packId)
         case .orcaBot(let botId):
-            let raw = botId.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix)
-                ? botId
-                : "\(HarnessIdNormalizer.orcaEntityPrefix)\(botId)"
-            guard let key = PersistedEntityKey(raw: raw) else { return }
-            if let trimmed = packId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                nextConfig.botPets[key.storageKey] = trimmed
-            } else {
-                nextConfig.botPets.removeValue(forKey: key.storageKey)
-            }
+            nextConfig = nextConfig.settingOrcaBotPet(for: botId, to: packId)
         }
         persistConfig(nextConfig)
+        if previewCoordinator.cancelPreview(target: target, generation: nil) != nil {
+            stopPreviewTimers()
+            closePreviewWindowOnly()
+        }
         stateMachine.updateConfig(nextConfig, now: now)
         syncFromSessionStore(emitSoundAlerts: false, now: now)
+        runOnMainActor {
+            settingsModel?.reloadOrcaBotRoster()
+        }
     }
 
     /// Strict call order mandated by docs/stage.md:
@@ -1003,10 +1113,15 @@ final class StageController: PetSpriteViewDelegate {
         let refreshedDecision = windowTracker.evaluateDisplay(
             snapshot: refreshedSnap,
             displayMode: stateMachine.config.displayMode,
-            customHostApps: stateMachine.config.customHostApps
+            customHostApps: stateMachine.config.customHostApps,
+            behaviorPolicy: stateMachine.behaviorPolicy
         )
         latestSnapshot = refreshedSnap
         latestDisplayDecision = refreshedDecision
+        if let orcaFrame = refreshedDecision.windowDecision.orcaAppKitFrame {
+            lastOrcaAppKitFrame = orcaFrame
+            stateMachine.updateOrcaFrame(orcaFrame)
+        }
         _ = stateMachine.applySnapshot(
             refreshedSnap,
             displayDecision: refreshedDecision,
@@ -1065,16 +1180,18 @@ final class StageController: PetSpriteViewDelegate {
             )
         }
 
+        // Update `orcaDisplayNames`, `orcaAccentColors`, and `orcaAssignedPacks` with bare `<slug>` keys
+        // because `SessionStore` indexes `SnapshotContext.orcaBot*` by `rec.key.botNamespace` (not `"orca:<slug>"`).
         var orcaDisplayNames: [String: String] = [:]
         var orcaAccentColors: [String: String] = [:]
         var orcaAssignedPacks: [String: PetPackAssignment] = [:]
         for profile in botRegistry.orcaNamedBotProfiles(config: cfg) {
-            let slug = profile.id
+            let slug = StagePreviewCoordinator.orcaSnapshotContextKey(forProfileId: profile.id)
             orcaDisplayNames[slug] = profile.displayName
             orcaAccentColors[slug] = profile.accentColorHex
             let pack = petResolver.resolvePack(for: profile, config: cfg)
             orcaAssignedPacks[slug] = PetPackAssignment(
-                packId: pack.id,
+                packId: pack.selectionId,
                 displayName: pack.manifest.displayName,
                 isProcedural: pack.isProcedural
             )
@@ -1143,8 +1260,7 @@ final class StageController: PetSpriteViewDelegate {
             let allPacks = petResolver.availableSkinOptions(for: nil)
             for bot in orca.namedBots {
                 let target = PetTarget.orcaBot(botId: bot.botId)
-                let legacyFlatAllowed = !HarnessIdNormalizer.isHarnessOrAlias(bot.botId)
-                let selected = (cfg.botPets[target.identifier] ?? (legacyFlatAllowed ? cfg.botPets[bot.botId] : nil))?.lowercased()
+                let selected = cfg.selectedOrcaBotPet(for: bot.botId)?.lowercased()
                 skinsByTarget[target] = allPacks.map { pack in
                     MenuSkinChoice(
                         id: pack.selectionId,
@@ -1193,7 +1309,8 @@ final class StageController: PetSpriteViewDelegate {
         let decision = windowTracker.evaluateDisplay(
             snapshot: snap,
             displayMode: stateMachine.config.displayMode,
-            customHostApps: stateMachine.config.customHostApps
+            customHostApps: stateMachine.config.customHostApps,
+            behaviorPolicy: stateMachine.behaviorPolicy
         )
         latestSnapshot = snap
         latestDisplayDecision = decision
@@ -1212,7 +1329,7 @@ final class StageController: PetSpriteViewDelegate {
         }
 
         isStageVisible = report.visible
-        syncRuntimeState(now: now)
+        syncRuntimeState(now: now, pollWindowTracker: false)
         if isStageVisible {
             ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
@@ -1231,15 +1348,20 @@ final class StageController: PetSpriteViewDelegate {
         let wakeDecision = windowTracker.evaluateDisplay(
             snapshot: wakeSnap,
             displayMode: stateMachine.config.displayMode,
-            customHostApps: stateMachine.config.customHostApps
+            customHostApps: stateMachine.config.customHostApps,
+            behaviorPolicy: stateMachine.behaviorPolicy
         )
         latestSnapshot = wakeSnap
         latestDisplayDecision = wakeDecision
+        if let orcaFrame = wakeDecision.windowDecision.orcaAppKitFrame {
+            lastOrcaAppKitFrame = orcaFrame
+            stateMachine.updateOrcaFrame(orcaFrame)
+        }
         let report = stateMachine.wake(snapshot: wakeSnap, displayDecision: wakeDecision, now: now)
         playSoundAlerts(report.soundAlerts, now: now)
         isStageVisible = report.visible
         syncPauseExpiryTimer(now: now)
-        syncRuntimeState(now: now)
+        syncRuntimeState(now: now, pollWindowTracker: false)
         if isStageVisible {
             ensureRenderTimerRunning(now: now)
             syncAllPetWindows(now: now)
@@ -1275,6 +1397,7 @@ final class StageController: PetSpriteViewDelegate {
         persistConfig(stateMachine.config)
         _ = resumed
         syncPauseExpiryTimer(now: now)
+        syncStructuredWorkerPollingState(now: now)
     }
 
     private func syncPauseExpiryTimer(now: Double) {
@@ -1295,6 +1418,7 @@ final class StageController: PetSpriteViewDelegate {
             let after = (self.stateMachine.config.paused, self.stateMachine.config.pauseUntil)
             if before != after {
                 self.persistConfig(self.stateMachine.config)
+                self.syncStructuredWorkerPollingState(now: t)
                 self.syncFromSessionStore(emitSoundAlerts: false, now: t)
             } else {
                 self.syncPauseExpiryTimer(now: t)
@@ -1373,6 +1497,7 @@ final class StageController: PetSpriteViewDelegate {
                 if beforePause != afterPause {
                     persistConfig(stateMachine.config)
                     syncPauseExpiryTimer(now: now)
+                    syncStructuredWorkerPollingState(now: now)
                     refreshMenuAndSettings(now: now)
                 }
             }
@@ -1385,14 +1510,16 @@ final class StageController: PetSpriteViewDelegate {
         syncOptionPassthroughTimer()
     }
 
-    private func syncRuntimeState(now: Double) {
+    private func syncRuntimeState(now: Double, pollWindowTracker: Bool = true) {
         let active = !stateMachine.orderedVisibleBots.isEmpty || !stateMachine.isIdle
         windowTracker.updateSnapshot(
             latestSnapshot,
             displayMode: stateMachine.config.displayMode,
             enabled: stateMachine.config.enabled || stateMachine.config.paused,
             customHostApps: stateMachine.config.customHostApps,
-            hideInFullscreen: stateMachine.config.hideInFullscreen
+            hideInFullscreen: stateMachine.config.hideInFullscreen,
+            behaviorPolicy: stateMachine.behaviorPolicy,
+            pollImmediately: pollWindowTracker
         )
         ttsClient.setActivePlayback(stateMachine.ttsMatcher.isPlayingAny)
         if active && isStageVisible {
@@ -1505,6 +1632,161 @@ final class StageController: PetSpriteViewDelegate {
         lastCrosspetSignatureByBot.removeAll()
     }
 
+    // MARK: - Local Orca Structured Worker Observer (Read-Only)
+
+    private func syncStructuredWorkerPollingState(now: Double, forceReset: Bool = false) {
+        let cfg = stateMachine.config
+        let update: OrcaStructuredWorkerPollGate.EligibilityUpdate
+        if forceReset {
+            structuredWorkerTimer?.cancel()
+            structuredWorkerTimer = nil
+            update = structuredWorkerPollGate.resetAndSyncEligibility(
+                isStarted: isStarted,
+                enabled: cfg.enabled,
+                paused: cfg.isPaused(at: now),
+                orcaExplicitlyDisconnected: sessionStore.isOrcaExplicitlyDisconnected
+            )
+        } else {
+            update = structuredWorkerPollGate.updateEligibility(
+                isStarted: isStarted,
+                enabled: cfg.enabled,
+                paused: cfg.isPaused(at: now),
+                orcaExplicitlyDisconnected: sessionStore.isOrcaExplicitlyDisconnected
+            )
+        }
+
+        if !update.allowed {
+            structuredWorkerTimer?.cancel()
+            structuredWorkerTimer = nil
+            if update.shouldClearDerived {
+                let res = sessionStore.clearStructuredOrcaWorkers(context: buildSnapshotContext(now: now))
+                if res.changed && isStarted {
+                    syncFromSessionStore(emitSoundAlerts: false, now: now)
+                }
+            }
+            return
+        }
+
+        startStructuredWorkerPolling(immediate: update.transitionedToAllowed)
+    }
+
+    private func startStructuredWorkerPolling(immediate: Bool = false) {
+        guard structuredWorkerReader != nil, structuredWorkerTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: structuredWorkerQueue)
+        let initialDelay: DispatchTimeInterval = immediate ? .milliseconds(250) : .milliseconds(600)
+        timer.schedule(deadline: .now() + initialDelay, repeating: .milliseconds(2000), leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.pollStructuredWorkersOnce()
+        }
+        timer.resume()
+        structuredWorkerTimer = timer
+    }
+
+    private func stopStructuredWorkerPolling(now: Double) {
+        let update = structuredWorkerPollGate.updateEligibility(
+            isStarted: false,
+            enabled: false,
+            paused: false,
+            orcaExplicitlyDisconnected: sessionStore.isOrcaExplicitlyDisconnected
+        )
+        structuredWorkerTimer?.cancel()
+        structuredWorkerTimer = nil
+        if update.shouldClearDerived {
+            _ = sessionStore.clearStructuredOrcaWorkers(context: buildSnapshotContext(now: now))
+        }
+    }
+
+    private func pollStructuredWorkersOnce() {
+        guard let reader = structuredWorkerReader,
+              let ticket = structuredWorkerPollGate.beginBackgroundPoll() else {
+            return
+        }
+
+        let runningOrca = NSRunningApplication
+            .runningApplications(withBundleIdentifier: WindowTrackerCore.orcaBundleID)
+            .first(where: { !$0.isTerminated })
+
+        if !structuredWorkerDataDirOverridden && runningOrca == nil {
+            guard let cancelled = structuredWorkerPollGate.handleOrcaNotRunning(capturedEpoch: ticket.epoch) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.isStarted,
+                      self.structuredWorkerPollGate.shouldApplyOnMainThread(capturedEpoch: ticket.epoch) else {
+                    return
+                }
+                let now = Date().timeIntervalSince1970
+                let ctx = self.buildSnapshotContext(now: now)
+                let res = self.sessionStore.reconcileStructuredOrcaWorkers(
+                    activeWorkers: [],
+                    terminalOutcomesByDispatchId: cancelled,
+                    hostBinding: nil,
+                    context: ctx
+                )
+                if res.changed {
+                    self.syncFromSessionStore(emitSoundAlerts: false, now: now)
+                }
+            }
+            return
+        }
+
+        let nowWallMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let pollResult = reader.poll(previouslyTrackedDispatchIds: ticket.previousDispatchIds, nowWallMs: nowWallMs)
+
+        // Fence stale in-flight results & coalesce unchanged polls (avoids redundant main-thread rebuilds).
+        guard structuredWorkerPollGate.commitBackgroundPoll(
+            capturedEpoch: ticket.epoch,
+            result: pollResult,
+            nowWallMs: nowWallMs
+        ) else {
+            return
+        }
+
+        let hostBinding: HostBinding = {
+            if let orca = runningOrca,
+               orca.processIdentifier > 0,
+               let launchDate = orca.launchDate {
+                let startMs = Int64((launchDate.timeIntervalSince1970 * 1000.0).rounded())
+                if startMs > 0 {
+                    return HostBinding(
+                        bundleId: WindowTrackerCore.orcaBundleID,
+                        pid: orca.processIdentifier,
+                        startedAtMs: startMs,
+                        confidence: .exactPID,
+                        verified: true
+                    )
+                }
+            }
+            return HostBinding(
+                bundleId: WindowTrackerCore.orcaBundleID,
+                pid: nil,
+                startedAtMs: nil,
+                confidence: .bundleOnly,
+                verified: true
+            )
+        }()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.isStarted,
+                  self.structuredWorkerPollGate.shouldApplyOnMainThread(capturedEpoch: ticket.epoch) else {
+                return
+            }
+            let now = Date().timeIntervalSince1970
+            let ctx = self.buildSnapshotContext(now: now)
+            let res = self.sessionStore.reconcileStructuredOrcaWorkers(
+                activeWorkers: pollResult.activeWorkers,
+                terminalOutcomesByDispatchId: pollResult.terminalOutcomesByDispatchId,
+                hostBinding: hostBinding,
+                context: ctx
+            )
+            if res.changed {
+                self.syncFromSessionStore(emitSoundAlerts: false, now: now)
+            }
+        }
+    }
+
     private func pollCrossPetBridge() {
         guard stateMachine.config.crosspetBridgeEnabled else {
             stopCrossPetTimer()
@@ -1581,6 +1863,7 @@ final class StageController: PetSpriteViewDelegate {
         if beforePause != afterPause {
             persistConfig(stateMachine.config)
             syncPauseExpiryTimer(now: now)
+            syncStructuredWorkerPollingState(now: now)
             syncFromSessionStore(emitSoundAlerts: false, now: now)
             return
         }
@@ -1602,25 +1885,20 @@ final class StageController: PetSpriteViewDelegate {
         }
     }
 
-    private func syncAllPetWindows(now: Double) {
+    private func syncAllPetWindows(now: Double, syncPreview: Bool = true) {
         let cfg = stateMachine.config
         let bots = stateMachine.orderedVisibleBots
         let activeIds = Set(bots.map { $0.botId })
+        if let activeDragId = draggingBotId,
+           bots.first(where: { $0.botId == activeDragId })?.isDragging != true {
+            draggingBotId = nil
+            frozenStationaryPositionsDuringDrag.removeAll()
+            updateInteractionGuard()
+        }
         pruneStaleWindows(keeping: activeIds)
 
         let spriteSize = CGSize(width: stateMachine.spriteWidth, height: stateMachine.spriteHeight)
-        let effectiveEdge = SlotAllocator.effectiveDockEdge(for: cfg.displayMode, configured: cfg.dockEdge)
-        let defaultBaselineY: Double = {
-            if cfg.displayMode == .desktop, let visibleFrame = lastScreenFrames.first {
-                return SlotAllocator.desktopBaselineY(visibleFrame: visibleFrame, inset: max(4.0, cfg.bottomSafeInset))
-            }
-            return SlotAllocator.freeRoamBaselineY(
-                orcaAppKitFrame: lastOrcaAppKitFrame,
-                spriteHeight: stateMachine.spriteHeight,
-                dockEdge: effectiveEdge,
-                bottomSafeInset: cfg.bottomSafeInset
-            )
-        }()
+        let defaultBaselineY = currentDefaultBaselineY(config: cfg)
         let bubbleBias = SlotAllocator.bubbleBias(for: stateMachine.resolvedDockMode)
         let isDark = PixelBubbleRenderer.isSystemDarkMode()
         let reduceMotion = shouldReduceMotion
@@ -1630,6 +1908,69 @@ final class StageController: PetSpriteViewDelegate {
         var displayBotsById: [String: StageBotState] = [:]
 
         transientFocusNotices = transientFocusNotices.filter { $0.value.expiresAt > now }
+
+        let petWindowWidth = spriteSize.width + 2.0 * PetSpriteView.paddingX(for: spriteSize)
+        let petWindowHeight = spriteSize.height
+            + PetSpriteView.paddingTop(for: spriteSize)
+            + PetSpriteView.paddingBottom(for: spriteSize)
+        let placementCandidates: [SlotAllocator.ScreenPlacementCandidate] = bots.map { bot in
+            let rawPos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
+            let priorityRank: Int = {
+                var rank = 0
+                if bot.urgency == .asking { rank += 1000 }
+                if stateMachine.behaviorPolicy.effectiveKeepVisibleWhileWorking(for: bot.botId),
+                   (bot.urgency == .working || bot.urgency == .asking) {
+                    rank += 500
+                }
+                if bot.isPinned { rank += 250 }
+                if bot.isAnchored { rank += 100 }
+                return rank
+            }()
+            return SlotAllocator.ScreenPlacementCandidate(
+                botId: bot.botId,
+                position: rawPos,
+                isDragging: bot.isDragging,
+                isPeeking: cfg.edgePeekEnabled && bot.peekEdge != .none,
+                priorityRank: priorityRank
+            )
+        }
+        let resolvedScreenPositions: [String: CGPoint] = {
+            if draggingBotId != nil {
+                let stationaryOrFrozenCandidates = placementCandidates.map { cand -> SlotAllocator.ScreenPlacementCandidate in
+                    if !cand.isDragging, let frozen = frozenStationaryPositionsDuringDrag[cand.botId] {
+                        return SlotAllocator.ScreenPlacementCandidate(
+                            botId: cand.botId,
+                            position: frozen,
+                            isDragging: false,
+                            isPeeking: true,
+                            priorityRank: cand.priorityRank
+                        )
+                    }
+                    return cand
+                }
+                var resolved = SlotAllocator.resolveNonOverlappingScreenPositions(
+                    candidates: stationaryOrFrozenCandidates,
+                    windowWidth: petWindowWidth,
+                    windowHeight: petWindowHeight,
+                    minHorizontalGap: 6.0,
+                    screenFrames: lastScreenFrames
+                )
+                for (botId, frozenPos) in frozenStationaryPositionsDuringDrag where activeIds.contains(botId) {
+                    resolved[botId] = frozenPos
+                }
+                return resolved
+            } else {
+                let resolved = SlotAllocator.resolveNonOverlappingScreenPositions(
+                    candidates: placementCandidates,
+                    windowWidth: petWindowWidth,
+                    windowHeight: petWindowHeight,
+                    minHorizontalGap: 6.0,
+                    screenFrames: lastScreenFrames
+                )
+                lastResolvedPositionsByBot = resolved
+                return resolved
+            }
+        }()
 
         for bot in bots {
             let displayBot: StageBotState = {
@@ -1668,7 +2009,10 @@ final class StageController: PetSpriteViewDelegate {
             }()
             displayBotsById[bot.botId] = displayBot
             let pack: LoadedPetPack
-            if bot.isEphemeralGuide {
+            let previewOverride = previewCoordinator.overridePetPackId(for: bot.botId, now: now)
+            if previewOverride.hasOverride, let target = EntityKeyBridge.petTarget(from: bot.botId) {
+                pack = resolvePreviewPack(target: target, petPackId: previewOverride.petPackId, config: cfg)
+            } else if bot.isEphemeralGuide {
                 let guide = BotRegistry.onboardingGuideProfile(language: cfg.language, config: cfg)
                 pack = petResolver.proceduralPack(for: guide)
             } else if let harness = bot.harness, bot.target == .harness(harness) {
@@ -1677,7 +2021,8 @@ final class StageController: PetSpriteViewDelegate {
                 let profile = botRegistry.profile(for: bot.botId, config: cfg)
                 pack = petResolver.resolvePack(for: profile, config: cfg)
             }
-            let pos = screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
+            let pos = resolvedScreenPositions[bot.botId]
+                ?? screenPosition(for: bot, defaultBaselineY: defaultBaselineY)
 
             let pair: PetWindowPair
             if let existing = petWindows[bot.botId] {
@@ -1691,7 +2036,7 @@ final class StageController: PetSpriteViewDelegate {
                 pair = created
             }
 
-            let petScreen = pair.petPanel.screen ?? NSScreen.screens.first(where: { $0.frame.contains(pos) })
+            let petScreen = NSScreen.screens.first(where: { $0.frame.contains(pos) }) ?? pair.petPanel.screen
             pair.setSuppressedForFullscreen(cfg.hideInFullscreen && windowTracker.isFullscreen(on: petScreen))
 
             let targetPeekOffset = cfg.edgePeekEnabled
@@ -1720,11 +2065,22 @@ final class StageController: PetSpriteViewDelegate {
             }
 
             let preferredExtKey = stateMachine.preferredExtendedKey(for: bot.botId)
-            let usedExtended = (preferredExtKey != nil) && pack.hasExtendedAnimation(preferredExtKey)
+            let loops = pack.shouldLoop(for: bot.animation, preferredExtendedKey: preferredExtKey)
+            let frameIdx: Int = {
+                if loops { return bot.frameIndex }
+                let count = max(1, pack.durations(for: bot.animation, preferredExtendedKey: preferredExtKey).count)
+                return min(max(0, bot.frameIndex), count - 1)
+            }()
+            let resolvedFrame = pack.frame(
+                for: bot.animation,
+                preferredExtendedKey: preferredExtKey,
+                index: frameIdx
+            )
+            let displayAct = stateMachine.displayActivity(for: bot.botId, now: now)
             let badgeImage: CGImage?
             let badgeKey: String
-            if let act = bot.activity,
-               !usedExtended,
+            if let act = displayAct,
+               ActivityBadgePolicy.shouldShowBadge(activity: act, usedExtended: resolvedFrame.usedExtended),
                let badgeKind = ActivityBadgeKind(rawValue: act.rawValue) {
                 badgeImage = ActivityBadgeRenderer.renderBadge(kind: badgeKind, frameIndex: badgeFrame, darkMode: isDark)
                 badgeKey = "\(act.rawValue)|\(badgeFrame % badgeKind.frameCount)|\(isDark)"
@@ -1754,6 +2110,12 @@ final class StageController: PetSpriteViewDelegate {
                 return wantRight ? baseFacesLeft : !baseFacesLeft
             }()
 
+            let secondaryMotion = stateMachine.secondaryMotionProfile(
+                for: bot.botId,
+                reduceMotion: reduceMotion,
+                now: now
+            )
+
             let hopOffset = pair.updateSprite(
                 bot: bot,
                 pack: pack,
@@ -1766,10 +2128,12 @@ final class StageController: PetSpriteViewDelegate {
                 peekOffsetX: currentPeekOffset,
                 badgeImage: badgeImage,
                 badgeKey: badgeKey,
-                preferredExtendedKey: usedExtended ? preferredExtKey : nil,
+                preferredExtendedKey: preferredExtKey,
                 facingMirrored: facingMirrored,
                 sessionCountBadgeImage: countBadgeImage,
-                sessionCountBadgeKey: countBadgeKey
+                sessionCountBadgeKey: countBadgeKey,
+                secondaryMotion: secondaryMotion,
+                preResolvedFrame: resolvedFrame
             )
 
             if isStageVisible,
@@ -1785,7 +2149,8 @@ final class StageController: PetSpriteViewDelegate {
                    isDark: isDark,
                    reduceMotion: reduceMotion,
                    now: now,
-                   cwdBasename: displayBot.cwdBasename
+                   cwdBasename: displayBot.cwdBasename,
+                   bubbleStyle: cfg.bubbleStyle
                ) {
                 plannedBubbles[bot.botId] = plan
             }
@@ -1801,7 +2166,8 @@ final class StageController: PetSpriteViewDelegate {
                 bot: displayBot,
                 language: cfg.language,
                 isDark: isDark,
-                cwdBasename: displayBot.cwdBasename
+                cwdBasename: displayBot.cwdBasename,
+                bubbleStyle: cfg.bubbleStyle
             )
         }
 
@@ -1809,15 +2175,355 @@ final class StageController: PetSpriteViewDelegate {
         if !petWindows.isEmpty {
             isFullscreenHidden = cfg.hideInFullscreen && petWindows.values.allSatisfy { $0.isFullscreenSuppressed }
         }
+        if syncPreview {
+            syncPreviewOverlay(now: now)
+        }
+    }
+
+    // MARK: - Ephemeral Desktop Pet Preview / Try-On (Zero Config Mutation)
+
+    /// Briefly previews an installed pet appearance on desktop for `target` without mutating config,
+    /// persisted state, or live sessions. Safe when the bot has no active session and under rapid switching.
+    @discardableResult
+    func previewPetAppearance(
+        target: PetTarget,
+        petPackId: String?,
+        displayName: String? = nil,
+        durationSec: Double = StagePreviewCoordinator.defaultDurationSec
+    ) -> UInt64 {
+        let request = StagePetPreviewRequest(
+            target: target,
+            petPackId: petPackId,
+            displayName: displayName,
+            durationSec: durationSec
+        )
+        let now = Date().timeIntervalSince1970
+        let hasLiveVisible = isStageVisible && stateMachine.orderedVisibleBots.contains(where: { $0.botId == request.entityId })
+        let result = previewCoordinator.beginPreview(
+            request: request,
+            hasLiveStageBot: hasLiveVisible,
+            now: now
+        )
+        if result.replaced?.entityId != result.state.entityId {
+            closePreviewWindowOnly()
+        }
+        previewFrameIndex = 0
+        previewFrameElapsed = 0.0
+        previewLastTickTime = now
+        schedulePreviewExpiryTimer(for: result.state, now: now)
+        if isStageVisible {
+            syncAllPetWindows(now: now)
+        } else {
+            syncPreviewOverlay(now: now)
+        }
+        ensurePreviewAnimationTimerIfNeeded(now: now)
+        return result.state.generation
+    }
+
+    /// Convenience overload accepting canonical `"orca:<slug>"`, bare Orca slug, or harness ID/alias.
+    @discardableResult
+    func previewPetAppearance(
+        botId: String,
+        petPackId: String?,
+        displayName: String? = nil,
+        durationSec: Double = StagePreviewCoordinator.defaultDurationSec
+    ) -> UInt64? {
+        guard let target = StagePreviewCoordinator.resolveTarget(from: botId) else {
+            return nil
+        }
+        return previewPetAppearance(
+            target: target,
+            petPackId: petPackId,
+            displayName: displayName,
+            durationSec: durationSec
+        )
+    }
+
+    /// Cancels an active preview and immediately restores the bot's saved appearance (or removes
+    /// the ephemeral preview window if there is no live session on stage).
+    func cancelPetPreview(target: PetTarget? = nil, generation: UInt64? = nil) {
+        guard previewCoordinator.cancelPreview(target: target, generation: generation) != nil else {
+            return
+        }
+        stopPreviewTimers()
+        closePreviewWindowOnly()
+        if isStageVisible {
+            syncAllPetWindows(now: Date().timeIntervalSince1970)
+        }
+    }
+
+    func cancelPetPreview(botId: String, generation: UInt64? = nil) {
+        guard let target = StagePreviewCoordinator.resolveTarget(from: botId) else {
+            return
+        }
+        cancelPetPreview(target: target, generation: generation)
+    }
+
+    /// Explicit restore alias for Settings Cancel/Close handlers. Never writes config or state.
+    func restorePetAppearanceAfterPreview(target: PetTarget? = nil) {
+        cancelPetPreview(target: target, generation: nil)
+    }
+
+    private func resolvePreviewPack(target: PetTarget, petPackId: String?, config: StageConfig) -> LoadedPetPack {
+        let previewConfig = StagePreviewCoordinator.previewConfig(
+            base: config,
+            target: target,
+            petPackId: petPackId
+        )
+        switch target {
+        case .harness(let harness):
+            return petResolver.resolveHarness(for: harness, config: previewConfig, orcaBotRegistry: botRegistry).pack
+        case .orcaBot(let rawSlug):
+            let entityId = StagePreviewCoordinator.canonicalEntityId(for: .orcaBot(botId: rawSlug))
+            let profile = botRegistry.profile(for: entityId, config: previewConfig)
+            return petResolver.resolvePack(for: profile, config: previewConfig)
+        }
+    }
+
+    /// Canonical managed-pack paths currently held by an active desktop try-on or a visible
+    /// live stage pet. SettingsModel rechecks this before confirmation and again before staging.
+    private func occupiedManagedPackPaths() -> Set<String> {
+        var paths = Set<String>()
+        let now = Date().timeIntervalSince1970
+        let config = stateMachine.config
+
+        if let preview = previewCoordinator.activePreview(at: now) {
+            let previewPack = resolvePreviewPack(
+                target: preview.target,
+                petPackId: preview.petPackId,
+                config: config
+            )
+            if let path = PetPackBindingResolver.userCanonicalPath(for: previewPack) {
+                paths.insert(path)
+            }
+        }
+
+        for bot in stateMachine.orderedVisibleBots {
+            if bot.isEphemeralGuide { continue }
+            let pack: LoadedPetPack
+            if let harness = bot.harness, bot.target == .harness(harness) {
+                pack = petResolver.resolveHarness(
+                    for: harness,
+                    config: config,
+                    orcaBotRegistry: botRegistry
+                ).pack
+            } else {
+                let profile = botRegistry.profile(for: bot.botId, config: config)
+                pack = petResolver.resolvePack(for: profile, config: config)
+            }
+            if let path = PetPackBindingResolver.userCanonicalPath(for: pack) {
+                paths.insert(path)
+            }
+        }
+        return paths
+    }
+
+    private func syncPreviewOverlay(now: Double) {
+        if let expired = previewCoordinator.expireIfNeeded(now: now) {
+            stopPreviewTimers()
+            closePreviewWindowOnly()
+            if isStageVisible && stateMachine.orderedVisibleBots.contains(where: { $0.botId == expired.entityId }) {
+                syncAllPetWindows(now: now, syncPreview: false)
+            }
+            return
+        }
+        guard let preview = previewCoordinator.activePreview(at: now) else {
+            closePreviewWindowOnly()
+            return
+        }
+        // If this bot is actively visible inside `petWindows`, its live window renders the overridden pack in-place.
+        if isStageVisible,
+           stateMachine.orderedVisibleBots.contains(where: { $0.botId == preview.entityId }),
+           petWindows[preview.entityId] != nil {
+            closePreviewWindowOnly()
+            return
+        }
+        // Never leak a preview window over a locked screen.
+        if OrcaWindowTracker.isScreenLocked() {
+            closePreviewWindowOnly()
+            return
+        }
+
+        let cfg = stateMachine.config
+        let spriteSize = CGSize(width: stateMachine.spriteWidth, height: stateMachine.spriteHeight)
+        let pack = resolvePreviewPack(target: preview.target, petPackId: preview.petPackId, config: cfg)
+        let activeFrame = NSScreen.main?.visibleFrame
+            ?? lastScreenFrames.first
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let pos: CGPoint = {
+            if let raw = stateMachine.rawPlacement(for: preview.entityId) {
+                let resolved = raw.resolvedPoint(orcaFrame: lastOrcaAppKitFrame)
+                let clamped = PetGeometry.clampAnchor(
+                    centerX: resolved.x,
+                    bottomY: resolved.y,
+                    spriteWidth: Double(spriteSize.width),
+                    spriteHeight: Double(spriteSize.height),
+                    screenFrames: lastScreenFrames.isEmpty ? [activeFrame] : lastScreenFrames
+                )
+                return CGPoint(x: clamped.x, y: clamped.y)
+            }
+            let effectiveEdge = SlotAllocator.effectiveDockEdge(for: cfg.displayMode, configured: cfg.dockEdge)
+            var occupiedScreenCenters: [String: Double] = [:]
+            if isStageVisible {
+                let defaultBaselineY: Double = {
+                    if cfg.displayMode == .desktop, let visibleFrame = lastScreenFrames.first {
+                        return SlotAllocator.desktopBaselineY(
+                            visibleFrame: visibleFrame,
+                            inset: StagePreviewCoordinator.desktopBottomInsetPt
+                        )
+                    }
+                    return SlotAllocator.freeRoamBaselineY(
+                        orcaAppKitFrame: lastOrcaAppKitFrame,
+                        spriteHeight: stateMachine.spriteHeight,
+                        dockEdge: effectiveEdge,
+                        bottomSafeInset: cfg.bottomSafeInset
+                    )
+                }()
+                for liveBot in stateMachine.orderedVisibleBots where liveBot.botId != preview.entityId {
+                    let livePos = screenPosition(for: liveBot, defaultBaselineY: defaultBaselineY)
+                    occupiedScreenCenters[liveBot.botId] = Double(livePos.x)
+                }
+            }
+            let slotX = StagePreviewCoordinator.resolvePreviewSlotX(
+                entityId: preview.entityId,
+                occupiedScreenCenters: occupiedScreenCenters,
+                stageMinX: Double(activeFrame.minX),
+                stageWidth: Double(activeFrame.width),
+                spriteWidth: Double(spriteSize.width),
+                dockEdge: effectiveEdge
+            )
+            let baselineY = SlotAllocator.desktopBaselineY(
+                visibleFrame: activeFrame,
+                inset: StagePreviewCoordinator.desktopBottomInsetPt
+            )
+            return CGPoint(x: Double(activeFrame.minX) + slotX, y: baselineY)
+        }()
+
+        let pair: PetWindowPair
+        if let existing = previewWindowPair, previewWindowEntityId == preview.entityId {
+            pair = existing
+        } else {
+            closePreviewWindowOnly()
+            let created = PetWindowPair(botId: preview.entityId, initialSize: spriteSize, delegate: self)
+            created.isPreviewClickThrough = true
+            previewWindowPair = created
+            previewWindowEntityId = preview.entityId
+            pair = created
+        }
+
+        let screenForPos = NSScreen.screens.first(where: { $0.frame.contains(pos) }) ?? NSScreen.main
+        pair.setSuppressedForFullscreen(cfg.hideInFullscreen && windowTracker.isFullscreen(on: screenForPos))
+        pair.setOptionPassthrough(false)
+
+        let profile = botRegistry.profile(for: preview.entityId, config: cfg)
+        let label = preview.displayName ?? profile.displayName
+        let dummyState = StageBotState.ephemeralPreview(
+            botId: preview.entityId,
+            displayName: label,
+            accentColorHex: profile.accentColorHex,
+            screenCenterX: Double(pos.x),
+            screenBottomY: Double(pos.y),
+            frameIndex: previewFrameIndex,
+            now: now
+        )
+        _ = pair.updateSprite(
+            bot: dummyState,
+            pack: pack,
+            spriteSize: spriteSize,
+            screenCenterX: Double(pos.x),
+            screenBottomY: Double(pos.y),
+            visible: true,
+            reduceMotion: shouldReduceMotion,
+            now: now
+        )
+        pair.hideBubble()
+        ensurePreviewAnimationTimerIfNeeded(now: now)
+    }
+
+    private func schedulePreviewExpiryTimer(for state: StagePetPreviewState, now: Double) {
+        previewExpiryTimer?.cancel()
+        let delay = max(0.05, state.expiresAt - now)
+        let gen = state.generation
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            self?.cancelPetPreview(target: nil, generation: gen)
+        }
+        timer.resume()
+        previewExpiryTimer = timer
+    }
+
+    private func ensurePreviewAnimationTimerIfNeeded(now: Double) {
+        guard previewWindowPair != nil else {
+            previewAnimationTimer?.cancel()
+            previewAnimationTimer = nil
+            return
+        }
+        guard previewAnimationTimer == nil else { return }
+        previewLastTickTime = now
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + .milliseconds(140), repeating: .milliseconds(140), leeway: .milliseconds(25))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            let tNow = Date().timeIntervalSince1970
+            guard let preview = self.previewCoordinator.activePreview(at: tNow) else {
+                self.stopPreviewTimers()
+                self.closePreviewWindowOnly()
+                return
+            }
+            let pack = self.resolvePreviewPack(
+                target: preview.target,
+                petPackId: preview.petPackId,
+                config: self.stateMachine.config
+            )
+            let durs = pack.durations(for: .idle)
+            let dt = max(0.001, min(0.5, tNow - self.previewLastTickTime))
+            self.previewLastTickTime = tNow
+            self.previewFrameElapsed += dt
+            if !durs.isEmpty {
+                let idx = self.previewFrameIndex % durs.count
+                let frameDur = max(0.08, durs[idx])
+                if self.previewFrameElapsed >= frameDur {
+                    self.previewFrameElapsed -= frameDur
+                    self.previewFrameIndex = (idx + 1) % durs.count
+                }
+            }
+            self.syncPreviewOverlay(now: tNow)
+        }
+        t.resume()
+        previewAnimationTimer = t
+    }
+
+    private func stopPreviewTimers() {
+        previewExpiryTimer?.cancel()
+        previewExpiryTimer = nil
+        previewAnimationTimer?.cancel()
+        previewAnimationTimer = nil
+    }
+
+    private func closePreviewWindowOnly() {
+        previewWindowPair?.close()
+        previewWindowPair = nil
+        previewWindowEntityId = nil
+    }
+
+    private func clearPreviewOverlay() {
+        _ = previewCoordinator.reset()
+        stopPreviewTimers()
+        closePreviewWindowOnly()
     }
 
     private func syncInteractionOverlay(now: Double, isDark: Bool) {
         let active = stateMachine.config.interactionEffectsEnabled ? stateMachine.activeInteractions(now: now) : []
         guard isStageVisible, !active.isEmpty else {
-            interactionOverlay.update(links: [], screenFrame: .zero, darkMode: isDark)
+            if lastOverlayHadLinks {
+                lastOverlayHadLinks = false
+                interactionOverlay.update(links: [], screenFrame: .zero, darkMode: isDark)
+            }
             return
         }
 
+        let reduceMotion = shouldReduceMotion
         var links: [InteractionVisualLink] = []
         var unionRect: CGRect? = nil
         for ix in active {
@@ -1830,14 +2536,20 @@ final class StageController: PetSpriteViewDelegate {
             let fromPt = fromPair.spriteCenterScreenPoint()
             let toPt = toPair.spriteCenterScreenPoint()
             let duration = max(0.1, ix.expiresAt - ix.startedAt)
-            let progress = CGFloat(min(max((now - ix.startedAt) / duration, 0.0), 1.0))
+            let p = min(max((now - ix.startedAt) / duration, 0.0), 1.0)
+            let senderBurst = (p >= 0.14 && p <= 0.42) ? sin(((p - 0.14) / 0.28) * .pi) : 0.0
+            let receiverBurst = (p >= 0.62 && p <= 0.90) ? sin(((p - 0.62) / 0.28) * .pi) : 0.0
             links.append(InteractionVisualLink(
                 id: ix.id,
                 fromPoint: fromPt,
                 toPoint: toPt,
                 kindRaw: ix.kind.rawValue,
-                progress: progress,
-                summary: ix.summary.isEmpty ? nil : ix.summary
+                progress: CGFloat(p),
+                summary: ix.summary.isEmpty ? nil : ix.summary,
+                phaseProgress: CGFloat(p),
+                senderBurst: CGFloat(senderBurst),
+                receiverBurst: CGFloat(receiverBurst),
+                reduceMotion: reduceMotion
             ))
             let pairBox = CGRect(
                 x: min(fromPt.x, toPt.x) - 64.0,
@@ -1849,9 +2561,13 @@ final class StageController: PetSpriteViewDelegate {
         }
 
         guard let frame = unionRect, !links.isEmpty else {
-            interactionOverlay.update(links: [], screenFrame: .zero, darkMode: isDark)
+            if lastOverlayHadLinks {
+                lastOverlayHadLinks = false
+                interactionOverlay.update(links: [], screenFrame: .zero, darkMode: isDark)
+            }
             return
         }
+        lastOverlayHadLinks = true
         interactionOverlay.alphaValue = isFullscreenHidden ? 0.0 : 1.0
         interactionOverlay.update(links: links, screenFrame: frame.integral, darkMode: isDark)
     }
@@ -1917,6 +2633,22 @@ final class StageController: PetSpriteViewDelegate {
         }
     }
 
+    private func currentDefaultBaselineY(config cfg: StageConfig) -> Double {
+        let effectiveEdge = SlotAllocator.effectiveDockEdge(for: cfg.displayMode, configured: cfg.dockEdge)
+        if cfg.displayMode == .desktop, let visibleFrame = lastScreenFrames.first {
+            return SlotAllocator.desktopBaselineY(
+                visibleFrame: visibleFrame,
+                inset: StagePreviewCoordinator.desktopBottomInsetPt
+            )
+        }
+        return SlotAllocator.freeRoamBaselineY(
+            orcaAppKitFrame: lastOrcaAppKitFrame,
+            spriteHeight: stateMachine.spriteHeight,
+            dockEdge: effectiveEdge,
+            bottomSafeInset: cfg.bottomSafeInset
+        )
+    }
+
     private func screenPosition(for bot: StageBotState, defaultBaselineY: Double) -> CGPoint {
         if bot.isDragging || bot.isAnchored {
             return CGPoint(x: bot.anchoredX, y: bot.anchoredY)
@@ -1932,9 +2664,30 @@ final class StageController: PetSpriteViewDelegate {
     }
 
     private func reloadAssetsAndBots(config: StageConfig, now: Double) {
+        let generation = petResolver.beginDiscoveryGeneration()
+        assetReloadQueue.async { [weak self] in
+            guard let self else { return }
+            let nextDiscovery = PetAssetLoader.discoverForStage(config: config, bundle: .main)
+            DispatchQueue.main.async {
+                guard self.petResolver.publishDiscovery(nextDiscovery, generation: generation) else {
+                    return
+                }
+                self.botRegistry.reloadFromDisk()
+                self.stateMachine.reloadResidents(now: now)
+                self.settingsModel?.applyPublishedPetDiscoveryRefresh()
+                self.syncRuntimeState(now: now)
+                if self.isStageVisible {
+                    self.syncAllPetWindows(now: now)
+                }
+            }
+        }
+    }
+
+    /// Refreshes residents, selection and stage after `SettingsModel` published a newer discovery
+    /// through the shared `PetResolver` (for example after moving a managed pack to the Trash).
+    private func refreshStageAfterPublishedDiscovery() {
+        let now = Date().timeIntervalSince1970
         botRegistry.reloadFromDisk()
-        let nextDiscovery = PetAssetLoader.discoverForStage(config: config, bundle: .main)
-        petResolver.updateDiscovery(nextDiscovery)
         stateMachine.reloadResidents(now: now)
         syncRuntimeState(now: now)
         if isStageVisible {
@@ -1963,6 +2716,13 @@ final class StageController: PetSpriteViewDelegate {
 
     func petView(_ view: PetSpriteView, didBeginDragAtScreenCenter center: CGPoint) {
         let now = Date().timeIntervalSince1970
+        let baselineY = currentDefaultBaselineY(config: stateMachine.config)
+        var frozen: [String: CGPoint] = [:]
+        for bot in stateMachine.orderedVisibleBots where bot.botId != view.botId {
+            frozen[bot.botId] = lastResolvedPositionsByBot[bot.botId]
+                ?? screenPosition(for: bot, defaultBaselineY: baselineY)
+        }
+        frozenStationaryPositionsDuringDrag = frozen
         smoothedPeekOffsetByBot[view.botId] = 0.0
         draggingBotId = view.botId
         updateInteractionGuard()
@@ -1987,25 +2747,71 @@ final class StageController: PetSpriteViewDelegate {
 
     func petView(_ view: PetSpriteView, didDropAtScreenCenter center: CGPoint) {
         let now = Date().timeIntervalSince1970
+        let cfg = stateMachine.config
+        let baselineY = currentDefaultBaselineY(config: cfg)
+        let stationaryPositions: [CGPoint] = stateMachine.orderedVisibleBots.compactMap { bot in
+            guard bot.botId != view.botId else { return nil }
+            return frozenStationaryPositionsDuringDrag[bot.botId]
+                ?? lastResolvedPositionsByBot[bot.botId]
+                ?? screenPosition(for: bot, defaultBaselineY: baselineY)
+        }
+        let spriteSize = CGSize(width: stateMachine.spriteWidth, height: stateMachine.spriteHeight)
+        let petWindowWidth = spriteSize.width + 2.0 * PetSpriteView.paddingX(for: spriteSize)
+        let petWindowHeight = spriteSize.height
+            + PetSpriteView.paddingTop(for: spriteSize)
+            + PetSpriteView.paddingBottom(for: spriteSize)
+        let shouldAttachToOrca: Bool = {
+            guard let bot = stateMachine.bots[view.botId] else { return false }
+            if let harness = bot.harness { return harness.isOrca }
+            if let harness = HarnessIdNormalizer.normalize(bot.botId) { return harness.isOrca }
+            return true
+        }()
+        let dropBoundingRect: CGRect? = {
+            guard shouldAttachToOrca,
+                  let orca = stateMachine.orcaAppKitFrame,
+                  orca.width >= 320.0,
+                  orca.height >= 200.0,
+                  orca.insetBy(dx: -40.0, dy: -40.0).contains(center) else {
+                return nil
+            }
+            return orca
+        }()
+        let resolvedDropCenter = SlotAllocator.resolveDropPosition(
+            droppedPosition: center,
+            stationaryPositions: stationaryPositions,
+            windowWidth: petWindowWidth,
+            windowHeight: petWindowHeight,
+            minHorizontalGap: 6.0,
+            screenFrames: lastScreenFrames,
+            boundingRect: dropBoundingRect
+        )
+
+        frozenStationaryPositionsDuringDrag.removeAll()
         stateMachine.endDrag(
             botId: view.botId,
-            screenCenterX: Double(center.x),
-            screenBottomY: Double(center.y),
+            screenCenterX: Double(resolvedDropCenter.x),
+            screenBottomY: Double(resolvedDropCenter.y),
             now: now
         )
-        if stateMachine.config.edgePeekEnabled {
+        let finalDropCenter: CGPoint = {
+            if let placement = stateMachine.bots[view.botId]?.placement {
+                return CGPoint(x: placement.anchorX, y: placement.anchorY)
+            }
+            return resolvedDropCenter
+        }()
+        if cfg.edgePeekEnabled {
             let spriteW = stateMachine.spriteWidth
             let spriteH = stateMachine.spriteHeight
             let petFrame = CGRect(
-                x: center.x - spriteW * 0.5,
-                y: center.y,
+                x: finalDropCenter.x - spriteW * 0.5,
+                y: finalDropCenter.y,
                 width: spriteW,
                 height: spriteH
             )
             let visibleFrames = lastScreenFrames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : lastScreenFrames
             let fullFrames = windowTracker.lastFullScreenFrames.isEmpty ? visibleFrames : windowTracker.lastFullScreenFrames
-            let targetVisible = PetGeometry.bestScreenFrame(for: center, frames: visibleFrames)
-            let targetFull = PetGeometry.bestScreenFrame(for: center, frames: fullFrames)
+            let targetVisible = PetGeometry.bestScreenFrame(for: finalDropCenter, frames: visibleFrames)
+            let targetFull = PetGeometry.bestScreenFrame(for: finalDropCenter, frames: fullFrames)
             let detectedEdge = WindowTrackerCore.detectEdgePeek(
                 petFrame: petFrame,
                 visibleFrame: targetVisible,
@@ -2025,6 +2831,7 @@ final class StageController: PetSpriteViewDelegate {
 
     func petViewDidCancelDrag(_ view: PetSpriteView) {
         let now = Date().timeIntervalSince1970
+        frozenStationaryPositionsDuringDrag.removeAll()
         stateMachine.cancelDrag(botId: view.botId, now: now)
         draggingBotId = nil
         updateInteractionGuard()
@@ -2135,8 +2942,11 @@ final class StageController: PetSpriteViewDelegate {
         }
         var dispatched = false
         if result.shouldSpeak {
+            // Unwrap internal `"orca:<slug>"` namespace to bare `<slug>` so external TTS servers
+            // and custom commands match the clicked Bot's real voice instead of falling back to `default_bot`.
+            let ttsBotSlug = HarnessIdNormalizer.orcaNamedBotSlug(from: result.botId) ?? result.botId
             dispatched = ttsSpeaker.speak(
-                botId: result.botId,
+                botId: ttsBotSlug,
                 text: result.phrase,
                 language: result.language,
                 emotion: result.emotion,

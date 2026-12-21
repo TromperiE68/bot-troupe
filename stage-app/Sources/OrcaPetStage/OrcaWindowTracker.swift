@@ -5,9 +5,11 @@ import Foundation
 import OrcaPetStageCore
 
 /// Live macOS running-process inspector backed by `NSWorkspace` and `libproc` (`PROC_PIDTBSDINFO` / `proc_pidpath`).
-/// Cross-checks `Info.plist` `CFBundleIdentifier` with `O_NOFOLLOW` so spoofed or helper processes are rejected.
+/// Cross-checks `Info.plist` `CFBundleIdentifier` with `O_NOFOLLOW` and caches hits per `(pid, startedAtMs, executablePath)`.
 final class LiveHostProcessInspector: HostProcessInspecting, @unchecked Sendable {
     private static let maxInfoPlistBytes = 262_144
+    private let cacheLock = NSLock()
+    private var bundleCache = InfoPlistBundleCache()
 
     func currentUserID() -> UInt32 {
         Darwin.getuid()
@@ -15,13 +17,22 @@ final class LiveHostProcessInspector: HostProcessInspecting, @unchecked Sendable
 
     func runningCandidates() -> [HostProcessCandidate] {
         var result: [HostProcessCandidate] = []
+        var alivePIDs = Set<Int32>()
         let apps = NSWorkspace.shared.runningApplications
         result.reserveCapacity(apps.count)
+        alivePIDs.reserveCapacity(apps.count)
         for app in apps {
+            let pid = app.processIdentifier
+            if pid > 0 && !app.isTerminated {
+                alivePIDs.insert(pid)
+            }
             if let candidate = inspect(app: app) {
                 result.append(candidate)
             }
         }
+        cacheLock.lock()
+        bundleCache.prune(alivePIDs: alivePIDs)
+        cacheLock.unlock()
         return result
     }
 
@@ -56,6 +67,9 @@ final class LiveHostProcessInspector: HostProcessInspecting, @unchecked Sendable
                     isTerminated: false
                 )
             }
+            cacheLock.lock()
+            bundleCache.invalidate(pid: pid)
+            cacheLock.unlock()
             return nil
         }
 
@@ -75,7 +89,23 @@ final class LiveHostProcessInspector: HostProcessInspecting, @unchecked Sendable
         let infoPlistBundleId: String?
         if let executablePath,
            let appURL = WindowTrackerCore.topLevelInteractiveAppURL(forExecutablePath: executablePath) {
-            infoPlistBundleId = Self.readInfoPlistBundleIdentifier(forAppURL: appURL)
+            let cacheKey = InfoPlistBundleCacheKey(
+                pid: pid,
+                startedAtMs: startedAtMs,
+                executablePath: executablePath
+            )
+            cacheLock.lock()
+            let cached = bundleCache.lookup(for: cacheKey)
+            cacheLock.unlock()
+            if let hit = cached {
+                infoPlistBundleId = hit
+            } else {
+                let loaded = Self.readInfoPlistBundleIdentifier(forAppURL: appURL)
+                cacheLock.lock()
+                bundleCache.store(bundleId: loaded, for: cacheKey)
+                cacheLock.unlock()
+                infoPlistBundleId = loaded
+            }
         } else {
             infoPlistBundleId = nil
         }
@@ -148,46 +178,120 @@ final class LiveHostAppActivator: HostAppActivating, @unchecked Sendable {
     }
 }
 
-final class OrcaWindowTracker {
+final class OrcaWindowTracker: @unchecked Sendable {
     static let orcaBundleID = "com.stablyai.orca"
+
+    private struct ScreenGeometry: Equatable, Sendable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+        let safeAreaTop: CGFloat
+        let displayID: CGDirectDisplayID?
+    }
+
+    private struct ScreenGeometrySnapshot: Equatable, Sendable {
+        let screens: [ScreenGeometry]
+        let primaryScreenHeight: CGFloat
+        let activeVisibleFrame: CGRect?
+        let activeDisplayID: CGDirectDisplayID?
+
+        var visibleFrames: [CGRect] { screens.map(\.visibleFrame) }
+        var fullFrames: [CGRect] { screens.map(\.frame) }
+
+        static let fallback = ScreenGeometrySnapshot(
+            screens: [],
+            primaryScreenHeight: 1080.0,
+            activeVisibleFrame: nil,
+            activeDisplayID: nil
+        )
+    }
+
+    private struct TrackerState {
+        var currentIntervalMs: Int = 350
+        var isEnabled: Bool = true
+        var hasActiveBots: Bool = false
+        var hostMode: HostMode = .hosts
+        var displayMode: DisplayMode = .follow
+        var currentSnapshot: Snapshot? = nil
+        var customHostApps: [String] = []
+        var hideInFullscreen: Bool = true
+        var behaviorPolicy: StageBehaviorRuntimePolicy = .init()
+        var isInteracting: Bool = false
+        var interactionGraceUntil: Double = 0.0
+        var wasHostFrontmost: Bool = false
+        var lastActiveHostPID: Int32? = nil
+        var lastHostFrame: CGRect? = nil
+        var frameMotionBurstUntil: Double = 0.0
+        var screenGeometry: ScreenGeometrySnapshot = .fallback
+        var displayDeduper: DisplayDecisionDeduper = DisplayDecisionDeduper()
+        var legacyLastEmittedDecision: WindowTrackDecision? = nil
+        var legacyLastEmittedScreens: [CGRect]? = nil
+        var pollGeneration: UInt64 = 0
+        var isStopped: Bool = true
+        var isPollRunning: Bool = false
+        var hasPendingPoll: Bool = false
+        var pendingPollForce: Bool = false
+        var lastDecision = WindowTrackDecision(
+            visible: false,
+            orcaFrontmost: false,
+            orcaAppKitFrame: nil,
+            stageAppKitFrame: nil,
+            reason: "initializing"
+        )
+        var lastDisplayDecision: StageDisplayDecision? = nil
+        var lastScreenFrames: [CGRect] = []
+        var lastFullScreenFrames: [CGRect] = []
+        var fullscreenDisplayIDs: Set<CGDirectDisplayID> = []
+        var isFullscreenHidden: Bool = false
+    }
 
     var onDecision: ((WindowTrackDecision, [CGRect]) -> Void)?
     var onDisplayDecision: ((StageDisplayDecision, [CGRect]) -> Void)?
 
     private let processInspector: HostProcessInspecting
     private let appActivator: HostAppActivating
-    private var timer: DispatchSourceTimer?
-    private var currentIntervalMs: Int = 350
-    private var isEnabled: Bool = true
-    private var hasActiveBots: Bool = false
-    private var hostMode: HostMode = .hosts
-    private var displayMode: DisplayMode = .follow
-    private var currentSnapshot: Snapshot? = nil
-    private var customHostApps: [String] = []
-    private var hideInFullscreen: Bool = true
-    private var isInteracting: Bool = false
-    private var interactionGraceUntil: Double = 0.0
-    private var wasHostFrontmost: Bool = false
-    private var lastActiveHostPID: Int32? = nil
-    private var lastHostFrame: CGRect?
-    private var frameMotionBurstUntil: Double = 0.0
     private let ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
+    private let pollQueue = DispatchQueue(label: "com.orca-pet-stage.window-tracker.poll", qos: .utility)
+    private let stateLock = NSLock()
+    private var state = TrackerState()
+    private var timer: DispatchSourceTimer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
 
-    public private(set) var lastDecision = WindowTrackDecision(
-        visible: false,
-        orcaFrontmost: false,
-        orcaAppKitFrame: nil,
-        stageAppKitFrame: nil,
-        reason: "initializing"
-    )
-    public private(set) var lastDisplayDecision: StageDisplayDecision? = nil
+    public var lastDecision: WindowTrackDecision {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.lastDecision
+    }
 
-    public private(set) var lastScreenFrames: [CGRect] = []
-    public private(set) var lastFullScreenFrames: [CGRect] = []
-    public private(set) var fullscreenDisplayIDs: Set<CGDirectDisplayID> = []
-    public private(set) var isFullscreenHidden: Bool = false
+    public var lastDisplayDecision: StageDisplayDecision? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.lastDisplayDecision
+    }
+
+    public var lastScreenFrames: [CGRect] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.lastScreenFrames
+    }
+
+    public var lastFullScreenFrames: [CGRect] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.lastFullScreenFrames
+    }
+
+    public var fullscreenDisplayIDs: Set<CGDirectDisplayID> {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.fullscreenDisplayIDs
+    }
+
+    public var isFullscreenHidden: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.isFullscreenHidden
+    }
 
     init(
         processInspector: HostProcessInspecting = LiveHostProcessInspector(),
@@ -195,6 +299,11 @@ final class OrcaWindowTracker {
     ) {
         self.processInspector = processInspector
         self.appActivator = appActivator
+    }
+
+    deinit {
+        timer?.cancel()
+        timer = nil
     }
 
     static func isScreenLocked() -> Bool {
@@ -205,12 +314,17 @@ final class OrcaWindowTracker {
     }
 
     func isFullscreen(on screen: NSScreen?) -> Bool {
-        guard !fullscreenDisplayIDs.isEmpty else { return false }
-        guard let screen else { return isFullscreenHidden }
+        let (ids, hidden): (Set<CGDirectDisplayID>, Bool) = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return (state.fullscreenDisplayIDs, state.isFullscreenHidden)
+        }()
+        guard !ids.isEmpty else { return false }
+        guard let screen else { return hidden }
         guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
             return false
         }
-        return fullscreenDisplayIDs.contains(CGDirectDisplayID(num.uint32Value))
+        return ids.contains(CGDirectDisplayID(num.uint32Value))
     }
 
     func start() {
@@ -225,7 +339,8 @@ final class OrcaWindowTracker {
         ]
         for name in names {
             let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.pollNow()
+                self?.refreshScreenGeometryIfOnMain()
+                self?.schedulePoll(force: false)
             }
             workspaceObservers.append(obs)
         }
@@ -236,17 +351,39 @@ final class OrcaWindowTracker {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.pollNow()
+            self?.refreshScreenGeometryIfOnMain()
+            self?.schedulePoll(force: false)
         }
         appObservers.append(screenObs)
 
+        stateLock.lock()
+        state.isStopped = false
+        state.pollGeneration &+= 1
+        state.displayDeduper.reset()
+        state.legacyLastEmittedDecision = nil
+        state.legacyLastEmittedScreens = nil
+        stateLock.unlock()
+
+        refreshScreenGeometryIfOnMain()
         rescheduleTimer(intervalMs: 250)
-        pollNow()
+        schedulePoll(force: true)
     }
 
     func stop() {
-        timer?.cancel()
+        stateLock.lock()
+        state.isStopped = true
+        state.pollGeneration &+= 1
+        state.hasPendingPoll = false
+        state.pendingPollForce = false
+        state.displayDeduper.reset()
+        state.legacyLastEmittedDecision = nil
+        state.legacyLastEmittedScreens = nil
+        let activeTimer = timer
         timer = nil
+        stateLock.unlock()
+
+        activeTimer?.cancel()
+
         let nc = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers {
             nc.removeObserver(obs)
@@ -266,6 +403,7 @@ final class OrcaWindowTracker {
         hideInFullscreen: Bool? = nil,
         displayMode: DisplayMode? = nil
     ) {
+        stateLock.lock()
         let nextDisplayMode: DisplayMode
         let nextMode: HostMode
         if let displayMode {
@@ -275,25 +413,28 @@ final class OrcaWindowTracker {
             nextMode = hostMode
             nextDisplayMode = hostMode.displayMode
         } else {
-            nextMode = self.hostMode
-            nextDisplayMode = self.displayMode
+            nextMode = state.hostMode
+            nextDisplayMode = state.displayMode
         }
-        let nextCustom = customHostApps ?? self.customHostApps
-        let nextHideFS = hideInFullscreen ?? self.hideInFullscreen
-        let changed = (self.isEnabled != enabled)
-            || (self.hasActiveBots != hasActiveBots)
-            || (self.hostMode != nextMode)
-            || (self.displayMode != nextDisplayMode)
-            || (self.customHostApps != nextCustom)
-            || (self.hideInFullscreen != nextHideFS)
-        self.isEnabled = enabled
-        self.hasActiveBots = hasActiveBots
-        self.hostMode = nextMode
-        self.displayMode = nextDisplayMode
-        self.customHostApps = nextCustom
-        self.hideInFullscreen = nextHideFS
+        let nextCustom = customHostApps ?? state.customHostApps
+        let nextHideFS = hideInFullscreen ?? state.hideInFullscreen
+        let changed = (state.isEnabled != enabled)
+            || (state.hasActiveBots != hasActiveBots)
+            || (state.hostMode != nextMode)
+            || (state.displayMode != nextDisplayMode)
+            || (state.customHostApps != nextCustom)
+            || (state.hideInFullscreen != nextHideFS)
+        state.isEnabled = enabled
+        state.hasActiveBots = hasActiveBots
+        state.hostMode = nextMode
+        state.displayMode = nextDisplayMode
+        state.customHostApps = nextCustom
+        state.hideInFullscreen = nextHideFS
+        stateLock.unlock()
+
         if changed {
-            pollNow()
+            refreshScreenGeometryIfOnMain()
+            schedulePoll(force: false)
         }
     }
 
@@ -302,29 +443,39 @@ final class OrcaWindowTracker {
         displayMode: DisplayMode? = nil,
         enabled: Bool? = nil,
         customHostApps: [String]? = nil,
-        hideInFullscreen: Bool? = nil
+        hideInFullscreen: Bool? = nil,
+        behaviorPolicy: StageBehaviorRuntimePolicy? = nil,
+        pollImmediately: Bool = true
     ) {
-        let nextDisplay = displayMode ?? self.displayMode
-        let nextEnabled = enabled ?? self.isEnabled
-        let nextCustom = customHostApps ?? self.customHostApps
-        let nextHideFS = hideInFullscreen ?? self.hideInFullscreen
-        let changed = (self.currentSnapshot != snapshot)
-            || (self.displayMode != nextDisplay)
-            || (self.isEnabled != nextEnabled)
-            || (self.customHostApps != nextCustom)
-            || (self.hideInFullscreen != nextHideFS)
-        self.currentSnapshot = snapshot
-        self.displayMode = nextDisplay
-        self.hostMode = nextDisplay.defaultHostMode
-        self.isEnabled = nextEnabled
-        self.customHostApps = nextCustom
-        self.hideInFullscreen = nextHideFS
+        stateLock.lock()
+        let nextDisplay = displayMode ?? state.displayMode
+        let nextEnabled = enabled ?? state.isEnabled
+        let nextCustom = customHostApps ?? state.customHostApps
+        let nextHideFS = hideInFullscreen ?? state.hideInFullscreen
+        let nextPolicy = behaviorPolicy ?? state.behaviorPolicy
+        let changed = (state.currentSnapshot != snapshot)
+            || (state.displayMode != nextDisplay)
+            || (state.isEnabled != nextEnabled)
+            || (state.customHostApps != nextCustom)
+            || (state.hideInFullscreen != nextHideFS)
+            || (state.behaviorPolicy != nextPolicy)
+        state.currentSnapshot = snapshot
+        state.displayMode = nextDisplay
+        state.hostMode = nextDisplay.defaultHostMode
+        state.isEnabled = nextEnabled
+        state.customHostApps = nextCustom
+        state.hideInFullscreen = nextHideFS
+        state.behaviorPolicy = nextPolicy
         if let snapshot {
-            self.hasActiveBots = snapshot.totalActiveSessions > 0
+            state.hasActiveBots = snapshot.totalActiveSessions > 0
+                || !snapshot.activeInteractions.isEmpty
                 || snapshot.harnesses.contains { $0.urgency.isActive || $0.pinnedAlwaysVisible }
         }
-        if changed {
-            pollNow()
+        stateLock.unlock()
+
+        if changed && pollImmediately {
+            refreshScreenGeometryIfOnMain()
+            schedulePoll(force: false)
         }
     }
 
@@ -332,50 +483,63 @@ final class OrcaWindowTracker {
     func evaluateDisplay(
         snapshot: Snapshot,
         displayMode: DisplayMode? = nil,
-        customHostApps: [String]? = nil
+        customHostApps: [String]? = nil,
+        behaviorPolicy: StageBehaviorRuntimePolicy? = nil
     ) -> StageDisplayDecision {
         let now = Date().timeIntervalSince1970
-        let mode = displayMode ?? self.displayMode
-        let effectiveCustom = customHostApps ?? self.customHostApps
-        let screens = NSScreen.screens
-        let primaryScreenHeight = Self.primaryScreenHeight(for: screens)
-        let activeScreen = Self.activeScreen(in: screens)
-        let activeVisibleFrame = activeScreen?.visibleFrame
-        let activeDisplayID = activeScreen.flatMap { Self.displayID(for: $0) }
+        let geometry = Thread.isMainThread ? captureScreenGeometrySnapshot() : currentScreenGeometrySnapshot()
+
+        stateLock.lock()
+        if Thread.isMainThread {
+            state.screenGeometry = geometry
+            state.lastScreenFrames = geometry.visibleFrames
+            state.lastFullScreenFrames = geometry.fullFrames
+        }
+        let mode = displayMode ?? state.displayMode
+        let effectiveCustom = customHostApps ?? state.customHostApps
+        let effectivePolicy = behaviorPolicy ?? state.behaviorPolicy
+        let enabled = state.isEnabled
+        let hideFS = state.hideInFullscreen
+        let effectiveInteracting = state.isInteracting || (now < state.interactionGraceUntil)
+        let wasHostFrontmost = state.wasHostFrontmost
+        let lastActiveHostPID = state.lastActiveHostPID
+        stateLock.unlock()
+
         let frontCandidate = processInspector.frontmostCandidate()
         let running = processInspector.runningCandidates()
         let locked = Self.isScreenLocked()
-        let needSnapshots = isEnabled && !locked && (mode == .follow || hideInFullscreen)
+        let needSnapshots = enabled && !locked && (mode == .follow || hideFS)
         let snapshots = needSnapshots ? fetchWindowSnapshots() : []
-        let fsIDs = hideInFullscreen && isEnabled && !locked
+        let fsIDs = hideFS && enabled && !locked
             ? computeFullscreenDisplayIDs(
-                screens: screens,
+                screens: geometry.screens,
                 frontPID: frontCandidate?.pid,
                 frontBundleId: frontCandidate?.infoPlistBundleId ?? frontCandidate?.bundleId,
                 snapshots: snapshots,
-                primaryScreenHeight: primaryScreenHeight,
+                primaryScreenHeight: geometry.primaryScreenHeight,
                 customHostApps: effectiveCustom
             )
             : []
-        let isActiveFullscreen = activeDisplayID.map { fsIDs.contains($0) } ?? !fsIDs.isEmpty
-        let effectiveInteracting = isInteracting || (now < interactionGraceUntil)
+        let isActiveFullscreen = geometry.activeDisplayID.map { fsIDs.contains($0) } ?? !fsIDs.isEmpty
 
         let context = StageDisplayContext(
             displayMode: mode,
-            enabled: isEnabled,
+            enabled: enabled,
             frontmost: frontCandidate,
             runningCandidates: running,
             windows: snapshots,
             ownPID: ownPID,
             currentUID: processInspector.currentUserID(),
-            primaryScreenHeight: primaryScreenHeight,
-            activeScreenVisibleFrame: activeVisibleFrame,
+            primaryScreenHeight: geometry.primaryScreenHeight,
+            activeScreenVisibleFrame: geometry.activeVisibleFrame,
             isScreenLocked: locked,
             isFullscreenOccluded: isActiveFullscreen,
             customHostApps: effectiveCustom,
             isInteracting: effectiveInteracting,
             wasHostFrontmost: wasHostFrontmost,
-            previousActiveHostPID: lastActiveHostPID
+            previousActiveHostPID: lastActiveHostPID,
+            keepVisibleWhileWorkingEntityIds: effectivePolicy.keepVisibleWhileWorkingEntityIds(in: snapshot),
+            maxVisiblePets: effectivePolicy.maxVisiblePets
         )
         return WindowTrackerCore.evaluateDisplay(snapshot: snapshot, context: context)
     }
@@ -465,30 +629,91 @@ final class OrcaWindowTracker {
 
     func setInteracting(_ active: Bool, graceSec: Double = 0.15) {
         let now = Date().timeIntervalSince1970
+        stateLock.lock()
         if active {
-            isInteracting = true
-            interactionGraceUntil = max(interactionGraceUntil, now + graceSec)
+            state.isInteracting = true
+            state.interactionGraceUntil = max(state.interactionGraceUntil, now + graceSec)
         } else {
-            isInteracting = false
-            interactionGraceUntil = now + graceSec
+            state.isInteracting = false
+            state.interactionGraceUntil = now + graceSec
+        }
+        stateLock.unlock()
+    }
+
+    /// Triggers an asynchronous background poll (coalescing rapid bursts) on `pollQueue`.
+    /// Only delivers callbacks on `.main` when `DisplayDecisionDeduper` detects a material change (or `force` is true).
+    func pollNow(force: Bool = false) {
+        refreshScreenGeometryIfOnMain()
+        schedulePoll(force: force)
+    }
+
+    private func schedulePoll(force: Bool) {
+        stateLock.lock()
+        if state.isStopped {
+            stateLock.unlock()
+            return
+        }
+        if state.isPollRunning {
+            state.hasPendingPoll = true
+            state.pendingPollForce = state.pendingPollForce || force
+            stateLock.unlock()
+            return
+        }
+        state.isPollRunning = true
+        stateLock.unlock()
+
+        pollQueue.async { [weak self] in
+            self?.drainPollLoop(initialForce: force)
         }
     }
 
-    func pollNow() {
+    private func drainPollLoop(initialForce: Bool) {
+        var nextForce = initialForce
+        while true {
+            performBackgroundPoll(force: nextForce)
+            stateLock.lock()
+            if state.isStopped || !state.hasPendingPoll {
+                state.hasPendingPoll = false
+                state.pendingPollForce = false
+                state.isPollRunning = false
+                stateLock.unlock()
+                return
+            }
+            nextForce = state.pendingPollForce
+            state.hasPendingPoll = false
+            state.pendingPollForce = false
+            stateLock.unlock()
+        }
+    }
+
+    private func performBackgroundPoll(force: Bool) {
         let now = Date().timeIntervalSince1970
-        let screens = NSScreen.screens
-        let visibleFrames = screens.map { $0.visibleFrame }
-        lastScreenFrames = visibleFrames
-        lastFullScreenFrames = screens.map { $0.frame }
 
-        let primaryScreenHeight = Self.primaryScreenHeight(for: screens)
-        let activeScreen = Self.activeScreen(in: screens)
-        let activeScreenVisibleFrame = activeScreen?.visibleFrame
-        let activeDisplayID = activeScreen.flatMap { Self.displayID(for: $0) }
-        let effectiveInteracting = isInteracting || (now < interactionGraceUntil)
+        stateLock.lock()
+        if state.isStopped {
+            stateLock.unlock()
+            return
+        }
+        let generation = state.pollGeneration
+        let geometry = state.screenGeometry
+        let snapshot = state.currentSnapshot
+        let isEnabled = state.isEnabled
+        let hasActiveBots = state.hasActiveBots
+        let displayMode = state.displayMode
+        let hostMode = state.hostMode
+        let customHostApps = state.customHostApps
+        let hideInFullscreen = state.hideInFullscreen
+        let behaviorPolicy = state.behaviorPolicy
+        let effectiveInteracting = state.isInteracting || (now < state.interactionGraceUntil)
+        let wasHostFrontmost = state.wasHostFrontmost
+        let lastActiveHostPID = state.lastActiveHostPID
+        stateLock.unlock()
 
-        // v0.5.0 Snapshot-driven path when a snapshot is attached (Tracks 09/10/13).
-        if let snapshot = currentSnapshot {
+        let visibleFrames = geometry.visibleFrames
+        let fullFrames = geometry.fullFrames
+
+        // v0.5.0 Snapshot-driven path when a snapshot is attached.
+        if let snapshot {
             let locked = Self.isScreenLocked()
             let frontCandidate = processInspector.frontmostCandidate()
             let running = processInspector.runningCandidates()
@@ -496,18 +721,16 @@ final class OrcaWindowTracker {
             let snapshots = needSnapshots ? fetchWindowSnapshots() : []
             let nextFullscreenDisplayIDs = (hideInFullscreen && isEnabled && !locked)
                 ? computeFullscreenDisplayIDs(
-                    screens: screens,
+                    screens: geometry.screens,
                     frontPID: frontCandidate?.pid,
                     frontBundleId: frontCandidate?.infoPlistBundleId ?? frontCandidate?.bundleId,
                     snapshots: snapshots,
-                    primaryScreenHeight: primaryScreenHeight,
+                    primaryScreenHeight: geometry.primaryScreenHeight,
                     customHostApps: customHostApps
                 )
                 : []
-            fullscreenDisplayIDs = nextFullscreenDisplayIDs
-            isFullscreenHidden = !nextFullscreenDisplayIDs.isEmpty
 
-            let isActiveFullscreen = activeDisplayID.map { nextFullscreenDisplayIDs.contains($0) }
+            let isActiveFullscreen = geometry.activeDisplayID.map { nextFullscreenDisplayIDs.contains($0) }
                 ?? !nextFullscreenDisplayIDs.isEmpty
             let context = StageDisplayContext(
                 displayMode: displayMode,
@@ -517,31 +740,65 @@ final class OrcaWindowTracker {
                 windows: snapshots,
                 ownPID: ownPID,
                 currentUID: processInspector.currentUserID(),
-                primaryScreenHeight: primaryScreenHeight,
-                activeScreenVisibleFrame: activeScreenVisibleFrame,
+                primaryScreenHeight: geometry.primaryScreenHeight,
+                activeScreenVisibleFrame: geometry.activeVisibleFrame,
                 isScreenLocked: locked,
                 isFullscreenOccluded: isActiveFullscreen,
                 customHostApps: customHostApps,
                 isInteracting: effectiveInteracting,
                 wasHostFrontmost: wasHostFrontmost,
-                previousActiveHostPID: lastActiveHostPID
+                previousActiveHostPID: lastActiveHostPID,
+                keepVisibleWhileWorkingEntityIds: behaviorPolicy.keepVisibleWhileWorkingEntityIds(in: snapshot),
+                maxVisiblePets: behaviorPolicy.maxVisiblePets
             )
             let displayDecision = WindowTrackerCore.evaluateDisplay(snapshot: snapshot, context: context)
             let decision = displayDecision.windowDecision
-            updateTrackingMotionAndInterval(
+
+            let nextIntervalMs: Int?
+            let shouldEmit: Bool
+            stateLock.lock()
+            guard !state.isStopped, state.pollGeneration == generation else {
+                stateLock.unlock()
+                return
+            }
+            state.lastScreenFrames = visibleFrames
+            state.lastFullScreenFrames = fullFrames
+            state.fullscreenDisplayIDs = nextFullscreenDisplayIDs
+            state.isFullscreenHidden = !nextFullscreenDisplayIDs.isEmpty
+            state.lastDisplayDecision = displayDecision
+            state.lastDecision = decision
+            nextIntervalMs = updateTrackingMotionLocked(
                 now: now,
                 decision: decision,
                 isStandaloneMode: (displayMode == .desktop),
                 hasActivity: displayDecision.visible
             )
-            lastDisplayDecision = displayDecision
-            lastDecision = decision
-            onDisplayDecision?(displayDecision, visibleFrames)
-            onDecision?(decision, visibleFrames)
+            shouldEmit = state.displayDeduper.shouldEmit(
+                decision: displayDecision,
+                screenFrames: visibleFrames,
+                fullscreenDisplayIDs: nextFullscreenDisplayIDs,
+                force: force
+            )
+            stateLock.unlock()
+
+            if let nextIntervalMs {
+                rescheduleTimer(intervalMs: nextIntervalMs)
+            }
+            if shouldEmit {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    let stillValid = !self.state.isStopped && self.state.pollGeneration == generation
+                    self.stateLock.unlock()
+                    guard stillValid else { return }
+                    self.onDisplayDecision?(displayDecision, visibleFrames)
+                    self.onDecision?(decision, visibleFrames)
+                }
+            }
             return
         }
 
-        // Legacy path preserved for existing StageController callers until Track 13 wires Snapshot updates.
+        // Legacy path preserved for callers without a Snapshot attached.
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontPID = frontApp?.processIdentifier
         let matchedHosts: [RunningHostApp]
@@ -581,16 +838,14 @@ final class OrcaWindowTracker {
 
         let nextFullscreenDisplayIDs = (hideInFullscreen && isEnabled && hasActiveBots)
             ? computeFullscreenDisplayIDs(
-                screens: screens,
+                screens: geometry.screens,
                 frontPID: frontPID,
                 frontBundleId: frontApp?.bundleIdentifier,
                 snapshots: snapshots,
-                primaryScreenHeight: primaryScreenHeight,
+                primaryScreenHeight: geometry.primaryScreenHeight,
                 customHostApps: customHostApps
             )
             : []
-        fullscreenDisplayIDs = nextFullscreenDisplayIDs
-        isFullscreenHidden = !nextFullscreenDisplayIDs.isEmpty
 
         let decision = WindowTrackerCore.evaluateHost(
             windows: snapshots,
@@ -601,26 +856,67 @@ final class OrcaWindowTracker {
             ownPID: ownPID,
             enabled: isEnabled,
             hasActiveBots: hasActiveBots,
-            primaryScreenHeight: primaryScreenHeight,
-            activeScreenVisibleFrame: activeScreenVisibleFrame,
+            primaryScreenHeight: geometry.primaryScreenHeight,
+            activeScreenVisibleFrame: geometry.activeVisibleFrame,
             isInteracting: effectiveInteracting,
             wasHostFrontmost: wasHostFrontmost,
             previousActiveHostPID: lastActiveHostPID
         )
 
-        updateTrackingMotionAndInterval(
+        let roundedScreens = visibleFrames.map {
+            CGRect(
+                x: $0.origin.x.rounded(),
+                y: $0.origin.y.rounded(),
+                width: $0.size.width.rounded(),
+                height: $0.size.height.rounded()
+            )
+        }
+        let nextIntervalMs: Int?
+        let shouldEmit: Bool
+        stateLock.lock()
+        guard !state.isStopped, state.pollGeneration == generation else {
+            stateLock.unlock()
+            return
+        }
+        state.lastScreenFrames = visibleFrames
+        state.lastFullScreenFrames = fullFrames
+        state.fullscreenDisplayIDs = nextFullscreenDisplayIDs
+        state.isFullscreenHidden = !nextFullscreenDisplayIDs.isEmpty
+        state.lastDisplayDecision = nil
+        state.lastDecision = decision
+        nextIntervalMs = updateTrackingMotionLocked(
             now: now,
             decision: decision,
             isStandaloneMode: (hostMode == .standalone),
             hasActivity: hasActiveBots
         )
-        lastDisplayDecision = nil
-        lastDecision = decision
-        onDecision?(decision, visibleFrames)
+        let unchanged = !force
+            && state.legacyLastEmittedDecision == decision
+            && state.legacyLastEmittedScreens == roundedScreens
+        shouldEmit = !unchanged
+        if shouldEmit {
+            state.legacyLastEmittedDecision = decision
+            state.legacyLastEmittedScreens = roundedScreens
+        }
+        stateLock.unlock()
+
+        if let nextIntervalMs {
+            rescheduleTimer(intervalMs: nextIntervalMs)
+        }
+        if shouldEmit {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let stillValid = !self.state.isStopped && self.state.pollGeneration == generation
+                self.stateLock.unlock()
+                guard stillValid else { return }
+                self.onDecision?(decision, visibleFrames)
+            }
+        }
     }
 
     private func computeFullscreenDisplayIDs(
-        screens: [NSScreen],
+        screens: [ScreenGeometry],
         frontPID: Int32?,
         frontBundleId: String?,
         snapshots: [CGWindowSnapshot],
@@ -643,12 +939,6 @@ final class OrcaWindowTracker {
 
         for screen in screens {
             let sFrame = screen.frame
-            let safeTop: CGFloat = {
-                if #available(macOS 12.0, *) {
-                    return screen.safeAreaInsets.top
-                }
-                return 0.0
-            }()
             let candidateWindow = frontAppKitWindows
                 .filter { $0.intersects(sFrame) }
                 .max { a, b in
@@ -667,11 +957,11 @@ final class OrcaWindowTracker {
                 frontBundleId: frontBundleId,
                 screenFrame: sFrame,
                 screenVisibleFrame: screen.visibleFrame,
-                safeAreaTop: safeTop,
+                safeAreaTop: screen.safeAreaTop,
                 dockHasFullOverlay: dockHasFullOverlay,
                 allowedHostBundleIds: allowedBundles
             ) {
-                if let displayID = Self.displayID(for: screen) {
+                if let displayID = screen.displayID {
                     nextFullscreenDisplayIDs.insert(displayID)
                 }
             }
@@ -679,29 +969,29 @@ final class OrcaWindowTracker {
         return nextFullscreenDisplayIDs
     }
 
-    private func updateTrackingMotionAndInterval(
+    private func updateTrackingMotionLocked(
         now: Double,
         decision: WindowTrackDecision,
         isStandaloneMode: Bool,
         hasActivity: Bool
-    ) {
-        if let nextFrame = decision.orcaAppKitFrame, let prevFrame = lastHostFrame {
+    ) -> Int? {
+        if let nextFrame = decision.orcaAppKitFrame, let prevFrame = state.lastHostFrame {
             if abs(nextFrame.minX - prevFrame.minX) >= 1.0
                 || abs(nextFrame.minY - prevFrame.minY) >= 1.0
                 || abs(nextFrame.width - prevFrame.width) >= 1.0
                 || abs(nextFrame.height - prevFrame.height) >= 1.0 {
-                frameMotionBurstUntil = now + 1.2
+                state.frameMotionBurstUntil = now + 1.2
             }
         }
-        lastHostFrame = decision.orcaAppKitFrame
+        state.lastHostFrame = decision.orcaAppKitFrame
         let isTrackedHost = (decision.activeHost != nil)
             && !isStandaloneMode
             && decision.activeHostPID != nil
-        wasHostFrontmost = isTrackedHost
+        state.wasHostFrontmost = isTrackedHost
         if let pid = decision.activeHostPID {
-            lastActiveHostPID = pid
+            state.lastActiveHostPID = pid
         } else if !isTrackedHost {
-            lastActiveHostPID = nil
+            state.lastActiveHostPID = nil
         }
 
         // Low-power adaptive polling:
@@ -711,16 +1001,59 @@ final class OrcaWindowTracker {
         let desiredMs: Int
         if isStandaloneMode {
             desiredMs = 1000
-        } else if isTrackedHost && isEnabled && hasActivity {
-            desiredMs = (now < frameMotionBurstUntil) ? 80 : 280
+        } else if isTrackedHost && state.isEnabled && hasActivity {
+            desiredMs = (now < state.frameMotionBurstUntil) ? 80 : 280
         } else if isTrackedHost {
             desiredMs = 320
         } else {
             desiredMs = 420
         }
-        if desiredMs != currentIntervalMs {
-            rescheduleTimer(intervalMs: desiredMs)
+        if desiredMs != state.currentIntervalMs {
+            return desiredMs
         }
+        return nil
+    }
+
+    private func currentScreenGeometrySnapshot() -> ScreenGeometrySnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.screenGeometry
+    }
+
+    private func refreshScreenGeometryIfOnMain() {
+        guard Thread.isMainThread else { return }
+        let snapshot = captureScreenGeometrySnapshot()
+        stateLock.lock()
+        state.screenGeometry = snapshot
+        state.lastScreenFrames = snapshot.visibleFrames
+        state.lastFullScreenFrames = snapshot.fullFrames
+        stateLock.unlock()
+    }
+
+    private func captureScreenGeometrySnapshot() -> ScreenGeometrySnapshot {
+        let screens = NSScreen.screens
+        let geometries = screens.map { screen -> ScreenGeometry in
+            let safeTop: CGFloat = {
+                if #available(macOS 12.0, *) {
+                    return screen.safeAreaInsets.top
+                }
+                return 0.0
+            }()
+            return ScreenGeometry(
+                frame: screen.frame,
+                visibleFrame: screen.visibleFrame,
+                safeAreaTop: safeTop,
+                displayID: Self.displayID(for: screen)
+            )
+        }
+        let primaryScreenHeight = Self.primaryScreenHeight(for: screens)
+        let activeScreen = Self.activeScreen(in: screens)
+        return ScreenGeometrySnapshot(
+            screens: geometries,
+            primaryScreenHeight: primaryScreenHeight,
+            activeVisibleFrame: activeScreen?.visibleFrame,
+            activeDisplayID: activeScreen.flatMap { Self.displayID(for: $0) }
+        )
     }
 
     private static func primaryScreenHeight(for screens: [NSScreen]) -> CGFloat {
@@ -746,19 +1079,29 @@ final class OrcaWindowTracker {
     }
 
     private func rescheduleTimer(intervalMs: Int) {
-        currentIntervalMs = intervalMs
-        timer?.cancel()
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(
+        let nextTimer = DispatchSource.makeTimerSource(queue: pollQueue)
+        nextTimer.schedule(
             deadline: .now() + .milliseconds(intervalMs),
             repeating: .milliseconds(intervalMs),
             leeway: .milliseconds(min(40, intervalMs / 5))
         )
-        t.setEventHandler { [weak self] in
-            self?.pollNow()
+        nextTimer.setEventHandler { [weak self] in
+            self?.schedulePoll(force: false)
         }
-        t.resume()
-        timer = t
+
+        stateLock.lock()
+        guard !state.isStopped else {
+            stateLock.unlock()
+            nextTimer.cancel()
+            return
+        }
+        state.currentIntervalMs = intervalMs
+        let oldTimer = timer
+        timer = nextTimer
+        stateLock.unlock()
+
+        oldTimer?.cancel()
+        nextTimer.resume()
     }
 
     private func fetchWindowSnapshots() -> [CGWindowSnapshot] {

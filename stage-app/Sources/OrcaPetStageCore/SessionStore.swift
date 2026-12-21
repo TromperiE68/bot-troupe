@@ -460,6 +460,11 @@ private struct SessionRecord {
     var generation: UInt64?
     var isVerifiedGenerationEvent: Bool
     var isLegacyIsolated: Bool
+    var isStructuredWorker: Bool = false
+    /// Consecutive authenticated Orca `sync` snapshots that omitted this session after the grace window.
+    var consecutiveSyncMisses: Int = 0
+    /// Continuous timestamp (ms) of the last counted `sync` omission, enforcing minimum inter-poll spacing.
+    var lastSyncMissContinuousMs: Int64? = nil
 
     var arbitrationKey: SessionAggregationPolicy.ArbitrationKey {
         SessionAggregationPolicy.ArbitrationKey(
@@ -631,6 +636,7 @@ public final class SessionStore: @unchecked Sendable {
     private var supersededConnectionIds: [String: UInt64] = [:]
     private var retiredGenerationFloorWallMs: [HarnessID: Int64] = [:]
     private var disconnectedAtWallMs: [HarnessID: Int64] = [:]
+    private var orcaExplicitlyDisconnected: Bool = false
 
     private var activeInteractions: [String: InteractionRecord] = [:]
     private var speechOverlays: [PetTarget: SpeechOverlayRecord] = [:]
@@ -1161,6 +1167,16 @@ public final class SessionStore: @unchecked Sendable {
         applySync(sync, reading: clock.now(), context: context)
     }
 
+    /// Grace period (ms) after a session's last v2 event before an authenticated `sync` omission counts as a miss.
+    /// Protects freshly started sessions and in-flight races against `sync` snapshots taken before turn start.
+    public static let syncReconcileGraceAfterEventMs: Int64 = 10_000
+    /// Minimum continuous spacing (ms) between two `sync` omissions to count as distinct consecutive polls
+    /// (matches the plugin's 10s reconcile interval with jitter headroom).
+    public static let syncReconcileMinMissSpacingMs: Int64 = 8_000
+    /// Consecutive distinct `sync` omissions required before reconciling a generation-bound `.orca` `working`
+    /// session whose completion event was lost (tolerates single transient `agents.list` failures).
+    public static let syncReconcileConsecutiveMissThreshold: Int = 2
+
     private func applySync(
         _ sync: LegacySyncPayload,
         reading: SessionClockReading,
@@ -1173,25 +1189,41 @@ public final class SessionStore: @unchecked Sendable {
             }
 
             let baseWallMs = sync.occurredAtMs ?? reading.wallMs
+            let syncAgeMs = SessionMath.saturatingSub(reading.wallMs, baseWallMs)
+            guard syncAgeMs >= -limits.maxFutureSkewMs && syncAgeMs <= limits.maxEventAgeMs else {
+                return buildSnapshotLocked(reading: reading, context: context)
+            }
+            let syncObservationCont = SessionMath.saturatingSub(reading.continuousMs, max(0, syncAgeMs))
+
             if sync.focusedBotProvided {
-                focusedOrcaBot = sync.focusedBot
-            } else if let focused = sync.focusedBot {
-                focusedOrcaBot = focused
+                focusedOrcaBot = sync.focusedBot.flatMap { BotIdNormalizer.canonicalOrcaBotSlug(from: $0) }
+            } else if let focused = sync.focusedBot,
+                      let norm = BotIdNormalizer.canonicalOrcaBotSlug(from: focused) {
+                focusedOrcaBot = norm
             }
             if let engaged = sync.engagedBots {
                 var merged: [String: Int64] = [:]
                 for (botId, tsMs) in engaged {
-                    guard let norm = BotIdNormalizer.normalize(botId) else { continue }
+                    guard let norm = BotIdNormalizer.canonicalOrcaBotSlug(from: botId) else { continue }
                     merged[norm] = max(merged[norm] ?? 0, tsMs)
                 }
                 engagedOrcaBots = merged
             }
 
-            var syncedBotIds: Set<String> = []
+            var syncedActiveSessionKeys: Set<SessionKey> = []
+            var syncedWildcardBotIds: Set<String> = []
             for entry in sync.entries {
-                guard let botId = BotIdNormalizer.normalize(entry.bot) else { continue }
-                syncedBotIds.insert(botId)
+                guard let botId = BotIdNormalizer.canonicalOrcaBotSlug(from: entry.bot) else { continue }
                 let urgency = UrgencyLevel.from(state: entry.state)
+                let rawSession = entry.sessionId ?? "anon:sync:\(botId)"
+                let key = SessionKey(harness: .orca, sessionId: rawSession, botNamespace: botId)
+
+                if urgency == .working || urgency == .asking {
+                    syncedActiveSessionKeys.insert(key)
+                    if entry.sessionId == nil {
+                        syncedWildcardBotIds.insert(botId)
+                    }
+                }
 
                 // Rule: sync must NEVER overwrite or clear any known `asking` session for this bot.
                 let hasAskingForBot = activeSessions.values.contains {
@@ -1201,17 +1233,40 @@ public final class SessionStore: @unchecked Sendable {
                     continue
                 }
 
-                let rawSession = entry.sessionId ?? "anon:sync:\(botId)"
-                let key = SessionKey(harness: .orca, sessionId: rawSession, botNamespace: botId)
+                // Renew an existing generation-bound working session BEFORE checking entry.occurredAtMs age:
+                // Orca's `agents.list` reports `stateStartedAt` (fixed at turn start), so long-running tasks
+                // (>180s or >600s) MUST anchor heartbeat renewal to this live `sync` observation time.
+                if let existing = activeSessions[key], existing.connectionId != nil {
+                    if existing.urgency == .asking {
+                        continue
+                    }
+                    if existing.urgency == .working && urgency == .working {
+                        let refreshedExpires = SessionMath.saturatingAdd(syncObservationCont, urgency.ttlMs)
+                        var renewed = existing
+                        renewed.consecutiveSyncMisses = 0
+                        renewed.lastSyncMissContinuousMs = nil
+                        if refreshedExpires > (existing.expiresAtContinuousMs ?? 0) {
+                            renewed.expiresAtContinuousMs = refreshedExpires
+                        }
+                        activeSessions[key] = renewed
+                    }
+                    continue
+                }
+
                 let entryWallMs = entry.occurredAtMs ?? baseWallMs
                 let rawAgeMs = SessionMath.saturatingSub(reading.wallMs, entryWallMs)
-                if rawAgeMs < -limits.maxFutureSkewMs || rawAgeMs > limits.maxEventAgeMs {
+                if rawAgeMs < -limits.maxFutureSkewMs {
+                    continue
+                }
+                // For non-working entries or future-skewed entries, enforce maxEventAgeMs; for live active
+                // working/asking sync entries whose `stateStartedAt` predates maxEventAgeMs (long task),
+                // anchor TTL to `syncObservationCont` so already-running long tasks are still represented.
+                if urgency != .working && urgency != .asking && rawAgeMs > limits.maxEventAgeMs {
                     continue
                 }
 
                 if let existing = activeSessions[key] {
-                    // Never overwrite asking, any generation-bound session, or a newer non-sync real event.
-                    if existing.urgency == .asking || existing.connectionId != nil {
+                    if existing.urgency == .asking {
                         continue
                     }
                     if !existing.isFromSync && existing.wallOccurredAtMs >= entryWallMs {
@@ -1230,8 +1285,9 @@ public final class SessionStore: @unchecked Sendable {
                     continue
                 }
 
-                let transportAgeMs = max(0, rawAgeMs)
-                let effectiveCont = SessionMath.saturatingSub(reading.continuousMs, transportAgeMs)
+                let effectiveCont = (urgency == .working || urgency == .asking)
+                    ? syncObservationCont
+                    : SessionMath.saturatingSub(reading.continuousMs, max(0, rawAgeMs))
                 let expiresCont = SessionMath.saturatingAdd(effectiveCont, urgency.ttlMs)
                 guard expiresCont > reading.continuousMs else { continue }
 
@@ -1243,7 +1299,7 @@ public final class SessionStore: @unchecked Sendable {
                     cwdBasename: activeSessions[key]?.cwdBasename,
                     turnId: entry.turnId ?? activeSessions[key]?.turnId,
                     seq: activeSessions[key]?.seq,
-                    lastEventId: "sync:\(botId):\(entryWallMs)",
+                    lastEventId: "sync:\(botId):\(baseWallMs)",
                     wallOccurredAtMs: entryWallMs,
                     effectiveContinuousMs: effectiveCont,
                     expiresAtContinuousMs: expiresCont,
@@ -1261,22 +1317,279 @@ public final class SessionStore: @unchecked Sendable {
                 )
             }
 
-            // Only prune stale sync-originated non-asking, non-generation-bound Orca sessions missing from sync.entries.
+            // 1) Prune stale sync-originated non-asking, non-generation-bound Orca sessions missing from sync.entries
+            //    per session key (so same-Bot multi-session does not leak finished sibling sessions).
             let staleSyncKeys = activeSessions.compactMap { key, record -> SessionKey? in
-                guard key.harness == .orca, record.isFromSync, record.urgency != .asking, record.connectionId == nil else {
+                guard key.harness == .orca, record.isFromSync, !record.isStructuredWorker,
+                      record.urgency != .asking, record.connectionId == nil else {
                     return nil
                 }
                 guard let bot = key.botNamespace else { return nil }
-                return syncedBotIds.contains(bot) ? nil : key
+                if syncedActiveSessionKeys.contains(key) || syncedWildcardBotIds.contains(bot) {
+                    return nil
+                }
+                return key
             }
             for key in staleSyncKeys {
-                activeSessions.removeValue(forKey: key)
+                if let removed = activeSessions.removeValue(forKey: key) {
+                    _ = removeFoldedChildrenLocked(of: removed.key)
+                }
+            }
+
+            // 2) Reconcile generation-bound `.orca` `working` sessions whose completion (`done`) event was missed:
+            //    - Never touches `asking`, `done`, `failed`, or `isStructuredWorker` (`worker:*`) sessions.
+            //    - Requires BOTH post-event grace (`syncReconcileGraceAfterEventMs`) AND `syncReconcileConsecutiveMissThreshold`
+            //      distinct authenticated `sync` polls (`>= syncReconcileMinMissSpacingMs` apart) omitting this exact session.
+            //    - Tolerates single transient `agents.list` errors and preserves the 180s watchdog when `sync` stops arriving.
+            var missingKeysToReconcile: [(SessionKey, SessionRecord)] = []
+            for (key, var record) in activeSessions {
+                guard key.harness == .orca,
+                      !record.isFromSync,
+                      !record.isStructuredWorker,
+                      record.connectionId != nil,
+                      record.urgency == .working,
+                      let bot = key.botNamespace else {
+                    continue
+                }
+                if syncedActiveSessionKeys.contains(key) || syncedWildcardBotIds.contains(bot) {
+                    if record.consecutiveSyncMisses != 0 || record.lastSyncMissContinuousMs != nil {
+                        record.consecutiveSyncMisses = 0
+                        record.lastSyncMissContinuousMs = nil
+                        activeSessions[key] = record
+                    }
+                    continue
+                }
+                // Respect grace period after last v2 event (avoids racing newly started or actively tool-calling sessions).
+                guard SessionMath.saturatingSub(syncObservationCont, record.effectiveContinuousMs) >= Self.syncReconcileGraceAfterEventMs else {
+                    continue
+                }
+                // Enforce minimum spacing between distinct sync polls so bursty/back-to-back syncs count as at most 1 miss.
+                if let lastMiss = record.lastSyncMissContinuousMs,
+                   SessionMath.saturatingSub(syncObservationCont, lastMiss) < Self.syncReconcileMinMissSpacingMs {
+                    continue
+                }
+                record.consecutiveSyncMisses += 1
+                record.lastSyncMissContinuousMs = syncObservationCont
+                if record.consecutiveSyncMisses >= Self.syncReconcileConsecutiveMissThreshold {
+                    missingKeysToReconcile.append((key, record))
+                } else {
+                    activeSessions[key] = record
+                }
+            }
+            for (key, record) in missingKeysToReconcile {
+                if let removed = activeSessions.removeValue(forKey: key) {
+                    _ = removeFoldedChildrenLocked(of: removed.key)
+                }
+                // Record an `.expired` tombstone anchored at the old turn's wall timestamp so older stale replays
+                // are rejected while any genuinely newer turn on the same `sessionId` is accepted immediately.
+                recordSessionTombstoneLocked(
+                    key: key,
+                    wallMs: record.wallOccurredAtMs,
+                    turnId: record.turnId,
+                    seq: record.seq,
+                    reason: .expired,
+                    connectionId: record.connectionId,
+                    generation: record.generation,
+                    reading: reading
+                )
             }
 
             return buildSnapshotLocked(reading: reading, context: context)
         }
         notifyChangeOutsideLock(snap)
         return snap
+    }
+
+    /// True strictly when `.orca` was explicitly disconnected or uninstalled by the user
+    /// and has not yet begun a new pending handshake or verified connection.
+    /// Cold-start `pendingHandshake` returns `false`.
+    public var isOrcaExplicitlyDisconnected: Bool {
+        queue.sync { orcaExplicitlyDisconnected }
+    }
+
+    /// Clears ONLY derived `.orca` structured worker sessions without affecting other harnesses
+    /// or non-worker `.orca` sessions (e.g. Home Chat / asking).
+    @discardableResult
+    public func clearStructuredOrcaWorkers(
+        context: SnapshotContext = .default
+    ) -> (snapshot: Snapshot, changed: Bool) {
+        let reading = clock.now()
+        let result: (Snapshot, Bool) = queue.sync {
+            let sweep = sweepLocked(reading: reading, context: context, forceWake: false)
+            var changed = (sweep.expiredSessions > 0
+                || sweep.expiredFoldedChildren > 0
+                || sweep.promotedBufferedChildren > 0)
+            let workerKeys = activeSessions.compactMap { key, record -> SessionKey? in
+                (key.harness == .orca && record.isStructuredWorker) ? key : nil
+            }
+            for key in workerKeys {
+                activeSessions.removeValue(forKey: key)
+                changed = true
+            }
+            return (buildSnapshotLocked(reading: reading, context: context), changed)
+        }
+        if result.1 {
+            notifyChangeOutsideLock(result.0)
+        }
+        return result
+    }
+
+    /// Reconciles active local Orca structured workers attributed to their reliable dispatching Bots.
+    /// - Refuses writes and clears residual derived sessions while `.orca` is explicitly disconnected/uninstalled.
+    /// - Never mutates or forges Orca plugin handshake state (`connections[.orca]`).
+    /// - Never overwrites non-worker sessions (e.g. Home Chat / `asking` sessions).
+    /// - Keeps each active worker fresh while genuinely running; transitions ended workers cleanly
+    ///   to `.done` (succeeded), `.failed` (failed), or removes them immediately (stopped/abandoned/resting/expired).
+    /// - Returns `(snapshot, changed)` so periodic polls avoid unnecessary UI redraws when unchanged.
+    @discardableResult
+    public func reconcileStructuredOrcaWorkers(
+        activeWorkers: [OrcaStructuredWorkerRecord],
+        terminalOutcomesByDispatchId: [String: OrcaStructuredWorkerTerminalOutcome] = [:],
+        hostBinding: HostBinding? = nil,
+        context: SnapshotContext = .default
+    ) -> (snapshot: Snapshot, changed: Bool) {
+        let reading = clock.now()
+        let effectiveBinding = hostBinding ?? HostBinding(
+            bundleId: WindowTrackerCore.orcaBundleID,
+            pid: nil,
+            startedAtMs: nil,
+            confidence: .bundleOnly,
+            verified: true
+        )
+
+        let result: (Snapshot, Bool) = queue.sync {
+            let sweep = sweepLocked(reading: reading, context: context, forceWake: false)
+            var changed = (sweep.expiredSessions > 0
+                || sweep.expiredFoldedChildren > 0
+                || sweep.promotedBufferedChildren > 0)
+
+            // Reject all structured-worker injection while Orca is explicitly disconnected or uninstalled.
+            if orcaExplicitlyDisconnected {
+                let staleWorkerKeys = activeSessions.compactMap { key, record -> SessionKey? in
+                    (key.harness == .orca && record.isStructuredWorker) ? key : nil
+                }
+                for key in staleWorkerKeys {
+                    activeSessions.removeValue(forKey: key)
+                    changed = true
+                }
+                return (buildSnapshotLocked(reading: reading, context: context), changed)
+            }
+
+            var activeKeyToWorker: [SessionKey: OrcaStructuredWorkerRecord] = [:]
+            for worker in activeWorkers {
+                guard let botSlug = BotIdNormalizer.canonicalOrcaBotSlug(from: worker.botId),
+                      BotRegistry.isPersistable(botId: botSlug),
+                      !BotIdNormalizer.isGroupBotSlug(botSlug) else {
+                    continue
+                }
+                let key = SessionKey(harness: .orca, sessionId: worker.sessionId, botNamespace: botSlug)
+                if let prev = activeKeyToWorker[key] {
+                    if worker.occurredAtMs >= prev.occurredAtMs {
+                        activeKeyToWorker[key] = worker
+                    }
+                } else {
+                    activeKeyToWorker[key] = worker
+                }
+            }
+
+            // 1. Upsert / refresh currently running structured workers.
+            for (key, worker) in activeKeyToWorker {
+                let refreshedExpires = SessionMath.saturatingAdd(reading.continuousMs, UrgencyLevel.working.ttlMs)
+                if var existing = activeSessions[key] {
+                    // Never clobber an active non-worker session (e.g. Home Chat or asking).
+                    guard existing.isStructuredWorker else { continue }
+                    let wasWorking = (existing.urgency == .working)
+                    let dispatchChanged = (existing.turnId != worker.dispatchId)
+                    existing.state = .working
+                    existing.urgency = .working
+                    existing.activity = nil
+                    existing.cwdBasename = nil
+                    existing.turnId = worker.dispatchId
+                    existing.outcome = nil
+                    existing.lastEventId = "worker:\(worker.dispatchId):\(reading.wallMs)"
+                    existing.wallOccurredAtMs = max(existing.wallOccurredAtMs, worker.occurredAtMs)
+                    existing.effectiveContinuousMs = reading.continuousMs
+                    existing.expiresAtContinuousMs = max(existing.expiresAtContinuousMs ?? 0, refreshedExpires)
+                    existing.hostBinding = effectiveBinding
+                    activeSessions[key] = existing
+                    if !wasWorking || dispatchChanged {
+                        changed = true
+                    }
+                } else {
+                    guard activeSessions.count < limits.maxActiveSessions else { continue }
+                    let displayName = key.botNamespace.flatMap { context.orcaBotDisplayNames[$0] ?? context.orcaBotDisplayNames["\(HarnessIdNormalizer.orcaEntityPrefix)\($0)"] }
+                    activeSessions[key] = SessionRecord(
+                        key: key,
+                        state: .working,
+                        urgency: .working,
+                        activity: nil,
+                        cwdBasename: nil,
+                        turnId: worker.dispatchId,
+                        seq: nil,
+                        lastEventId: "worker:\(worker.dispatchId):\(reading.wallMs)",
+                        wallOccurredAtMs: max(1, worker.occurredAtMs),
+                        effectiveContinuousMs: reading.continuousMs,
+                        expiresAtContinuousMs: refreshedExpires,
+                        parentSessionId: nil,
+                        hostBinding: effectiveBinding,
+                        displayName: displayName,
+                        outcome: nil,
+                        toolCount: nil,
+                        bigTask: false,
+                        isFromSync: false,
+                        connectionId: nil,
+                        generation: nil,
+                        isVerifiedGenerationEvent: false,
+                        isLegacyIsolated: false,
+                        isStructuredWorker: true
+                    )
+                    changed = true
+                }
+            }
+
+            // 2. Transition previously active structured workers that left the active set.
+            let endedKeys = activeSessions.compactMap { key, record -> SessionKey? in
+                guard record.isStructuredWorker, record.urgency == .working else { return nil }
+                return activeKeyToWorker[key] == nil ? key : nil
+            }
+            for key in endedKeys {
+                guard var record = activeSessions[key] else { continue }
+                let outcome = record.turnId.flatMap { terminalOutcomesByDispatchId[$0] } ?? .cancelledOrStopped
+                switch outcome {
+                case .succeeded:
+                    record.state = .done
+                    record.urgency = .done
+                    record.outcome = .success
+                    record.lastEventId = "worker-done:\(record.turnId ?? key.sessionId):\(reading.wallMs)"
+                    record.wallOccurredAtMs = max(record.wallOccurredAtMs, reading.wallMs)
+                    record.effectiveContinuousMs = reading.continuousMs
+                    record.expiresAtContinuousMs = SessionMath.saturatingAdd(reading.continuousMs, UrgencyLevel.done.ttlMs)
+                    activeSessions[key] = record
+                    changed = true
+                case .failed:
+                    record.state = .failed
+                    record.urgency = .failed
+                    record.outcome = .failure
+                    record.lastEventId = "worker-fail:\(record.turnId ?? key.sessionId):\(reading.wallMs)"
+                    record.wallOccurredAtMs = max(record.wallOccurredAtMs, reading.wallMs)
+                    record.effectiveContinuousMs = reading.continuousMs
+                    record.expiresAtContinuousMs = SessionMath.saturatingAdd(reading.continuousMs, UrgencyLevel.failed.ttlMs)
+                    activeSessions[key] = record
+                    changed = true
+                case .cancelledOrStopped:
+                    activeSessions.removeValue(forKey: key)
+                    changed = true
+                }
+            }
+
+            let snap = buildSnapshotLocked(reading: reading, context: context)
+            return (snap, changed)
+        }
+
+        if result.1 {
+            notifyChangeOutsideLock(result.0)
+        }
+        return result
     }
 
     @discardableResult
@@ -1294,9 +1607,14 @@ public final class SessionStore: @unchecked Sendable {
     ) -> Snapshot {
         let snap = queue.sync { () -> Snapshot in
             _ = sweepLocked(reading: reading, context: context, forceWake: false)
-            if payload.source == .orca, payload.provenance.isAuthenticated, !payload.provenance.isSimulated, !payload.provenance.isReplay, let bot = payload.bot {
-                focusedOrcaBot = bot
-                engagedOrcaBots[bot] = max(engagedOrcaBots[bot] ?? 0, payload.occurredAtMs ?? reading.wallMs)
+            if payload.source == .orca,
+               payload.provenance.isAuthenticated,
+               !payload.provenance.isSimulated,
+               !payload.provenance.isReplay,
+               let bot = payload.bot,
+               let normBot = BotIdNormalizer.canonicalOrcaBotSlug(from: bot) {
+                focusedOrcaBot = normBot
+                engagedOrcaBots[normBot] = max(engagedOrcaBots[normBot] ?? 0, payload.occurredAtMs ?? reading.wallMs)
             }
             return buildSnapshotLocked(reading: reading, context: context)
         }
@@ -1472,6 +1790,9 @@ public final class SessionStore: @unchecked Sendable {
             } else if hadPreviousGeneration {
                 purgeRetiredGenerationStateLocked(harness: harness, newGeneration: newGeneration, reading: reading)
             }
+            if harness == .orca {
+                orcaExplicitlyDisconnected = false
+            }
             connections[harness] = ConnectionRecord(
                 state: .pendingHandshake,
                 connectionId: trimmed,
@@ -1553,6 +1874,10 @@ public final class SessionStore: @unchecked Sendable {
         return snap
     }
 
+    /// Resets transient session, tombstone, dedup, and connection state.
+    /// Intentionally preserves `orcaExplicitlyDisconnected` so resetting Stage defaults never bypasses
+    /// an explicit user disconnect or hook uninstall; only an explicit reconnect (`beginPendingHandshake`)
+    /// clears `orcaExplicitlyDisconnected`.
     @discardableResult
     public func resetAll(context: SnapshotContext = .default) -> Snapshot {
         let reading = clock.now()
@@ -2583,6 +2908,18 @@ public final class SessionStore: @unchecked Sendable {
         harnessGeneration[harness, default: 0] &+= 1
         connections[harness] = ConnectionRecord(state: .notConnected)
         disconnectedAtWallMs[harness] = max(disconnectedAtWallMs[harness] ?? Int64.min, reading.wallMs)
+        if harness == .orca {
+            if reason == .userDisconnected || reason == .hookUninstalled {
+                orcaExplicitlyDisconnected = true
+            }
+            // Always purge derived Orca structured-worker sessions on disconnect/uninstall without harming other harnesses.
+            let workerKeys = activeSessions.compactMap { key, record -> SessionKey? in
+                (key.harness == .orca && record.isStructuredWorker) ? key : nil
+            }
+            for key in workerKeys {
+                activeSessions.removeValue(forKey: key)
+            }
+        }
 
         if clearSessions {
             let tombReason: TombstoneReason = (reason == .reset) ? .idle : .disconnected
@@ -2948,7 +3285,7 @@ public final class SessionStore: @unchecked Sendable {
         case .harness(let harness):
             return activeSessions.values.contains { $0.key.harness == harness && $0.urgency == .asking }
         case .orcaBot(let botId):
-            let norm = BotIdNormalizer.normalize(botId) ?? botId
+            let norm = BotIdNormalizer.canonicalOrcaBotSlug(from: botId) ?? BotIdNormalizer.normalize(botId) ?? botId
             return activeSessions.values.contains {
                 $0.key.harness == .orca && $0.key.botNamespace == norm && $0.urgency == .asking
             }
@@ -2995,11 +3332,12 @@ public final class SessionStore: @unchecked Sendable {
                     }
                     let botTop = botRecords.first
                     let botTarget = PetTarget.orcaBot(botId: botId)
-                    let botPack = context.orcaBotAssignedPacks[botId] ?? assignment
-                    let botDisplayName = context.orcaBotDisplayNames[botId]
+                    let botPack = Self.lookupOrcaContextValue(forSlug: botId, in: context.orcaBotAssignedPacks) ?? assignment
+                    let botDisplayName = Self.lookupOrcaContextValue(forSlug: botId, in: context.orcaBotDisplayNames)
                         ?? botTop?.displayName
                         ?? BotIdNormalizer.defaultDisplayName(for: botId)
-                    let botColor = context.orcaBotAccentColors[botId] ?? harness.defaultAccentColorHex
+                    let botColor = Self.lookupOrcaContextValue(forSlug: botId, in: context.orcaBotAccentColors)
+                        ?? harness.defaultAccentColorHex
                     return NamedBotSnapshot(
                         botId: botId,
                         displayName: botDisplayName,
@@ -3089,6 +3427,19 @@ public final class SessionStore: @unchecked Sendable {
         let current = nextInsertOrder
         nextInsertOrder &+= 1
         return current
+    }
+
+    /// Resolves Orca named-bot metadata from `SnapshotContext` accepting both canonical `"orca:<slug>"`
+    /// keys (as built by `StageController`) and bare `<slug>` keys (preferring `"orca:<slug>"` when both exist).
+    private static func lookupOrcaContextValue<V>(forSlug slug: String, in map: [String: V]) -> V? {
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        if let namespaced = map[entityId] {
+            return namespaced
+        }
+        if let bare = map[slug] {
+            return bare
+        }
+        return nil
     }
 
     private static func tombstoneReason(for urgency: UrgencyLevel) -> TombstoneReason {

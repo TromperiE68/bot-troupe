@@ -653,7 +653,7 @@ struct MenuTests {
         #expect(summaryZh.iconState == .asking)
         #expect(summaryZh.badgeText == "!")
         #expect(summaryZh.askingSessionCount == 1)
-        #expect(summaryZh.accessibilityLabel.contains("AI Pet Stage"))
+        #expect(summaryZh.accessibilityLabel.contains("Stage"))
         #expect(summaryZh.accessibilityLabel.contains("1 个会话等你确认"))
         #expect(summaryZh.accessibilityLabel.contains("Claude Code"))
 
@@ -663,7 +663,7 @@ struct MenuTests {
         )
         #expect(pausedSummary.iconState == .paused)
         #expect(pausedSummary.isPaused == true)
-        #expect(pausedSummary.accessibilityLabel.contains("AI Pet Stage"))
+        #expect(pausedSummary.accessibilityLabel.contains("Stage"))
         #expect(pausedSummary.accessibilityLabel.contains("Paused"))
         #expect(pausedSummary.accessibilityLabel.contains("2m"))
     }

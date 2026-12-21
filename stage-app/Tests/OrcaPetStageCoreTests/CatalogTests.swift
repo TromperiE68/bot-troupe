@@ -1051,7 +1051,8 @@ struct CatalogTests {
         let orcaLookalike = registry.profile(for: "orca:codex-companion", config: .default)
         let orcaResolved = resolver.resolvePack(for: orcaLookalike, config: .default)
         #expect(!orcaResolved.isPreinstalledModel)
-        #expect(orcaResolved.id == "user-legacy")
+        #expect(orcaResolved.isProcedural)
+        #expect(orcaResolved.id != "user-legacy")
 
         // Multiple harnesses explicitly select the exact same model skin; identities and sessions remain separate.
         let cfg = StageConfig.default

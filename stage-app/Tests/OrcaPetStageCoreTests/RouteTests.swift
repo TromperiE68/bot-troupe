@@ -63,7 +63,7 @@ struct RouteTests {
         StageRouteDispatcher(
             port: testPort,
             authToken: testToken,
-            version: "0.5.0",
+            version: "1.0.0",
             sessionStore: sessionStore,
             snapshotContextProvider: contextProvider,
             onVerifiedHandshake: onVerifiedHandshake,
@@ -229,7 +229,7 @@ struct RouteTests {
         #expect(json["ok"] as? Bool == true)
         #expect(json["status"] as? String == "ok")
         #expect(json["schema_version"] as? Int == 2)
-        #expect(json["version"] as? String == "0.5.0")
+        #expect(json["version"] as? String == "1.0.0")
 
         let text = String(decoding: resp.body, as: UTF8.self)
         #expect(!text.contains(testToken))
@@ -1125,5 +1125,72 @@ struct RouteTests {
         #expect(disableRes.snapshot.status == .notRegistered)
         #expect(disableRes.snapshot.canToggle == false)
         #expect(mapAdapterState(disableRes.snapshot) == .managedByLaunchAgent)
+    }
+
+    @Test("Orca bridge handshake exposes connection_id in GET /state, ignores /sync, verifies on matching v2 agent.status, and never downgrades verified state")
+    func testOrcaBridgePendingToConnectedHandshake() throws {
+        let nowMs: Int64 = 1_766_180_000_000
+        let clock = ManualSessionClock(wallMs: nowMs, continuousMs: 20_000)
+        let store = SessionStore(clock: clock)
+        let connId = "orca-00000000-0000-0000-0000-000000000001"
+
+        // Register Orca bridge generation before opening HTTP (never touches HookInstaller or sevenTools).
+        #expect(!HarnessID.sevenTools.contains(.orca))
+        #expect(store.beginPendingHandshake(harness: .orca, connectionId: connId, hookWrittenAtMs: nowMs))
+
+        var verifiedCallbacks: [HarnessID] = []
+        let dispatcher = makeDispatcher(
+            sessionStore: store,
+            onVerifiedHandshake: { harness, _, _ in
+                verifiedCallbacks.append(harness)
+            },
+            now: Double(nowMs) / 1000.0
+        )
+
+        // 1) GET /state exposes orca_connection.connection_id while state is pending_handshake.
+        let st1Resp = dispatcher.handle(ParsedHTTPRequest(method: "GET", path: "/state", headers: authHeaders(contentType: nil, token: testToken), body: Data()))
+        #expect(st1Resp.statusCode == 200)
+        let st1 = try #require(try JSONSerialization.jsonObject(with: st1Resp.body) as? [String: Any])
+        let orcaConn1 = try #require(st1["orca_connection"] as? [String: Any])
+        #expect(orcaConn1["state"] as? String == "pending_handshake")
+        #expect(orcaConn1["handshake_verified"] as? Bool == false)
+        #expect(orcaConn1["connection_id"] as? String == connId)
+        #expect(st1["connected_harness_count"] as? Int == 0)
+        #expect(st1["first_run_onboarding_needed"] as? Bool == true)
+
+        // 2) POST /sync (non-real status event) must NOT promote .orca to connected.
+        let syncBody = """
+        {"source":"orca","bots":[{"bot":"helper-a","state":"working","occurred_at_ms":\(nowMs)}]}
+        """
+        #expect(dispatcher.handle(ParsedHTTPRequest(method: "POST", path: "/sync", headers: authHeaders(token: testToken), body: Data(syncBody.utf8))).statusCode == 200)
+        #expect(store.connectionSnapshot(for: .orca).isHandshakeVerified == false)
+        #expect(store.connectionSnapshot(for: .orca).state == .pendingHandshake)
+
+        // 3) Real authenticated v2 agent.status event with matching connection_id verifies .orca handshake.
+        let validEvent = """
+        {"v":2,"type":"agent.status","source":"orca","harness":"orca","event_id":"orca-evt-1","occurred_at_ms":\(nowMs + 10),"state":"working","bot":"helper-a","session_id":"orca-sess-1","host_bundle":"com.stablyai.orca","connection_id":"\(connId)"}
+        """
+        let evResp = dispatcher.handle(ParsedHTTPRequest(method: "POST", path: "/event", headers: authHeaders(token: testToken), body: Data(validEvent.utf8)))
+        #expect(evResp.statusCode == 200)
+        #expect(verifiedCallbacks.isEmpty) // HookInstaller callback remains strictly sevenTools.
+
+        let st2Resp = dispatcher.handle(ParsedHTTPRequest(method: "GET", path: "/state", headers: authHeaders(contentType: nil, token: testToken), body: Data()))
+        #expect(st2Resp.statusCode == 200)
+        let st2 = try #require(try JSONSerialization.jsonObject(with: st2Resp.body) as? [String: Any])
+        let orcaConn2 = try #require(st2["orca_connection"] as? [String: Any])
+        #expect(orcaConn2["state"] as? String == "connected")
+        #expect(orcaConn2["handshake_verified"] as? Bool == true)
+        #expect(orcaConn2["connection_id"] as? String == connId)
+        #expect(st2["connected_harness_count"] as? Int == 1)
+        #expect(st2["first_run_onboarding_needed"] as? Bool == false)
+
+        // 4) Guard condition: already-connected verified .orca must NOT be downgraded by re-registration.
+        let existing = store.connectionSnapshot(for: .orca)
+        let shouldSkip = (existing.state == .connected && existing.isHandshakeVerified && !(existing.connectionId ?? "").isEmpty)
+        #expect(shouldSkip == true)
+        // Re-registering the exact same connection_id directly is also rejected as a no-op.
+        #expect(store.beginPendingHandshake(harness: .orca, connectionId: connId, hookWrittenAtMs: nowMs) == false)
+        #expect(store.connectionSnapshot(for: .orca).state == .connected)
+        #expect(store.connectionSnapshot(for: .orca).isHandshakeVerified == true)
     }
 }

@@ -89,6 +89,37 @@ struct SettingsTests {
         )
     }
 
+    @Test("Only unconfigured tools need onboarding before the first activity")
+    func onboardingBeforeActivity() {
+        for lang in [StageLanguage.zh, .en] {
+            for tool in [HarnessID.orca, .claudeCode] {
+                var state = SettingsViewState()
+                func sync(_ status: ConnectionState) {
+                    let harness = makeHarnessSnapshot(tool, detected: true, state: status)
+                    _ = SettingsReducer.reduce(state: &state, action: .syncData(
+                        snapshot: makeSnapshot(harnesses: [harness], language: lang),
+                        config: StageConfig(languageOverride: lang), configRevision: nil, configError: nil,
+                        statuses: [:], skinInfoByHarness: [:], proxyBots: [], ttsCommandTrusted: false,
+                        launchAtLoginState: .disabled, nowMs: 1_766_180_000_000))
+                }
+                sync(.notConnected)
+                #expect(state.showOnboardingBanner)
+                #expect(SettingsStrings.onboardingSubtitle(lang).contains(lang == .zh ? "接入" : "Connect"))
+                sync(.pendingHandshake)
+                #expect(!state.showOnboardingBanner)
+                #expect(state.connectedCount == 0)
+                let status = tool == .orca ? state.orcaCard?.statusText
+                    : state.harnessCards.first(where: { $0.harness == tool })?.statusText
+                #expect(status == (lang == .zh ? "等待首次活动" : "Waiting for first activity"))
+                sync(.notConnected)
+                #expect(state.showOnboardingBanner)
+                _ = SettingsReducer.reduce(state: &state, action: .dismissOnboarding)
+                sync(.notConnected)
+                #expect(!state.showOnboardingBanner)
+            }
+        }
+    }
+
     // MARK: - 1. Seven Tools & Conditional Inline Orca Card
 
     @Test("Shows all seven tool cards and omits Orca card when Orca is not detected")
@@ -128,6 +159,7 @@ struct SettingsTests {
         #expect(state.showOnboardingBanner == true)
 
         // Toggling Orca expand while Orca is absent is a no-op.
+        state.orcaExpanded = false
         SettingsReducer.reduce(state: &state, action: .toggleOrcaExpanded)
         #expect(state.orcaExpanded == false)
     }
@@ -169,6 +201,27 @@ struct SettingsTests {
 
         #expect(state.orcaCard != nil)
         #expect(state.orcaCard?.namedBots.count == 1)
+        #expect(state.orcaExpanded == true)
+
+        SettingsReducer.reduce(state: &state, action: .toggleOrcaExpanded)
+        #expect(state.orcaExpanded == false)
+
+        // Refreshing data keeps the user's collapsed state.
+        SettingsReducer.reduce(
+            state: &state,
+            action: .syncData(
+                snapshot: snapshot,
+                config: .default,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [ProxyBotOption(id: "orca:helper-a", displayName: "Helper A")],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: 1_766_180_000_000
+            )
+        )
         #expect(state.orcaExpanded == false)
 
         SettingsReducer.reduce(state: &state, action: .toggleOrcaExpanded)
@@ -1195,12 +1248,678 @@ struct SettingsTests {
                 SettingsStrings.codexTrustHint(lang),
                 SettingsStrings.dshBridgeMissingHint(lang),
                 SettingsStrings.ttsSelfReportedWarning(lang),
-                SettingsStrings.ttsNoShellNote(lang)
+                SettingsStrings.ttsNoShellNote(lang),
+                SettingsStrings.orcaDetectedNotConnected(lang),
+                SettingsStrings.orcaReceivingEvents(activeCount: 2, lang: lang)
             ].joined(separator: " | ")
 
             for banned in bannedTokens {
                 #expect(!corpus.contains(banned), "Found banned token '\(banned)' in \(lang.rawValue) copy")
             }
         }
+    }
+
+    // MARK: - 10. Orca Presence States & Runtime App Icon Catalog
+
+    private struct StubAppLocator: HarnessAppLocating {
+        let bundleURLs: [String: URL]
+        let existingPaths: Set<String>
+
+        func applicationURL(forBundleIdentifier bundleId: String) -> URL? {
+            bundleURLs[bundleId]
+        }
+
+        func fileExists(atPath path: String) -> Bool {
+            existingPaths.contains(path)
+        }
+    }
+
+    @Test("Orca card honestly reflects uninstalled, installed-waiting-plugin, and connected/active states without polluting sevenTools")
+    func testOrcaThreePresenceStates() {
+        #expect(!HarnessID.sevenTools.contains(.orca))
+        let nowMs: Int64 = 1_766_180_000_000
+
+        // 1. Not installed and no proxy bots -> card hidden
+        var uninstalledState = SettingsViewState()
+        let seven = HarnessID.sevenTools.map { makeHarnessSnapshot($0) }
+        let uninstalledSnap = makeSnapshot(harnesses: seven + [makeHarnessSnapshot(.orca, detected: false)])
+        SettingsReducer.reduce(
+            state: &uninstalledState,
+            action: .syncData(
+                snapshot: uninstalledSnap,
+                config: .default,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: false
+            )
+        )
+        #expect(uninstalledState.orcaCard == nil)
+
+        // 1b. Not installed, but proxy bots exist -> card shows Not found / 未检测到
+        var proxyOnlyState = SettingsViewState()
+        let zhConfig = StageConfig(languageOverride: .zh)
+        let uninstalledZhSnap = makeSnapshot(harnesses: seven + [makeHarnessSnapshot(.orca, detected: false)], language: .zh)
+        SettingsReducer.reduce(
+            state: &proxyOnlyState,
+            action: .syncData(
+                snapshot: uninstalledZhSnap,
+                config: zhConfig,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [ProxyBotOption(id: "orca:helper", displayName: "Helper")],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: false
+            )
+        )
+        #expect(proxyOnlyState.orcaCard?.detected == false)
+        #expect(proxyOnlyState.orcaCard?.statusText == SettingsStrings.notDetected(.zh))
+
+        // 2. Installed locally without registration is distinct from pending activity.
+        var installedWaitingZh = SettingsViewState()
+        SettingsReducer.reduce(
+            state: &installedWaitingZh,
+            action: .syncData(
+                snapshot: uninstalledZhSnap,
+                config: zhConfig,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [ProxyBotOption(id: "orca:helper", displayName: "Helper")],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: true
+            )
+        )
+        #expect(installedWaitingZh.orcaCard?.detected == true)
+        #expect(installedWaitingZh.orcaCard?.statusText == "已检测到 · 未接入")
+
+        var installedWaitingEn = SettingsViewState()
+        SettingsReducer.reduce(
+            state: &installedWaitingEn,
+            action: .syncData(
+                snapshot: uninstalledSnap,
+                config: StageConfig(languageOverride: .en),
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: true
+            )
+        )
+        #expect(installedWaitingEn.orcaCard?.detected == true)
+        #expect(installedWaitingEn.orcaCard?.statusText == "Detected · not connected")
+
+        // 3a. Connected with verified handshake
+        var connectedState = SettingsViewState()
+        let connectedOrca = makeHarnessSnapshot(
+            .orca,
+            detected: true,
+            state: .connected,
+            handshakeMs: nowMs - 60_000,
+            namedBots: []
+        )
+        let connectedSnap = makeSnapshot(harnesses: seven + [connectedOrca])
+        SettingsReducer.reduce(
+            state: &connectedState,
+            action: .syncData(
+                snapshot: connectedSnap,
+                config: StageConfig(languageOverride: .en),
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: true
+            )
+        )
+        #expect(connectedState.orcaCard?.statusText == "Connected · 1m ago")
+
+        // 3b. Active Orca sessions without hook handshake ID
+        var activeSessionsState = SettingsViewState()
+        let activeOrca = HarnessSnapshot(
+            harness: .orca,
+            displayName: "Orca",
+            detected: true,
+            connection: HarnessConnectionSnapshot(state: .notConnected),
+            urgency: .working,
+            activeSessionCount: 2,
+            badgeCount: 2,
+            assignedPetPackId: "__procedural__:orca",
+            assignedPetName: "Orca",
+            isProcedural: true
+        )
+        let activeSnap = makeSnapshot(harnesses: seven + [activeOrca], language: .zh)
+        SettingsReducer.reduce(
+            state: &activeSessionsState,
+            action: .syncData(
+                snapshot: activeSnap,
+                config: zhConfig,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: true
+            )
+        )
+        #expect(activeSessionsState.orcaCard?.statusText == "已接入 · 2 个活跃会话")
+    }
+
+    @Test("HarnessAppIconCatalog resolves installed bundles, rejects CLI misattribution, and falls back to SF Symbols")
+    func testHarnessAppIconCatalogResolution() {
+        let locator = StubAppLocator(
+            bundleURLs: [
+                "com.stablyai.orca": URL(fileURLWithPath: "/Applications/Orca.app"),
+                "com.openai.codex": URL(fileURLWithPath: "/Applications/ChatGPT.app"),
+                "com.deepseek.dsh": URL(fileURLWithPath: "/Applications/DeepSeek Harness.app"),
+                "com.google.antigravity": URL(fileURLWithPath: "/Applications/Antigravity.app"),
+                "com.anthropic.claudefordesktop": URL(fileURLWithPath: "/usr/local/bin/claude") // non-.app rejected
+            ],
+            existingPaths: [
+                "/Applications/Orca.app",
+                "/Applications/ChatGPT.app",
+                "/Applications/DeepSeek Harness.app",
+                "/Applications/Antigravity.app",
+                "/Applications/Gemini.app",
+                "/usr/local/bin/claude"
+            ]
+        )
+
+        #expect(HarnessAppIconCatalog.resolve(for: .orca, locator: locator) == .nativeApp(path: "/Applications/Orca.app", bundleId: "com.stablyai.orca"))
+        #expect(HarnessAppIconCatalog.resolve(for: .codex, locator: locator) == .nativeApp(path: "/Applications/ChatGPT.app", bundleId: "com.openai.codex"))
+        #expect(HarnessAppIconCatalog.resolve(for: .deepseekHarness, locator: locator) == .nativeApp(path: "/Applications/DeepSeek Harness.app", bundleId: "com.deepseek.dsh"))
+        #expect(HarnessAppIconCatalog.resolve(for: .antigravity, locator: locator) == .nativeApp(path: "/Applications/Antigravity.app", bundleId: "com.google.antigravity"))
+        #expect(HarnessAppIconCatalog.resolve(for: .claudeCode, locator: locator) == .fallbackSymbol(systemName: "terminal"))
+        #expect(HarnessAppIconCatalog.resolve(for: .cursor, locator: locator) == .fallbackSymbol(systemName: "chevron.left.forwardslash.chevron.right"))
+        // Even with /Applications/Gemini.app installed, Gemini CLI must never match it.
+        #expect(HarnessAppIconCatalog.resolve(for: .geminiCLI, locator: locator) == .fallbackSymbol(systemName: "terminal"))
+        #expect(HarnessAppIconCatalog.resolve(for: .openCode, locator: locator) == .fallbackSymbol(systemName: "terminal"))
+        #expect(HarnessAppIconCatalog.isAppInstalled(for: .orca, locator: locator) == true)
+        #expect(HarnessAppIconCatalog.isAppInstalled(for: .geminiCLI, locator: locator) == false)
+
+        // Every first-class harness (and external) must resolve to a distinct pure-SwiftUI fallback icon.
+        let allFallbackIcons = HarnessID.allCases.map { HarnessAppIconCatalog.fallbackIcon(for: $0) }
+        #expect(Set(allFallbackIcons).count == HarnessID.allCases.count)
+        #expect(HarnessAppIconCatalog.fallbackIcon(for: .claudeCode) == .claudeCode)
+        #expect(HarnessAppIconCatalog.fallbackIcon(for: .cursor) == .cursor)
+        #expect(HarnessAppIconCatalog.fallbackIcon(for: .geminiCLI) == .geminiCLI)
+        #expect(HarnessAppIconCatalog.fallbackIcon(for: .openCode) == .openCode)
+        #expect(HarnessAppIconCatalog.fallbackIcon(for: .orca) == .orca)
+    }
+
+    @Test("HarnessCardViewState.cardInlineHint gates Codex and DSH hints to actionable states while keeping preview bridgeNote intact")
+    func testCardInlineHintGating() {
+        let nowMs: Int64 = 1_766_180_000_000
+        let sevenBase = HarnessID.sevenTools.map { makeHarnessSnapshot($0) }
+
+        func syncCards(language: StageLanguage, statuses: [HarnessID: HookToolStatus]) -> [HarnessCardViewState] {
+            var state = SettingsViewState()
+            SettingsReducer.reduce(
+                state: &state,
+                action: .syncData(
+                    snapshot: makeSnapshot(harnesses: sevenBase, language: language),
+                    config: StageConfig(languageOverride: language),
+                    configRevision: nil,
+                    configError: nil,
+                    statuses: statuses,
+                    skinInfoByHarness: [:],
+                    proxyBots: [],
+                    ttsCommandTrusted: false,
+                    launchAtLoginState: .disabled,
+                    nowMs: nowMs
+                )
+            )
+            return state.harnessCards
+        }
+
+        // 1. Codex: notConnected -> nil; pendingHandshake -> codexTrustHint (.en & .zh)
+        let codexNotConnected = HookToolStatus(
+            harness: .codex,
+            detected: true,
+            configPathDisplay: "~/.codex/hooks.json",
+            configExists: false,
+            configInstalled: false,
+            hookEntries: 0,
+            requiresHookTrustStep: true,
+            connection: HarnessConnectionSnapshot(state: .notConnected)
+        )
+        let codexPending = HookToolStatus(
+            harness: .codex,
+            detected: true,
+            configPathDisplay: "~/.codex/hooks.json",
+            configExists: true,
+            configInstalled: true,
+            hookEntries: 5,
+            requiresHookTrustStep: true,
+            connection: HarnessConnectionSnapshot(state: .pendingHandshake, connectionId: "conn_codex", hookWrittenAtMs: nowMs - 1000)
+        )
+        #expect(syncCards(language: .en, statuses: [.codex: codexNotConnected]).first { $0.harness == .codex }?.cardInlineHint == nil)
+        #expect(syncCards(language: .zh, statuses: [.codex: codexNotConnected]).first { $0.harness == .codex }?.cardInlineHint == nil)
+        #expect(syncCards(language: .en, statuses: [.codex: codexPending]).first { $0.harness == .codex }?.cardInlineHint == SettingsStrings.codexTrustHint(.en))
+        #expect(syncCards(language: .zh, statuses: [.codex: codexPending]).first { $0.harness == .codex }?.cardInlineHint == SettingsStrings.codexTrustHint(.zh))
+
+        // 2. DSH: detected, not installed, notConnected, bridgeDetected=false -> bridgeNote kept, cardInlineHint nil
+        let dshDetectedUnconnected = HookToolStatus(
+            harness: .deepseekHarness,
+            detected: true,
+            configPathDisplay: "~/.dsh/hooks.json",
+            configExists: false,
+            configInstalled: false,
+            hookEntries: 0,
+            bridgeDetected: false,
+            connection: HarnessConnectionSnapshot(state: .notConnected)
+        )
+        let dshUnconnectedCardsEn = syncCards(language: .en, statuses: [.deepseekHarness: dshDetectedUnconnected])
+        let dshUnconnectedEn = dshUnconnectedCardsEn.first { $0.harness == .deepseekHarness }
+        #expect(dshUnconnectedEn?.bridgeNote?.contains("@deepseek-ai/dsh-hooks-codex") == true)
+        #expect(dshUnconnectedEn?.cardInlineHint == nil)
+
+        // 3. DSH: configInstalled=true / pendingHandshake / error with bridgeDetected=false -> dshBridgeMissingHint (.en & .zh)
+        let dshCases: [HookToolStatus] = [
+            HookToolStatus(
+                harness: .deepseekHarness,
+                detected: true,
+                configPathDisplay: "~/.dsh/hooks.json",
+                configExists: true,
+                configInstalled: true,
+                hookEntries: 4,
+                bridgeDetected: false,
+                connection: HarnessConnectionSnapshot(state: .notConnected)
+            ),
+            HookToolStatus(
+                harness: .deepseekHarness,
+                detected: true,
+                configPathDisplay: "~/.dsh/hooks.json",
+                configExists: true,
+                configInstalled: false,
+                hookEntries: 4,
+                bridgeDetected: false,
+                connection: HarnessConnectionSnapshot(state: .pendingHandshake, connectionId: "conn_dsh", hookWrittenAtMs: nowMs - 1000)
+            ),
+            HookToolStatus(
+                harness: .deepseekHarness,
+                detected: true,
+                configPathDisplay: "~/.dsh/hooks.json",
+                configExists: true,
+                configInstalled: false,
+                hookEntries: 0,
+                bridgeDetected: false,
+                connection: HarnessConnectionSnapshot(state: .error, note: "conflict", errorCode: "config_conflict")
+            )
+        ]
+        for status in dshCases {
+            #expect(syncCards(language: .en, statuses: [.deepseekHarness: status]).first { $0.harness == .deepseekHarness }?.cardInlineHint == SettingsStrings.dshBridgeMissingHint(.en))
+            #expect(syncCards(language: .zh, statuses: [.deepseekHarness: status]).first { $0.harness == .deepseekHarness }?.cardInlineHint == SettingsStrings.dshBridgeMissingHint(.zh))
+        }
+
+        // 4. DSH: pendingHandshake with bridgeDetected=true -> nil; verified handshake with bridgeDetected=false or nil -> nil
+        let dshBridgePresent = HookToolStatus(
+            harness: .deepseekHarness,
+            detected: true,
+            configPathDisplay: "~/.dsh/hooks.json",
+            configExists: true,
+            configInstalled: true,
+            hookEntries: 4,
+            bridgeDetected: true,
+            connection: HarnessConnectionSnapshot(state: .pendingHandshake, connectionId: "conn_dsh_ok", hookWrittenAtMs: nowMs - 1000)
+        )
+        #expect(syncCards(language: .en, statuses: [.deepseekHarness: dshBridgePresent]).first { $0.harness == .deepseekHarness }?.cardInlineHint == nil)
+        #expect(syncCards(language: .zh, statuses: [.deepseekHarness: dshBridgePresent]).first { $0.harness == .deepseekHarness }?.cardInlineHint == nil)
+
+        for bridgeFlag: Bool? in [false, nil] {
+            let dshVerified = HookToolStatus(
+                harness: .deepseekHarness,
+                detected: true,
+                configPathDisplay: "~/.dsh/hooks.json",
+                configExists: true,
+                configInstalled: true,
+                hookEntries: 4,
+                bridgeDetected: bridgeFlag,
+                connection: HarnessConnectionSnapshot(
+                    state: .connected,
+                    connectionId: "conn_dsh_live",
+                    hookWrittenAtMs: nowMs - 2000,
+                    lastHandshakeAtMs: nowMs - 1000,
+                    lastEventAtMs: nowMs - 500
+                )
+            )
+            #expect(syncCards(language: .en, statuses: [.deepseekHarness: dshVerified]).first { $0.harness == .deepseekHarness }?.cardInlineHint == nil)
+            #expect(syncCards(language: .zh, statuses: [.deepseekHarness: dshVerified]).first { $0.harness == .deepseekHarness }?.cardInlineHint == nil)
+        }
+
+        // 4b. DSH: pendingHandshake with bridgeDetected=nil -> dshBridgeMissingHint (.en & .zh)
+        let dshBridgeNil = HookToolStatus(
+            harness: .deepseekHarness,
+            detected: true,
+            configPathDisplay: "~/.dsh/hooks.json",
+            configExists: true,
+            configInstalled: true,
+            hookEntries: 4,
+            bridgeDetected: nil,
+            connection: HarnessConnectionSnapshot(state: .pendingHandshake, connectionId: "conn_dsh_nil", hookWrittenAtMs: nowMs - 1000)
+        )
+        #expect(syncCards(language: .en, statuses: [.deepseekHarness: dshBridgeNil]).first { $0.harness == .deepseekHarness }?.cardInlineHint == SettingsStrings.dshBridgeMissingHint(.en))
+        #expect(syncCards(language: .zh, statuses: [.deepseekHarness: dshBridgeNil]).first { $0.harness == .deepseekHarness }?.cardInlineHint == SettingsStrings.dshBridgeMissingHint(.zh))
+
+        // 5. Other 5 tools -> nil even when pendingHandshake
+        for harness in HarnessID.sevenTools where harness != .codex && harness != .deepseekHarness {
+            let pending = HookToolStatus(
+                harness: harness,
+                detected: true,
+                configPathDisplay: "~/.tool/config.json",
+                configExists: true,
+                configInstalled: true,
+                hookEntries: 2,
+                bridgeDetected: false,
+                connection: HarnessConnectionSnapshot(state: .pendingHandshake, connectionId: "conn_\(harness.rawValue)", hookWrittenAtMs: nowMs - 1000)
+            )
+            #expect(syncCards(language: .en, statuses: [harness: pending]).first { $0.harness == harness }?.cardInlineHint == nil)
+            #expect(syncCards(language: .zh, statuses: [harness: pending]).first { $0.harness == harness }?.cardInlineHint == nil)
+        }
+    }
+
+    // MARK: - Orca Roster UI Wiring & Skin Picker Live Preview / Save / Cancel
+
+    @Test("OrcaCardViewState.roster exposes full injected roster without chat sessions and sanitizes raw labels")
+    func testOrcaRosterUIWiringAndSanitization() {
+        let nowMs: Int64 = 1_766_180_000_000
+        let seven = HarnessID.sevenTools.map { makeHarnessSnapshot($0) }
+        let snapshot = makeSnapshot(harnesses: seven, language: .zh)
+        let roster: [OrcaBotRosterItem] = (1...9).map { idx in
+            OrcaBotRosterItem(
+                botId: "bot-\(idx)",
+                displayName: "Bot \(idx)",
+                accentColorHex: "#6C9BD2",
+                selectedPetPackId: idx == 1 ? "model:aurora-cat" : (idx == 3 ? "missing-pack" : nil),
+                assignedPetPackId: idx == 1 ? "aurora-cat" : "__procedural__",
+                assignedSelectionId: idx == 1 ? "model:aurora-cat" : "procedural:orca:bot-\(idx)",
+                assignedPetName: idx == 1 ? "Aurora Cat" : "__procedural__",
+                isProcedural: idx != 1,
+                isActive: idx == 2,
+                urgency: idx == 2 ? .working : .idle,
+                activeSessionCount: idx == 2 ? 1 : 0,
+                isSelectedPackMissing: idx == 3,
+                source: "filesystem"
+            )
+        }
+
+        var state = SettingsViewState()
+        SettingsReducer.reduce(
+            state: &state,
+            action: .syncData(
+                snapshot: snapshot,
+                config: .default,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: false,
+                orcaBotRoster: roster
+            )
+        )
+
+        #expect(state.orcaCard != nil)
+        #expect(state.orcaCard?.roster.count == 9)
+        #expect(state.orcaCard?.roster[0].entityId == "orca:bot-1")
+        #expect(state.orcaCard?.roster[1].isActive == true)
+        #expect(state.orcaCard?.roster[2].isSelectedPackMissing == true)
+        #expect(state.orcaCard?.roster[8].isActive == false)
+        #expect(SettingsStrings.sanitizeSkinDisplayName("__procedural__", isProcedural: false, lang: .zh) == SettingsStrings.builtInPixelLabel(.zh))
+        #expect(SettingsStrings.sanitizeSkinDisplayName("Alpha (Built-in Pixel)", isProcedural: true, lang: .en) == SettingsStrings.builtInPixelLabel(.en))
+        #expect(SettingsStrings.orcaBotMissingPackHint(fallbackName: "内置像素", lang: .zh) == "原形象已移除 · 当前 内置像素")
+        #expect(SettingsStrings.orcaBotCount(9, lang: .zh) == "9 个 Bot")
+        #expect(SettingsStrings.orcaBotCount(9, lang: .en) == "9 bots")
+    }
+
+    @Test("Orca bot skin picker uses buildOrcaBotSkinOptions, previews without saving, reverts on Cancel/Esc, and commits on Save")
+    func testOrcaBotSkinPickerPreviewSaveAndCancelLifecycle() {
+        let nowMs: Int64 = 1_766_180_000_000
+        let target = PetTarget.orcaBot(botId: "helper-b")
+        let descriptors = [
+            SettingsSkinDescriptor(
+                id: "model:aurora-cat",
+                displayName: "Aurora Cat",
+                isPreinstalled: true,
+                preinstalledHarness: nil,
+                modelAssetId: "aurora-cat"
+            ),
+            SettingsSkinDescriptor(
+                id: "user-fox",
+                displayName: "Starlit Fox",
+                isPreinstalled: false,
+                preinstalledHarness: nil,
+                modelAssetId: nil
+            )
+        ]
+        let options = SettingsReducer.buildOrcaBotSkinOptions(
+            selectedPackId: "model:aurora-cat",
+            autoResolvedPetName: "__procedural__",
+            discoveredPacks: descriptors,
+            language: .zh
+        )
+
+        var state = SettingsViewState()
+        let seven = HarnessID.sevenTools.map { makeHarnessSnapshot($0) }
+        let roster = [
+            OrcaBotRosterItem(
+                botId: "helper-b",
+                displayName: "Helper B",
+                accentColorHex: "#6C9BD2",
+                selectedPetPackId: "model:aurora-cat",
+                assignedPetPackId: "aurora-cat",
+                assignedSelectionId: "model:aurora-cat",
+                assignedPetName: "Aurora Cat",
+                isProcedural: false
+            )
+        ]
+        SettingsReducer.reduce(
+            state: &state,
+            action: .syncData(
+                snapshot: makeSnapshot(harnesses: seven, language: .zh),
+                config: .default,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs,
+                orcaAppInstalled: true,
+                orcaBotRoster: roster
+            )
+        )
+
+        let openEffects = SettingsReducer.reduce(
+            state: &state,
+            action: .openOrcaBotSkinPicker(
+                botId: "orca:helper-b",
+                displayName: "Helper B",
+                selectedPackId: "model:aurora-cat",
+                options: options
+            )
+        )
+        #expect(openEffects.isEmpty)
+        #expect(state.skinPicker?.target == target)
+        #expect(state.skinPicker?.orcaBotId == "helper-b")
+        #expect(state.skinPicker?.hasChanged == false)
+        #expect(state.skinPicker?.autoResolvedPetName == SettingsStrings.builtInPixelLabel(.zh))
+        #expect(state.skinOptions.first(where: { $0.packIdForIntent == "model:aurora-cat" })?.isSelected == true)
+
+        // Click option -> emits previewSkin WITHOUT committing or closing.
+        let previewEffects = SettingsReducer.reduce(state: &state, action: .previewSkinOption(packId: "user-fox"))
+        #expect(previewEffects == [.previewSkin(target: target, packId: "user-fox")])
+        #expect(state.skinPicker != nil)
+        #expect(state.skinPicker?.hasChanged == true)
+        #expect(state.skinOptions.first(where: { $0.packIdForIntent == "user-fox" })?.isSelected == true)
+
+        // Background syncData while dirty must NOT overwrite draft selection.
+        SettingsReducer.reduce(
+            state: &state,
+            action: .syncData(
+                snapshot: makeSnapshot(harnesses: seven, language: .zh),
+                config: .default,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: nowMs + 1000,
+                orcaAppInstalled: true,
+                orcaBotRoster: roster
+            )
+        )
+        #expect(state.skinPicker?.draftPackId == "user-fox")
+        #expect(state.skinOptions.first(where: { $0.packIdForIntent == "user-fox" })?.isSelected == true)
+
+        // Cancel reverts preview back to originalPackId without committing.
+        let cancelEffects = SettingsReducer.reduce(state: &state, action: .cancelSkinPicker)
+        #expect(cancelEffects == [.cancelSkinPreview(target: target, restorePackId: "model:aurora-cat")])
+        #expect(state.skinPicker == nil)
+
+        // Unchanged Save releases preview without redundant commitSkin.
+        SettingsReducer.reduce(
+            state: &state,
+            action: .openOrcaBotSkinPicker(
+                botId: "helper-b",
+                displayName: "Helper B",
+                selectedPackId: "model:aurora-cat",
+                options: options
+            )
+        )
+        let unchangedSave = SettingsReducer.reduce(state: &state, action: .confirmSkinPicker)
+        #expect(unchangedSave == [.cancelSkinPreview(target: target, restorePackId: "model:aurora-cat")])
+        #expect(state.skinPicker == nil)
+
+        // Save Auto (nil) commits nil; failure keeps sheet open with redacted error; success closes cleanly.
+        SettingsReducer.reduce(
+            state: &state,
+            action: .openOrcaBotSkinPicker(
+                botId: "helper-b",
+                displayName: "Helper B",
+                selectedPackId: "model:aurora-cat",
+                options: options
+            )
+        )
+        let autoPreview = SettingsReducer.reduce(state: &state, action: .previewSkinOption(packId: nil))
+        #expect(autoPreview == [.previewSkin(target: target, packId: nil)])
+        let commitEffects = SettingsReducer.reduce(state: &state, action: .confirmSkinPicker)
+        #expect(commitEffects == [.commitSkin(target: target, packId: nil)])
+        #expect(state.skinPicker?.isSaving == true)
+
+        SettingsReducer.reduce(state: &state, action: .skinSaveFailed(message: "Failed writing /Users/alice/.config/orca-pet-stage/config.json"))
+        #expect(state.skinPicker != nil)
+        #expect(state.skinPicker?.isSaving == false)
+        #expect(state.skinPicker?.errorMessage?.contains("/Users/alice") == false)
+
+        SettingsReducer.reduce(state: &state, action: .skinSaveSucceeded(target: target, packId: nil))
+        #expect(state.skinPicker == nil)
+        #expect(state.actionErrorMessage == nil)
+    }
+
+    @Test("closeSkinPicker reverts any active preview safely")
+    func testCloseSkinPickerRevertsPreview() {
+        var state = SettingsViewState()
+        let descriptors = [
+            SettingsSkinDescriptor(id: "user-fox", displayName: "Starlit Fox", isPreinstalled: false)
+        ]
+        SettingsReducer.reduce(state: &state, action: .openSkinPicker(harness: .codex, options: descriptors))
+        SettingsReducer.reduce(state: &state, action: .previewSkinOption(packId: "user-fox"))
+        let closeEffects = SettingsReducer.reduce(state: &state, action: .closeSkinPicker)
+        #expect(closeEffects == [.cancelSkinPreview(target: .harness(.codex), restorePackId: nil)])
+        #expect(state.skinPicker == nil)
+    }
+
+    @Test("BubbleStyle resolves uniformly to .orange in SettingsReducer even when legacy .default config is supplied")
+    func testBubbleStyleReducerSyncAndStrings() {
+        let seven = HarnessID.sevenTools.map { makeHarnessSnapshot($0) }
+        var state = SettingsViewState()
+        #expect(state.bubbleStyle == .orange)
+
+        var cfg = StageConfig.default
+        cfg.bubbleStyle = .orange
+
+        SettingsReducer.reduce(
+            state: &state,
+            action: .syncData(
+                snapshot: makeSnapshot(harnesses: seven, language: .en),
+                config: cfg,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: 1_766_180_000_000,
+                orcaAppInstalled: false,
+                orcaBotRoster: []
+            )
+        )
+        #expect(state.orcaCard == nil)
+        #expect(state.bubbleStyle == .orange)
+
+        cfg.bubbleStyle = .default
+        #expect(cfg.bubbleStyle == .orange)
+        SettingsReducer.reduce(
+            state: &state,
+            action: .syncData(
+                snapshot: makeSnapshot(harnesses: seven, language: .zh),
+                config: cfg,
+                configRevision: nil,
+                configError: nil,
+                statuses: [:],
+                skinInfoByHarness: [:],
+                proxyBots: [],
+                ttsCommandTrusted: false,
+                launchAtLoginState: .disabled,
+                nowMs: 1_766_180_001_000,
+                orcaAppInstalled: false,
+                orcaBotRoster: []
+            )
+        )
+        #expect(state.orcaCard == nil)
+        #expect(state.bubbleStyle == .orange)
+    }
+
+    @Test("Launch-at-login notFound copy distinguishes packaged .app bundle from bare binary")
+    func testLaunchAtLoginNotFoundCopyDistinguishesAppBundle() {
+        let zhBundle = SettingsStrings.launchAtLoginNotFound(.zh, isAppBundle: true)
+        let zhBinary = SettingsStrings.launchAtLoginNotFound(.zh, isAppBundle: false)
+        #expect(!zhBundle.contains("未从 .app 包启动"))
+        #expect(zhBinary.contains("未从 .app 包启动"))
+
+        let enBundle = SettingsStrings.launchAtLoginNotFound(.en, isAppBundle: true)
+        let enBinary = SettingsStrings.launchAtLoginNotFound(.en, isAppBundle: false)
+        #expect(enBundle.contains("Applications"))
+        #expect(enBinary.contains("Run from the installed .app bundle"))
     }
 }

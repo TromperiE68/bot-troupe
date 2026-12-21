@@ -590,6 +590,13 @@ public enum StageRouteValidator {
     private static let forbiddenConfigKeysLower: Set<String> = [
         "schemaversion", "schema_version",
         "displaymode", "display_mode",
+        "bubblestyle", "bubble_style",
+        "maxconcurrentpets", "max_concurrent_pets",
+        "maxvisiblepets", "max_visible_pets",
+        "keepvisiblewhileworking", "keep_visible_while_working",
+        "lingerseconds", "linger_seconds",
+        "botkeepvisiblewhileworking", "bot_keep_visible_while_working",
+        "botlingerseconds", "bot_linger_seconds",
         "hostmode", "host_mode",
         "enabled", "paused", "pauseuntil", "pause_until",
         "pinnedbots", "pinned_bots",
@@ -1076,7 +1083,7 @@ public final class StageRouteDispatcher {
     public init(
         port: UInt16,
         authToken: String,
-        version: String = "0.5.0",
+        version: String = "1.0.0",
         sessionStore: SessionStore,
         snapshotContextProvider: @escaping () -> SnapshotContext,
         onVerifiedHandshake: @escaping (HarnessID, String, Int64) -> Void,

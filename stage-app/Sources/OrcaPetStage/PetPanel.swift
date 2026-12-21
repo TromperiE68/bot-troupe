@@ -133,6 +133,9 @@ final class PetSpriteView: NSView {
     private var hopOffsetY: CGFloat = 0.0
     private var squashScaleX: CGFloat = 1.0
     private var squashScaleY: CGFloat = 1.0
+    private var secondaryTiltRad: CGFloat = 0.0
+    private var secondarySparkKind: String? = nil
+    private var secondarySparkStep: Int = 0
     private var isHovering: Bool = false
     private var dragTracker = DragInteractionTracker(thresholdPt: 5.0)
     private var trackingArea: NSTrackingArea?
@@ -239,7 +242,10 @@ final class PetSpriteView: NSView {
         squashScaleY: CGFloat,
         badgeImage: CGImage? = nil,
         facingMirrored: Bool = false,
-        sessionCountBadgeImage: CGImage? = nil
+        sessionCountBadgeImage: CGImage? = nil,
+        secondaryTiltRad: CGFloat = 0.0,
+        secondarySparkKind: String? = nil,
+        secondarySparkStep: Int = 0
     ) {
         let sizeOrDragChanged = (self.spriteSize != spriteSize) || (self.isDraggingVisual != isDragging)
         self.currentImage = image
@@ -252,6 +258,9 @@ final class PetSpriteView: NSView {
         self.hopOffsetY = hopOffsetY
         self.squashScaleX = squashScaleX
         self.squashScaleY = squashScaleY
+        self.secondaryTiltRad = secondaryTiltRad
+        self.secondarySparkKind = secondarySparkKind
+        self.secondarySparkStep = secondarySparkStep
         if accessibilityLabel() != displayName {
             setAccessibilityLabel(displayName)
         }
@@ -309,10 +318,13 @@ final class PetSpriteView: NSView {
             ctx.scaleBy(x: 1.04, y: 1.04)
             ctx.translateBy(x: -pivot.x, y: -pivot.y)
             drawSpriteImage(in: liftedRect)
-        } else if abs(squashScaleX - 1.0) > 0.002 || abs(squashScaleY - 1.0) > 0.002 {
-            // Landing squash & stretch anchored at feet
+        } else if abs(squashScaleX - 1.0) > 0.002 || abs(squashScaleY - 1.0) > 0.002 || abs(secondaryTiltRad) > 0.002 {
+            // Foot-anchored secondary motion (breath squash/stretch + subtle tilt + landing squash)
             let pivot = CGPoint(x: baseRect.midX, y: baseRect.minY)
             ctx.translateBy(x: pivot.x, y: pivot.y)
+            if abs(secondaryTiltRad) > 0.002 {
+                ctx.rotate(by: secondaryTiltRad)
+            }
             ctx.scaleBy(x: squashScaleX, y: squashScaleY)
             ctx.translateBy(x: -pivot.x, y: -pivot.y)
             drawSpriteImage(in: baseRect)
@@ -321,6 +333,11 @@ final class PetSpriteView: NSView {
         }
 
         ctx.restoreGState()
+
+        // Lightweight low-frequency 16-bit secondary pixel particles (zzz / doze / proud / thinking).
+        if !isDraggingVisual, let spark = secondarySparkKind {
+            drawSecondaryParticles(kind: spark, step: secondarySparkStep, baseRect: baseRect, in: ctx)
+        }
 
         // Render activity badge upright in the top-right corner (never mirrored or clipped).
         if let badge = currentBadgeImage {
@@ -347,6 +364,62 @@ final class PetSpriteView: NSView {
             ctx.draw(countBadge, in: CGRect(x: badgeX, y: badgeY, width: badgeW, height: targetH))
             ctx.restoreGState()
         }
+    }
+
+    private func drawSecondaryParticles(kind: String, step: Int, baseRect: CGRect, in ctx: CGContext) {
+        ctx.saveGState()
+        ctx.interpolationQuality = .none
+        ctx.setShouldAntialias(false)
+        let p: CGFloat = 2.0
+        func fillPx(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) {
+            ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: a))
+            ctx.fill(CGRect(x: x.rounded(), y: y.rounded(), width: p, height: p))
+        }
+        let drift = CGFloat(step % 3) * 3.0
+        switch kind {
+        case "zzz":
+            let ox = min(bounds.maxX - 18.0, baseRect.midX + 6.0)
+            let oy = min(bounds.maxY - 18.0, baseRect.maxY - 8.0 + drift)
+            let alpha: CGFloat = (step % 4 == 3) ? 0.45 : 0.90
+            // Crisp miniature pixel `Z`
+            for dx in [0, 1, 2] { fillPx(ox + CGFloat(dx) * p, oy + 2 * p, 0.72, 0.80, 0.98, alpha) }
+            fillPx(ox + 1 * p, oy + 1 * p, 0.72, 0.80, 0.98, alpha)
+            for dx in [0, 1, 2] { fillPx(ox + CGFloat(dx) * p, oy, 0.72, 0.80, 0.98, alpha) }
+            let ox2 = ox + 9.0
+            let oy2 = min(bounds.maxY - 10.0, oy + 7.0)
+            fillPx(ox2, oy2 + p, 0.85, 0.90, 1.0, alpha * 0.75)
+            fillPx(ox2 + p, oy2 + p, 0.85, 0.90, 1.0, alpha * 0.75)
+            fillPx(ox2, oy2, 0.85, 0.90, 1.0, alpha * 0.75)
+            fillPx(ox2 + p, oy2, 0.85, 0.90, 1.0, alpha * 0.75)
+        case "doze":
+            let ox = min(bounds.maxX - 14.0, baseRect.midX + 8.0)
+            let oy = min(bounds.maxY - 14.0, baseRect.maxY - 10.0 + drift)
+            fillPx(ox, oy + p, 0.78, 0.84, 0.98, 0.72)
+            fillPx(ox + p, oy, 0.78, 0.84, 0.98, 0.72)
+        case "proud":
+            let lx = max(2.0, baseRect.minX + 6.0)
+            let ly = min(bounds.maxY - 10.0, baseRect.maxY - 12.0 + (step % 2 == 0 ? 0.0 : 3.0))
+            fillPx(lx, ly, 1.0, 0.85, 0.30, 0.95)
+            fillPx(lx - p, ly, 1.0, 0.95, 0.65, 0.70)
+            fillPx(lx + p, ly, 1.0, 0.95, 0.65, 0.70)
+            fillPx(lx, ly - p, 1.0, 0.95, 0.65, 0.70)
+            fillPx(lx, ly + p, 1.0, 0.95, 0.65, 0.70)
+        case "thought":
+            let ox = max(6.0, baseRect.minX + 10.0)
+            let oy = min(bounds.maxY - 12.0, baseRect.maxY - 16.0)
+            for i in 0..<3 {
+                let active = (step % 3) == i
+                fillPx(ox + CGFloat(i) * 5.0, oy + (active ? 2.0 : 0.0), active ? 0.36 : 0.70, active ? 0.88 : 0.74, active ? 0.90 : 0.84, active ? 0.92 : 0.45)
+            }
+        case "collab_send", "collab_recv":
+            let ox = kind == "collab_send" ? min(bounds.maxX - 8.0, baseRect.maxX - 6.0) : max(4.0, baseRect.minX + 4.0)
+            let oy = min(bounds.maxY - 12.0, baseRect.midY + 12.0 + drift * 0.5)
+            fillPx(ox, oy, 0.96, 0.78, 0.28, 0.90)
+            fillPx(ox + (kind == "collab_send" ? p : -p), oy + p, 0.48, 0.88, 0.66, 0.78)
+        default:
+            break
+        }
+        ctx.restoreGState()
     }
 
     // MARK: - Mouse, Trackpad Ctrl+Click, Esc Cancel & Context Menu Events
@@ -536,6 +609,12 @@ final class PetWindowPair {
     private(set) var isBubbleVisible: Bool = false
     private(set) var isFullscreenSuppressed: Bool = false
     private(set) var isOptionPassthrough: Bool = false
+    var isPreviewClickThrough: Bool = false {
+        didSet {
+            guard isPreviewClickThrough != oldValue else { return }
+            recomputeEffectiveAlpha()
+        }
+    }
     private var alphaAnimGeneration: UInt64 = 0
     var peekUnionScreenRect: CGRect? = nil
     private var lastPetFrame: CGRect = .zero
@@ -546,6 +625,13 @@ final class PetWindowPair {
     private var lastDragScreenX: Double?
     private var smoothedDragVelocityX: Double = 0.0
     private var lastVelocityTimestamp: Double = 0.0
+    private var smoothedBobY: CGFloat = 0.0
+    private var smoothedBreathX: CGFloat = 1.0
+    private var smoothedBreathY: CGFloat = 1.0
+    private var smoothedTiltRad: CGFloat = 0.0
+    private var lastPoseKey: String = ""
+    private var lastMotionUpdateAt: Double = 0.0
+    private var staticJumpingCache: [String: Bool] = [:]
 
     init(botId: String, initialSize: CGSize, delegate: PetSpriteViewDelegate) {
         self.botId = botId
@@ -577,7 +663,7 @@ final class PetWindowPair {
             return
         }
         petPanel.alphaValue = isOptionPassthrough ? 0.32 : 1.0
-        petPanel.ignoresMouseEvents = isOptionPassthrough
+        petPanel.ignoresMouseEvents = isPreviewClickThrough || isOptionPassthrough
         bubblePanel.alphaValue = 1.0
     }
 
@@ -657,6 +743,31 @@ final class PetWindowPair {
         BubbleTextSanitizer.pickWinningBasename(from: snapshot)
     }
 
+    private func isStaticJumpingPack(_ pack: LoadedPetPack) -> Bool {
+        if let cached = staticJumpingCache[pack.id] {
+            return cached
+        }
+        guard let frames = pack.framesByAnimation[.jumping], frames.count >= 2 else {
+            staticJumpingCache[pack.id] = true
+            return true
+        }
+        func fingerprint(_ img: CGImage) -> Data? {
+            let w = 8, h = 8
+            let cs = CGColorSpaceCreateDeviceRGB()
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                return nil
+            }
+            ctx.interpolationQuality = .none
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return Data(buf)
+        }
+        let first = fingerprint(frames[0])
+        let allSame = (first != nil) && frames.dropFirst().allSatisfy { fingerprint($0) == first }
+        staticJumpingCache[pack.id] = allSame
+        return allSame
+    }
+
     func updateSprite(
         bot: StageBotState,
         pack: LoadedPetPack,
@@ -672,7 +783,9 @@ final class PetWindowPair {
         preferredExtendedKey: String? = nil,
         facingMirrored: Bool = false,
         sessionCountBadgeImage: CGImage? = nil,
-        sessionCountBadgeKey: String = ""
+        sessionCountBadgeKey: String = "",
+        secondaryMotion: StageSecondaryMotionProfile = .neutral,
+        preResolvedFrame: (image: CGImage?, usedExtended: Bool)? = nil
     ) -> CGFloat {
         guard visible else {
             hideAll(animated: !reduceMotion)
@@ -696,13 +809,57 @@ final class PetWindowPair {
         }
 
         var hopOffset: CGFloat = 0.0
+        var clickHopActive = false
         if !reduceMotion, let clickStart = bot.clickReactionStartedAt {
             let elapsed = now - clickStart
             if elapsed >= 0.0 && elapsed < StageStateMachine.clickHopDurationSec {
                 let p = elapsed / StageStateMachine.clickHopDurationSec
                 hopOffset = CGFloat(sin(p * .pi) * 13.0)
+                clickHopActive = true
             }
         }
+
+        // Static degenerate `jumping` pack fallback (e.g., `glm-v05-pixel` when no click hop is active).
+        var staticJumpSquashX: CGFloat = 1.0
+        var staticJumpSquashY: CGFloat = 1.0
+        if !reduceMotion && bot.animation == .jumping && !bot.isDragging && !clickHopActive && isStaticJumpingPack(pack) {
+            let cycle = (now - bot.phaseEnteredAt).truncatingRemainder(dividingBy: 0.56)
+            let p = max(0.0, min(1.0, cycle / 0.56))
+            if p < 0.72 {
+                let arc = p / 0.72
+                hopOffset += CGFloat(sin(arc * .pi) * 11.0)
+            } else {
+                let land = (p - 0.72) / 0.28
+                let imp = sin(land * .pi)
+                staticJumpSquashX = CGFloat(1.0 + 0.10 * imp)
+                staticJumpSquashY = CGFloat(1.0 - 0.08 * imp)
+            }
+        }
+
+        // Smooth foot-anchored easing across pose / extended-key / secondary motion transitions.
+        let poseKey = "\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")"
+        let dtMotion = lastMotionUpdateAt > 0.0 ? max(0.016, min(0.20, now - lastMotionUpdateAt)) : 1.0
+        lastMotionUpdateAt = now
+        let poseChanged = !lastPoseKey.isEmpty && lastPoseKey != poseKey
+        lastPoseKey = poseKey
+
+        if reduceMotion || bot.isDragging {
+            smoothedBobY = 0.0
+            smoothedBreathX = 1.0
+            smoothedBreathY = 1.0
+            smoothedTiltRad = 0.0
+        } else {
+            let blend: CGFloat = poseChanged ? 0.35 : CGFloat(min(1.0, dtMotion * 11.0))
+            let targetBob = CGFloat(secondaryMotion.bobY)
+            let targetBX = CGFloat(secondaryMotion.breathScaleX)
+            let targetBY = CGFloat(secondaryMotion.breathScaleY)
+            let targetTilt = CGFloat(secondaryMotion.tiltRad)
+            smoothedBobY += (targetBob - smoothedBobY) * blend
+            smoothedBreathX += (targetBX - smoothedBreathX) * blend
+            smoothedBreathY += (targetBY - smoothedBreathY) * blend
+            smoothedTiltRad += (targetTilt - smoothedTiltRad) * blend
+        }
+        let totalHop = hopOffset + (reduceMotion ? 0.0 : smoothedBobY)
 
         // Velocity-damped drag tilt blended with subtle gentle sway
         var swayAngle: CGFloat = 0.0
@@ -725,23 +882,37 @@ final class PetWindowPair {
             smoothedDragVelocityX = 0.0
         }
 
-        // 0.18s landing squash & stretch upon drop
-        var squashX: CGFloat = 1.0
-        var squashY: CGFloat = 1.0
+        // 0.18s landing squash & stretch upon drop, multiplied with smoothed breath scale.
+        var squashX: CGFloat = staticJumpSquashX * smoothedBreathX
+        var squashY: CGFloat = staticJumpSquashY * smoothedBreathY
         if !reduceMotion, let dropAt = bot.lastDropAt {
             let elapsed = now - dropAt
             if elapsed >= 0.0 && elapsed < StageStateMachine.landingSquashSec {
                 let p = elapsed / StageStateMachine.landingSquashSec
                 let impulse = sin(p * .pi) * exp(-p * 2.2)
-                squashX = CGFloat(1.0 + 0.14 * impulse)
-                squashY = CGFloat(1.0 - 0.12 * impulse)
+                squashX *= CGFloat(1.0 + 0.14 * impulse)
+                squashY *= CGFloat(1.0 - 0.12 * impulse)
             }
         }
 
-        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(facingMirrored)|\(badgeKey)|\(sessionCountBadgeKey)|\(Int((hopOffset * 10).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))"
+        let sparkKind: String? = reduceMotion ? nil : secondaryMotion.sparkKind
+        let sparkStep: Int = {
+            guard let sparkKind else { return 0 }
+            switch sparkKind {
+            case "zzz": return Int(floor(now / 0.55)) % 4
+            case "doze": return Int(floor(now / 0.70)) % 3
+            case "proud": return Int(floor(now / 0.30)) % 3
+            case "thought": return Int(floor(now / 0.45)) % 3
+            case "collab_send", "collab_recv": return Int(floor(now / 0.25)) % 3
+            default: return 0
+            }
+        }()
+
+        // Quantize subtle transforms to prevent idle sub-pixel churn redraws.
+        let renderSig = "\(pack.id)|\(bot.displayName)|\(bot.animation.rawValue)|\(preferredExtendedKey ?? "")|\(bot.frameIndex)|\(Int(spriteSize.width))x\(Int(spriteSize.height))|\(bot.isDragging)|\(facingMirrored)|\(badgeKey)|\(sessionCountBadgeKey)|\(Int((totalHop * 2.0).rounded()))|\(Int((swayAngle * 100).rounded()))|\(Int((squashX * 100).rounded()))|\(Int((squashY * 100).rounded()))|\(Int((smoothedTiltRad * 100).rounded()))|\(sparkKind ?? "")|\(sparkStep)"
         if renderSig != lastRenderSignature {
             lastRenderSignature = renderSig
-            let resolved = pack.frame(
+            let resolved = preResolvedFrame ?? pack.frame(
                 for: bot.animation,
                 preferredExtendedKey: preferredExtendedKey,
                 index: bot.frameIndex
@@ -752,12 +923,15 @@ final class PetWindowPair {
                 spriteSize: spriteSize,
                 isDragging: bot.isDragging,
                 dragSwayAngle: swayAngle,
-                hopOffsetY: hopOffset,
+                hopOffsetY: totalHop,
                 squashScaleX: squashX,
                 squashScaleY: squashY,
                 badgeImage: badgeImage,
                 facingMirrored: facingMirrored,
-                sessionCountBadgeImage: sessionCountBadgeImage
+                sessionCountBadgeImage: sessionCountBadgeImage,
+                secondaryTiltRad: reduceMotion ? 0.0 : smoothedTiltRad,
+                secondarySparkKind: sparkKind,
+                secondarySparkStep: sparkStep
             )
         }
 
@@ -771,7 +945,7 @@ final class PetWindowPair {
             } else {
                 let targetAlpha = targetPetAlpha()
                 petPanel.alphaValue = 0.0
-                petPanel.ignoresMouseEvents = isOptionPassthrough
+                petPanel.ignoresMouseEvents = isPreviewClickThrough || isOptionPassthrough
                 petPanel.orderFrontRegardless()
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.12
@@ -800,7 +974,8 @@ final class PetWindowPair {
         isDark: Bool,
         reduceMotion: Bool,
         now: Double,
-        cwdBasename: String? = nil
+        cwdBasename: String? = nil,
+        bubbleStyle: BubbleStyle = .orange
     ) -> PlannedBubblePlacement? {
         guard let bubble = bot.bubble,
               let metrics = bubbleRenderer.measureMetrics(
@@ -809,7 +984,8 @@ final class PetWindowPair {
                 isDark: isDark,
                 isAsking: bubble.kind == .asking,
                 isInteraction: bubble.kind == .interaction,
-                cwdBasename: cwdBasename
+                cwdBasename: cwdBasename,
+                bubbleStyle: bubbleStyle
               ) else {
             return nil
         }
@@ -869,7 +1045,8 @@ final class PetWindowPair {
         bot: StageBotState,
         language: StageLanguage,
         isDark: Bool,
-        cwdBasename: String? = nil
+        cwdBasename: String? = nil,
+        bubbleStyle: BubbleStyle = .orange
     ) {
         guard let plan else {
             hideBubble()
@@ -892,7 +1069,8 @@ final class PetWindowPair {
             popInProgress: plan.popInProgress,
             isAsking: isAsking,
             isInteraction: isInteraction,
-            cwdBasename: safeBasename
+            cwdBasename: safeBasename,
+            bubbleStyle: bubbleStyle
         ) else {
             hideBubble()
             return
@@ -906,7 +1084,7 @@ final class PetWindowPair {
 
         let alphaInt = Int((adjustedLayout.alpha * 100.0).rounded())
         let popInt = Int((adjustedLayout.popInProgress * 100.0).rounded())
-        let bubbleSig = "\(bot.displayName)|\(safeBasename ?? "")|\(bot.accentColorHex)|\(adjustedLayout.bubbleKind.rawValue)|\(isAsking)|\(isInteraction)|\(adjustedLayout.tailDirection.rawValue)|\(isDark)|\(adjustedLayout.lines.joined(separator: "\n"))|\(alphaInt)|\(popInt)|\(Int(adjustedLayout.tailTipX))"
+        let bubbleSig = "\(bot.displayName)|\(safeBasename ?? "")|\(bot.accentColorHex)|\(bubbleStyle.rawValue)|\(adjustedLayout.bubbleKind.rawValue)|\(isAsking)|\(isInteraction)|\(adjustedLayout.tailDirection.rawValue)|\(isDark)|\(adjustedLayout.lines.joined(separator: "\n"))|\(alphaInt)|\(popInt)|\(Int(adjustedLayout.tailTipX))"
         if bubbleSig != lastBubbleSignature {
             lastBubbleSignature = bubbleSig
             bubbleView.update(layout: adjustedLayout)

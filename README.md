@@ -102,15 +102,17 @@ Double-clicking a pet verifies the running process's UID, regular top-level `.ap
 
 - Persistent menu bar icon & unified menu: A 16×16 (`32×32` at 2×) pixel icon stays in the macOS menu bar. It uses a monochrome template when idle or paused, and switches to amber with a `!` badge when any session is `asking` (with accessible counts). The menu bar menu and pet right-click menu share the same model: up to 5 sessions per tool (overflow opens Settings), skin switcher, pin/hide/unpeek, jump to host app, pause for 1 hour / resume, recall all pets, Settings… (`⌘,`), and Quit (`⌘Q`).
 - Native 3-tab Settings window: There is no local web admin page. The native app is the single writer of `config.json` (`⌘1`/`⌘2`/`⌘3` switch tabs, `⌘W` hides without quitting, `Esc` closes sheets, `orcapet://settings` reopens it):
-  - Pets: 7 tool cards (detected/verified first; cards turn green only after a real authenticated v2 event handshake and remain amber while waiting), optional Orca card when detected or connected, redacted diff preview with `0600` backup before hook writes, skin picker, and reversible Orca stand-in option.
-  - Behavior (4 controls):
+  - Pets: capability-driven layout—when Orca or local Orca Bots are present, the dynamic Orca Bots roster appears at the top (expanded, including inactive Bots with no open chat, each with independent visual-only skin selection and transient desktop try-on with Confirm/Cancel) with the 7 AI tool cards below; standalone zero-Orca users see only the 7 tool cards (detected/verified first; cards turn green only after a real authenticated v2 event handshake and remain amber while waiting), redacted diff preview with `0600` backup before hook writes, skin picker, and reversible Orca stand-in option.
+  - Behavior:
     1. Appear: `Follow AI apps` (default) / `Always on desktop`.
-    2. Alerts: chime when waiting (default on) and when done (default off). PCM audio (`44.1kHz` 16-bit mono) is synthesized in memory with no bundled sound files.
-    3. Voice: `Off` / `System` (`AVSpeechSynthesizer`) / `Custom…` (loopback HTTP URL or direct-argv command requiring local confirmation).
-    4. Launch at login: macOS 13+ `SMAppService.mainApp`.
+    2. Presence & linger: global maximum visible unique pets (`1–20`, default `3`), global appearance while working (`On demand` by default or `Keep visible while working`), and post-task linger duration (`0–300s`, supporting `0s` immediate exit and fractional seconds, default `6s`), with optional per-Bot / per-tool overrides (`Inherit global` to restore inheritance).
+    3. Alerts: chime when waiting (default on) and when done (default off). PCM audio (`44.1kHz` 16-bit mono) is synthesized in memory with no bundled sound files.
+    4. Voice: `Off` / `System` (`AVSpeechSynthesizer`) / `Custom…` (loopback HTTP URL or direct-argv command requiring local confirmation).
+    5. Launch at login: macOS 13+ `SMAppService.mainApp`.
+    - Desktop pet bubbles use a unified warm-orange pixel bubble style across all Bots and tools (Light/Dark compatible, with distinct `asking`, red-framed `failed`, `collab`, and `voice` indicators; legacy `config.json` `bubbleStyle` values remain backward-compatible and resolve to warm orange).
   - Advanced (5 rows): open `config.json` (with built-in v2 field reference), open pet assets directory, copy redacted diagnostics, uninstall all hooks, reset all state.
 - Multi-session aggregation & TTL watchdog:
-  - Sessions aggregate strictly by `(harness, session_id)` inside the app; `notify-stage.sh` and `StageHelper` remain stateless. Only Orca expands named bot namespaces (`orca:<slug>`).
+  - Sessions aggregate strictly by `(harness, session_id)` inside the app; `notify-stage.sh` and `StageHelper` remain stateless. Only Orca expands named bot namespaces (`orca:<slug>`), and active dispatched Orca structured workers are attributed read-only to their root dispatching Bot so a Bot stays present while its background workers run (folding nested coding tools and starting post-task linger only after the last task finishes).
   - Priority arbitration: `asking > failed > working > done > idle`, then newest `occurred_at_ms`, then `event_id`, then canonical session key.
   - Concurrent session badge `×N` counts only `asking` and `working`, appears when `count >= 2` (capped at `×99+`, amber when `asking`).
   - Speech bubbles show only the sanitized directory `basename` (max 24 chars, separators/control/bidi characters stripped), never full paths.

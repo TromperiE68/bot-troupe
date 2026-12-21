@@ -213,7 +213,7 @@ public struct SystemSMAppServiceManager: LoginItemManaging {
 
 public struct ResourceInstallerConfig: Sendable {
     public static let defaultLegacyPlistLabel = "com.local.orca-pet-stage"
-    public static let defaultDisplayName = "AI Pet Stage"
+    public static let defaultDisplayName = "Stage"
     public static let defaultAppBundleName = "OrcaPetStage.app"
     public static let modelPetsDirectoryName = "model-pets"
 

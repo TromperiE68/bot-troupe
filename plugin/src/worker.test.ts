@@ -339,7 +339,7 @@ test('manifest enforces minimal read-only permissions, four pass hooks, no old c
     autoApprove?: unknown
   }
 
-  assert.equal(manifest.version, '0.5.0')
+  assert.equal(manifest.version, '1.0.0')
   assert.deepEqual(
     manifest.capabilities.map((c) => c.kind),
     ['workspace:read', 'agent:read']

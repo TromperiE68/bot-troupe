@@ -10,6 +10,10 @@ public struct InteractionVisualLink: Equatable, Sendable {
     public let kindRaw: String
     public let progress: CGFloat
     public let summary: String?
+    public let phaseProgress: CGFloat
+    public let senderBurst: CGFloat
+    public let receiverBurst: CGFloat
+    public let reduceMotion: Bool
 
     public init(
         id: String,
@@ -17,14 +21,23 @@ public struct InteractionVisualLink: Equatable, Sendable {
         toPoint: CGPoint,
         kindRaw: String,
         progress: CGFloat,
-        summary: String? = nil
+        summary: String? = nil,
+        phaseProgress: CGFloat? = nil,
+        senderBurst: CGFloat = 0.0,
+        receiverBurst: CGFloat = 0.0,
+        reduceMotion: Bool = false
     ) {
         self.id = id
         self.fromPoint = fromPoint
         self.toPoint = toPoint
         self.kindRaw = kindRaw
-        self.progress = min(max(progress, 0.0), 1.0)
+        let clamped = min(max(progress, 0.0), 1.0)
+        self.progress = clamped
         self.summary = summary
+        self.phaseProgress = min(max(phaseProgress ?? clamped, 0.0), 1.0)
+        self.senderBurst = min(max(senderBurst, 0.0), 1.0)
+        self.receiverBurst = min(max(receiverBurst, 0.0), 1.0)
+        self.reduceMotion = reduceMotion
     }
 }
 
@@ -118,7 +131,7 @@ public final class InteractionOverlayView: NSView {
     }
 
     private func drawLink(_ link: InteractionVisualLink, in ctx: CGContext) {
-        let progress = min(max(link.progress, 0.0), 1.0)
+        let progress = min(max(link.phaseProgress, 0.0), 1.0)
         let from = CGPoint(x: link.fromPoint.x - screenOrigin.x, y: link.fromPoint.y - screenOrigin.y)
         let to = CGPoint(x: link.toPoint.x - screenOrigin.x, y: link.toPoint.y - screenOrigin.y)
         let kind = VisualKind(raw: link.kindRaw)
@@ -129,11 +142,11 @@ public final class InteractionOverlayView: NSView {
         let arcHeight = min(max(dist * 0.22, 24.0), 96.0)
         let control = CGPoint(x: (from.x + to.x) * 0.5, y: max(from.y, to.y) + arcHeight)
 
-        let envelopeAlpha = fadeEnvelope(for: progress)
+        let envelopeAlpha = link.reduceMotion ? 0.90 : fadeEnvelope(for: progress)
         guard envelopeAlpha > 0.01 else { return }
 
         if kind == .collab {
-            drawCollabSparkles(from: from, control: control, to: to, progress: progress, alpha: envelopeAlpha, in: ctx)
+            drawCollabSparkles(from: from, control: control, to: to, progress: link.reduceMotion ? 0.5 : progress, alpha: envelopeAlpha, in: ctx)
             return
         }
 
@@ -142,14 +155,15 @@ public final class InteractionOverlayView: NSView {
             case .handoff: return darkMode ? RGB(0xF6C945) : RGB(0xC98B14)
             case .dispatch: return darkMode ? RGB(0x7DA3F5) : RGB(0x4569B8)
             case .question: return darkMode ? RGB(0x6ED4F5) : RGB(0x1E87B5)
-            case .reply, .workerDone: return darkMode ? RGB(0x6BE099) : RGB(0x289E5C)
+            case .reply: return darkMode ? RGB(0x6BE099) : RGB(0x289E5C)
+            case .workerDone: return darkMode ? RGB(0xF6C945) : RGB(0x34A866)
             case .collab: return darkMode ? RGB(0xB8A6F5) : RGB(0x7664B5)
             }
         }()
 
-        // Dashed pixel arc flowing gently along progress
+        // Dashed pixel arc flowing gently along progress (static under reduceMotion).
         let dotCount = max(8, min(32, Int((dist / 16.0).rounded())))
-        let phaseShift = progress * 0.35
+        let phaseShift: CGFloat = link.reduceMotion ? 0.0 : progress * 0.35
         for i in 0...dotCount {
             let baseT = CGFloat(i) / CGFloat(dotCount)
             let t = (baseT + phaseShift).truncatingRemainder(dividingBy: 1.0)
@@ -161,22 +175,25 @@ public final class InteractionOverlayView: NSView {
             fillPixelRect(in: ctx, center: pt, width: size, height: size, color: arcColor, alpha: dotAlpha)
         }
 
-        // Smooth ease-in-out travel along the arc for the flying 16-bit token
-        let easedT = easeInOutCubic(progress)
+        // Smooth ease-in-out travel along the arc (pinned at midpoint when reduceMotion == true).
+        let easedT: CGFloat = link.reduceMotion ? 0.5 : easeInOutCubic(progress)
         let currentPt = quadBezier(from: from, control: control, to: to, t: easedT)
 
-        // Two subtle trailing pixels behind the token
-        for step in 1...2 {
-            let trailT = max(0.0, easedT - CGFloat(step) * 0.05)
-            let trailPt = quadBezier(from: from, control: control, to: to, t: trailT)
-            fillPixelRect(
-                in: ctx,
-                center: trailPt,
-                width: px * 1.5,
-                height: px * 1.5,
-                color: arcColor,
-                alpha: envelopeAlpha * (step == 1 ? 0.55 : 0.28)
-            )
+        if !link.reduceMotion {
+            let trailSteps = (kind == .dispatch) ? 4 : 2
+            for step in 1...trailSteps {
+                let trailT = max(0.0, easedT - CGFloat(step) * (kind == .dispatch ? 0.045 : 0.05))
+                let trailPt = quadBezier(from: from, control: control, to: to, t: trailT)
+                let trailAlpha = envelopeAlpha * max(0.14, 0.62 - CGFloat(step) * 0.14)
+                let trailSize = (kind == .dispatch && step == 1) ? (px * 2.0) : (px * 1.5)
+                fillPixelRect(in: ctx, center: trailPt, width: trailSize, height: trailSize, color: arcColor, alpha: trailAlpha)
+            }
+            if link.senderBurst > 0.02 {
+                drawBurstRing(center: from, strength: link.senderBurst, color: arcColor, isArrival: false, alpha: envelopeAlpha, in: ctx)
+            }
+            if link.receiverBurst > 0.02 {
+                drawBurstRing(center: to, strength: link.receiverBurst, color: arcColor, isArrival: true, alpha: envelopeAlpha, in: ctx)
+            }
         }
 
         switch kind {
@@ -185,11 +202,77 @@ public final class InteractionOverlayView: NSView {
         case .dispatch:
             drawEnvelopeToken(center: currentPt, waxColor: RGB(0x4D78D6), alpha: envelopeAlpha, in: ctx)
         case .question:
+            if !link.reduceMotion {
+                let pulse = 0.25 + 0.35 * abs(sin(progress * .pi * 4.0))
+                fillPixelRect(in: ctx, center: currentPt, width: px * 11, height: px * 13, color: RGB(0x6ED4F5), alpha: envelopeAlpha * pulse * 0.45)
+            }
             drawQuestionToken(center: currentPt, alpha: envelopeAlpha, in: ctx)
-        case .reply, .workerDone:
+        case .reply:
             drawCheckToken(center: currentPt, alpha: envelopeAlpha, in: ctx)
+            if !link.reduceMotion && progress > 0.65 {
+                drawCrossStar(center: CGPoint(x: currentPt.x + 12.0, y: currentPt.y + 8.0), armLength: 1, color: RGB(0x7AEBA6), alpha: envelopeAlpha * 0.85, in: ctx)
+            }
+        case .workerDone:
+            drawMedalToken(center: currentPt, alpha: envelopeAlpha, in: ctx)
+            if !link.reduceMotion {
+                let arm = (sin(progress * .pi * 3.0) > 0.0) ? 2 : 1
+                drawCrossStar(center: CGPoint(x: currentPt.x - 14.0, y: currentPt.y + 10.0), armLength: arm, color: RGB(0xF6D96B), alpha: envelopeAlpha * 0.9, in: ctx)
+                drawCrossStar(center: CGPoint(x: currentPt.x + 14.0, y: currentPt.y + 8.0), armLength: 1, color: RGB(0x7AEBA6), alpha: envelopeAlpha * 0.9, in: ctx)
+            }
         case .collab:
             break
+        }
+    }
+
+    private func drawBurstRing(
+        center: CGPoint,
+        strength: CGFloat,
+        color: RGB,
+        isArrival: Bool,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let spread = (isArrival ? 12.0 : 8.0) + (1.0 - strength) * (isArrival ? 18.0 : 12.0)
+        let burstAlpha = alpha * strength * 0.9
+        let angles: [CGFloat] = isArrival ? [0.25, 0.75, 1.25, 1.75] : [0.0, 0.5, 1.0, 1.5]
+        for a in angles {
+            let rad = a * .pi
+            let pt = CGPoint(x: center.x + cos(rad) * spread, y: center.y + sin(rad) * spread)
+            if isArrival {
+                drawCrossStar(center: pt, armLength: 1, color: color, alpha: burstAlpha, in: ctx)
+            } else {
+                fillPixelRect(in: ctx, center: pt, width: px * 1.5, height: px * 1.5, color: color, alpha: burstAlpha)
+            }
+        }
+    }
+
+    /// 11x11 gold-rimmed green completion medal for `worker_done`.
+    private func drawMedalToken(center: CGPoint, alpha: CGFloat, in ctx: CGContext) {
+        let size = 11
+        let ox = snap(center.x - CGFloat(size) * px * 0.5)
+        let oy = snap(center.y - CGFloat(size) * px * 0.5)
+        let gold = RGB(0xF6C945)
+        let goldDark = RGB(0xB87E0E)
+        let fill = RGB(0x31B56B)
+        let check = RGB(0xFFFDF2)
+
+        func p(_ x: Int, _ y: Int, _ c: RGB) {
+            ctx.setFillColor(c.cgColor(alpha: alpha))
+            ctx.fill(CGRect(x: ox + CGFloat(x) * px, y: oy + CGFloat(y) * px, width: px, height: px))
+        }
+
+        for y in 0..<size {
+            for x in 0..<size {
+                let isCorner = (x == 0 || x == size - 1) && (y == 0 || y == size - 1)
+                if isCorner { continue }
+                let isOuter = (x == 0 || x == size - 1 || y == 0 || y == size - 1)
+                let isInnerGold = (x == 1 || x == size - 2 || y == 1 || y == size - 2)
+                p(x, y, isOuter ? goldDark : (isInnerGold ? gold : fill))
+            }
+        }
+        let checkCoords: [(Int, Int)] = [(3, 5), (4, 4), (5, 3), (6, 4), (7, 5), (8, 6)]
+        for (cx, cy) in checkCoords {
+            p(cx, cy, check)
         }
     }
 

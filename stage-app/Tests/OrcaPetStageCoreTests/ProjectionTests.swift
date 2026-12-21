@@ -470,7 +470,7 @@ struct ProjectionTests {
         #expect(stationaryCoding.movement == .stationary)
 
         let stationaryCmd = StageAnimationPolicy.resolve(phase: .working, activity: .running_cmd, deltaX: 0.0)
-        #expect(stationaryCmd.baseAnimation == .idle)
+        #expect(stationaryCmd.baseAnimation == .running)
         #expect(stationaryCmd.preferredExtendedKey == "running_cmd")
         #expect(stationaryCmd.movement == .stationary)
     }

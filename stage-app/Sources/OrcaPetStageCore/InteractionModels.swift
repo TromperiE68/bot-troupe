@@ -328,7 +328,424 @@ public struct CrossPetParsedEvent: Equatable, Sendable {
     }
 }
 
-// MARK: - Movement & Animation Policy (Locomotion vs Stationary Office/Idle)
+// MARK: - Movement, Gait & Animation Policy (Locomotion vs Stationary Office/Idle)
+
+/// Deterministic horizontal locomotion gait used to separate calm short walks from longer runs.
+public enum StageLocomotionGait: String, Equatable, Sendable {
+    case stationary
+    case walking
+    case running
+
+    public var isMoving: Bool {
+        self != .stationary
+    }
+
+    public var frameDurationScale: Double {
+        switch self {
+        case .walking: return 1.45
+        case .stationary, .running: return 1.0
+        }
+    }
+}
+
+/// Participant role during a cross-bot choreography sequence.
+public enum InteractionRole: String, Equatable, Sendable {
+    case sender
+    case receiver
+}
+
+/// Normalized choreography phase across a cross-bot interaction lifecycle.
+public enum InteractionChoreographyPhase: String, Equatable, Sendable {
+    case approach
+    case send
+    case inFlight
+    case receive
+    case settle
+
+    public static func from(progress rawProgress: Double) -> InteractionChoreographyPhase {
+        let p = min(max(rawProgress.isFinite ? rawProgress : 0.0, 0.0), 1.0)
+        if p < 0.18 { return .approach }
+        if p < 0.45 { return .send }
+        if p < 0.68 { return .inFlight }
+        if p < 0.90 { return .receive }
+        return .settle
+    }
+
+    public static func isTokenInFlight(progress rawProgress: Double) -> Bool {
+        let p = min(max(rawProgress.isFinite ? rawProgress : 0.0, 0.0), 1.0)
+        return p >= 0.22 && p < 0.72
+    }
+}
+
+/// Role- and phase-aware pose cue for cross-bot interactions with graceful legacy pack fallback metadata.
+public struct StageInteractionChoreographyCue: Equatable, Sendable {
+    public let role: InteractionRole
+    public let phase: InteractionChoreographyPhase
+    public let kind: BotInteractionKind
+    public let baseAnimation: PetAnimationName
+    public let preferredExtendedKey: String?
+    public let fallbackBaseAnimation: PetAnimationName
+    public let fallbackExtendedKey: String?
+    public let progress: Double
+    public let tokenInFlight: Bool
+
+    public init(
+        role: InteractionRole,
+        phase: InteractionChoreographyPhase,
+        kind: BotInteractionKind,
+        baseAnimation: PetAnimationName,
+        preferredExtendedKey: String?,
+        fallbackBaseAnimation: PetAnimationName,
+        fallbackExtendedKey: String?,
+        progress: Double,
+        tokenInFlight: Bool
+    ) {
+        self.role = role
+        self.phase = phase
+        self.kind = kind
+        self.baseAnimation = baseAnimation
+        self.preferredExtendedKey = preferredExtendedKey
+        self.fallbackBaseAnimation = fallbackBaseAnimation
+        self.fallbackExtendedKey = fallbackExtendedKey
+        self.progress = progress
+        self.tokenInFlight = tokenInFlight
+    }
+
+    public static func resolve(
+        kind: BotInteractionKind,
+        role: InteractionRole,
+        progress rawProgress: Double
+    ) -> StageInteractionChoreographyCue {
+        let p = min(max(rawProgress.isFinite ? rawProgress : 0.0, 0.0), 1.0)
+        let phase = InteractionChoreographyPhase.from(progress: p)
+        let tokenInFlight = InteractionChoreographyPhase.isTokenInFlight(progress: p)
+
+        let baseAnimation: PetAnimationName
+        let preferredExtendedKey: String
+        let fallbackBase: PetAnimationName
+        let fallbackExtended: String?
+
+        switch kind {
+        case .handoff:
+            baseAnimation = .idle
+            preferredExtendedKey = "handoff"
+            fallbackBase = (role == .sender) ? .waving : .waiting
+            fallbackExtended = nil
+        case .dispatch:
+            baseAnimation = .idle
+            preferredExtendedKey = "dispatch"
+            fallbackBase = (role == .sender) ? .waving : .waiting
+            fallbackExtended = nil
+        case .worker_done:
+            baseAnimation = .idle
+            preferredExtendedKey = "worker_done"
+            fallbackBase = (role == .sender) ? .review : .waving
+            fallbackExtended = nil
+        case .question:
+            baseAnimation = .waiting
+            preferredExtendedKey = "question"
+            fallbackBase = .waiting
+            fallbackExtended = nil
+        case .reply:
+            baseAnimation = .waving
+            preferredExtendedKey = "reply"
+            fallbackBase = (role == .sender) ? .waving : .idle
+            fallbackExtended = nil
+        case .collab:
+            baseAnimation = .waving
+            preferredExtendedKey = "collab"
+            fallbackBase = .waving
+            fallbackExtended = "handoff"
+        }
+
+        return StageInteractionChoreographyCue(
+            role: role,
+            phase: phase,
+            kind: kind,
+            baseAnimation: baseAnimation,
+            preferredExtendedKey: preferredExtendedKey,
+            fallbackBaseAnimation: fallbackBase,
+            fallbackExtendedKey: fallbackExtended,
+            progress: p,
+            tokenInFlight: tokenInFlight
+        )
+    }
+}
+
+/// Pure deterministic secondary micro-motion profile (bob, breath squash/stretch, tilt, spark tag).
+/// Always returns zeroed neutral values when `reduceMotion == true`.
+public struct StageSecondaryMotionProfile: Equatable, Sendable {
+    public let bobY: Double
+    public let breathScaleX: Double
+    public let breathScaleY: Double
+    public let tiltRad: Double
+    public let sparkKind: String?
+    public let isDozing: Bool
+    public let isSleeping: Bool
+
+    public static let neutral = StageSecondaryMotionProfile(
+        bobY: 0.0,
+        breathScaleX: 1.0,
+        breathScaleY: 1.0,
+        tiltRad: 0.0,
+        sparkKind: nil,
+        isDozing: false,
+        isSleeping: false
+    )
+
+    public init(
+        bobY: Double,
+        breathScaleX: Double,
+        breathScaleY: Double,
+        tiltRad: Double,
+        sparkKind: String?,
+        isDozing: Bool,
+        isSleeping: Bool = false
+    ) {
+        self.bobY = bobY
+        self.breathScaleX = breathScaleX
+        self.breathScaleY = breathScaleY
+        self.tiltRad = tiltRad
+        self.sparkKind = sparkKind
+        self.isDozing = isDozing
+        self.isSleeping = isSleeping
+    }
+
+    public static func resolve(
+        phase: BotStagePhase,
+        activity: BotActivityKind?,
+        gait: StageLocomotionGait,
+        idleDurationSec: Double,
+        interactionRole: InteractionRole?,
+        interactionPhase: InteractionChoreographyPhase?,
+        reduceMotion: Bool,
+        now: Double
+    ) -> StageSecondaryMotionProfile {
+        if reduceMotion {
+            return .neutral
+        }
+        let t = now.isFinite ? now : 0.0
+
+        switch gait {
+        case .running:
+            return StageSecondaryMotionProfile(
+                bobY: abs(sin(t * 14.0)) * 3.0,
+                breathScaleX: 1.02,
+                breathScaleY: 0.98,
+                tiltRad: 0.06,
+                sparkKind: "dash",
+                isDozing: false,
+                isSleeping: false
+            )
+        case .walking:
+            return StageSecondaryMotionProfile(
+                bobY: abs(sin(t * 8.0)) * 0.8,
+                breathScaleX: 1.0,
+                breathScaleY: 1.0,
+                tiltRad: 0.0,
+                sparkKind: nil,
+                isDozing: false,
+                isSleeping: false
+            )
+        case .stationary:
+            break
+        }
+
+        if let ixPhase = interactionPhase, let role = interactionRole {
+            switch ixPhase {
+            case .send:
+                let sign = (role == .sender) ? 1.0 : -1.0
+                return StageSecondaryMotionProfile(
+                    bobY: (role == .sender ? 2.2 : 0.6),
+                    breathScaleX: 1.0 + (role == .sender ? 0.02 : 0.0),
+                    breathScaleY: 1.0 - (role == .sender ? 0.02 : 0.0),
+                    tiltRad: 0.05 * sign,
+                    sparkKind: role == .sender ? "collab_send" : nil,
+                    isDozing: false,
+                    isSleeping: false
+                )
+            case .receive:
+                let sign = (role == .receiver) ? 1.0 : -1.0
+                return StageSecondaryMotionProfile(
+                    bobY: (role == .receiver ? 1.8 : 0.4),
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + (role == .receiver ? 0.02 : 0.0),
+                    tiltRad: 0.035 * sign,
+                    sparkKind: role == .receiver ? "collab_recv" : nil,
+                    isDozing: false,
+                    isSleeping: false
+                )
+            case .approach, .inFlight, .settle:
+                return StageSecondaryMotionProfile(
+                    bobY: abs(sin(t * 4.5)) * 0.8,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + sin(t * 4.0) * 0.012,
+                    tiltRad: (role == .sender ? 0.02 : -0.02),
+                    sparkKind: ixPhase == .inFlight ? "collab" : nil,
+                    isDozing: false,
+                    isSleeping: false
+                )
+            }
+        }
+
+        switch phase {
+        case .working, .entering(next: .working):
+            switch activity {
+            case .coding:
+                let w = sin(t * 7.5)
+                return StageSecondaryMotionProfile(
+                    bobY: w * 0.6,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + w * 0.015,
+                    tiltRad: 0.015,
+                    sparkKind: "code",
+                    isDozing: false
+                )
+            case .running_cmd:
+                let w = sin(t * 9.0)
+                return StageSecondaryMotionProfile(
+                    bobY: abs(w) * 0.9,
+                    breathScaleX: 1.015,
+                    breathScaleY: 0.985,
+                    tiltRad: w * 0.02,
+                    sparkKind: "cmd",
+                    isDozing: false
+                )
+            case .thinking:
+                return StageSecondaryMotionProfile(
+                    bobY: sin(t * 2.2) * 0.5,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + sin(t * 2.2) * 0.012,
+                    tiltRad: sin(t * 2.2) * 0.03,
+                    sparkKind: "thought",
+                    isDozing: false
+                )
+            case .searching:
+                return StageSecondaryMotionProfile(
+                    bobY: abs(sin(t * 3.5)) * 0.7,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0,
+                    tiltRad: sin(t * 3.5) * 0.035,
+                    sparkKind: "scan",
+                    isDozing: false
+                )
+            case .compacting:
+                let w = sin(t * 5.0)
+                return StageSecondaryMotionProfile(
+                    bobY: 0.0,
+                    breathScaleX: 1.0 + w * 0.025,
+                    breathScaleY: 1.0 - w * 0.025,
+                    tiltRad: 0.0,
+                    sparkKind: "compact",
+                    isDozing: false
+                )
+            case .reading:
+                let w = sin(t * 2.4)
+                return StageSecondaryMotionProfile(
+                    bobY: 0.0,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + w * 0.015,
+                    tiltRad: 0.01,
+                    sparkKind: nil,
+                    isDozing: false
+                )
+            case .asking:
+                return StageSecondaryMotionProfile(
+                    bobY: abs(sin(t * 5.0)) * 1.6,
+                    breathScaleX: 1.0,
+                    breathScaleY: 1.0 + abs(sin(t * 5.0)) * 0.02,
+                    tiltRad: 0.0,
+                    sparkKind: "alert",
+                    isDozing: false
+                )
+            case .proud:
+                return StageSecondaryMotionProfile(
+                    bobY: abs(sin(t * 6.0)) * 2.8,
+                    breathScaleX: 1.02,
+                    breathScaleY: 1.02,
+                    tiltRad: sin(t * 6.0) * 0.03,
+                    sparkKind: "proud",
+                    isDozing: false
+                )
+            case nil:
+                let w = sin(t * 3.2)
+                return StageSecondaryMotionProfile(
+                    bobY: 0.0,
+                    breathScaleX: 1.0 - w * 0.012,
+                    breathScaleY: 1.0 + w * 0.018,
+                    tiltRad: 0.0,
+                    sparkKind: nil,
+                    isDozing: false
+                )
+            }
+        case .waiting, .entering(next: .waiting):
+            return StageSecondaryMotionProfile(
+                bobY: abs(sin(t * 5.0)) * 1.6,
+                breathScaleX: 1.0,
+                breathScaleY: 1.0 + abs(sin(t * 5.0)) * 0.02,
+                tiltRad: sin(t * 2.5) * 0.02,
+                sparkKind: "alert",
+                isDozing: false
+            )
+        case .failed, .entering(next: .failed):
+            return StageSecondaryMotionProfile(
+                bobY: 0.0,
+                breathScaleX: 1.02,
+                breathScaleY: 0.97,
+                tiltRad: sin(t * 18.0) * 0.04,
+                sparkKind: "error",
+                isDozing: false
+            )
+        case .reviewing, .entering(next: .reviewing):
+            let amp = (activity == .proud) ? 2.8 : 1.5
+            return StageSecondaryMotionProfile(
+                bobY: abs(sin(t * 6.0)) * amp,
+                breathScaleX: 1.01,
+                breathScaleY: 1.015,
+                tiltRad: sin(t * 4.0) * 0.025,
+                sparkKind: activity == .proud ? "proud" : "done",
+                isDozing: false
+            )
+        case .duty, .roaming, .entering(next: .duty), .entering(next: .roaming):
+            if idleDurationSec >= 120.0 {
+                let w = sin(t * 1.1)
+                return StageSecondaryMotionProfile(
+                    bobY: 0.0,
+                    breathScaleX: 1.0 - w * 0.02,
+                    breathScaleY: 1.0 + w * 0.03,
+                    tiltRad: 0.04,
+                    sparkKind: "zzz",
+                    isDozing: false,
+                    isSleeping: true
+                )
+            }
+            if idleDurationSec >= 45.0 {
+                let w = sin(t * 1.6)
+                return StageSecondaryMotionProfile(
+                    bobY: 0.0,
+                    breathScaleX: 1.0 - w * 0.015,
+                    breathScaleY: 1.0 + w * 0.022,
+                    tiltRad: 0.025,
+                    sparkKind: "doze",
+                    isDozing: true,
+                    isSleeping: false
+                )
+            }
+            let w = sin(t * 2.0)
+            return StageSecondaryMotionProfile(
+                bobY: 0.0,
+                breathScaleX: 1.0 - w * 0.008,
+                breathScaleY: 1.0 + w * 0.012,
+                tiltRad: 0.0,
+                sparkKind: nil,
+                isDozing: false,
+                isSleeping: false
+            )
+        case .leaving:
+            return .neutral
+        }
+    }
+}
 
 /// Distinguishes actual horizontal displacement from stationary desk/idle poses.
 public enum StageMovementState: String, Equatable, Sendable {
@@ -357,8 +774,8 @@ public enum StageMovementState: String, Equatable, Sendable {
 }
 
 /// Pure deterministic animation resolver separating horizontal locomotion from stationary poses.
-/// Stationary `working` defaults to `.idle` (never loops `.running`) while preserving explicit `activity`
-/// for extended office rows or activity badges.
+/// Supports v0.6 walking/running gaits, `running_cmd` Row 7 mapping, calm doze/sleep poses,
+/// short transition keys, and dual-role cross-bot interaction choreography with graceful legacy fallback.
 public enum StageAnimationPolicy {
     public static let movementEpsilonPt: Double = 0.25
 
@@ -366,15 +783,21 @@ public enum StageAnimationPolicy {
         public let baseAnimation: PetAnimationName
         public let preferredExtendedKey: String?
         public let movement: StageMovementState
+        public let gait: StageLocomotionGait
+        public let frameDurationScale: Double
 
         public init(
             baseAnimation: PetAnimationName,
             preferredExtendedKey: String?,
-            movement: StageMovementState
+            movement: StageMovementState,
+            gait: StageLocomotionGait = .stationary,
+            frameDurationScale: Double = 1.0
         ) {
             self.baseAnimation = baseAnimation
             self.preferredExtendedKey = preferredExtendedKey
             self.movement = movement
+            self.gait = gait
+            self.frameDurationScale = frameDurationScale
         }
     }
 
@@ -387,6 +810,13 @@ public enum StageAnimationPolicy {
         clickElapsed: Double = 0.0,
         clickHopDurationSec: Double = 0.42,
         inDutyWave: Bool = false,
+        activeInteractionKind: BotInteractionKind? = nil,
+        interactionRole: InteractionRole? = nil,
+        interactionPhase: InteractionChoreographyPhase? = nil,
+        gait: StageLocomotionGait = .running,
+        isDozing: Bool = false,
+        isSleeping: Bool = false,
+        transitionExtendedKey: String? = nil,
         epsilon: Double = movementEpsilonPt
     ) -> AnimationSelection {
         if isDragging {
@@ -399,25 +829,75 @@ public enum StageAnimationPolicy {
 
         let movement = StageMovementState.from(deltaX: deltaX, epsilon: epsilon)
         if let locomotion = movement.locomotionAnimation {
-            // Strictly isolate horizontal locomotion from static office extended poses.
-            return AnimationSelection(baseAnimation: locomotion, preferredExtendedKey: nil, movement: movement)
+            let resolvedGait: StageLocomotionGait = (gait == .walking) ? .walking : .running
+            let walkExtKey: String? = {
+                guard resolvedGait == .walking else { return nil }
+                return movement == .movingRight ? "walking-right" : "walking-left"
+            }()
+            return AnimationSelection(
+                baseAnimation: locomotion,
+                preferredExtendedKey: walkExtKey,
+                movement: movement,
+                gait: resolvedGait,
+                frameDurationScale: resolvedGait.frameDurationScale
+            )
+        }
+
+        if let ixKind = activeInteractionKind,
+           phase != .leaving,
+           activity != .asking,
+           phase != .waiting,
+           phase != .entering(next: .waiting) {
+            let role = interactionRole ?? .sender
+            let progress: Double = {
+                switch interactionPhase {
+                case .approach: return 0.10
+                case .send: return 0.30
+                case .inFlight: return 0.55
+                case .receive: return 0.78
+                case .settle: return 0.95
+                case nil: return 0.30
+                }
+            }()
+            let cue = StageInteractionChoreographyCue.resolve(kind: ixKind, role: role, progress: progress)
+            return AnimationSelection(
+                baseAnimation: cue.baseAnimation,
+                preferredExtendedKey: cue.preferredExtendedKey,
+                movement: .stationary
+            )
+        }
+
+        if let txKey = transitionExtendedKey, !txKey.isEmpty, phase != .leaving, activity != .asking {
+            let base: PetAnimationName = {
+                switch phase {
+                case .waiting, .entering(next: .waiting): return .waiting
+                case .failed, .entering(next: .failed): return .failed
+                case .reviewing, .entering(next: .reviewing): return .review
+                default: return .idle
+                }
+            }()
+            return AnimationSelection(
+                baseAnimation: base,
+                preferredExtendedKey: txKey,
+                movement: .stationary
+            )
         }
 
         switch phase {
         case .entering(let next):
-            return resolveStationary(steady: next, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: next, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .working:
-            return resolveStationary(steady: .working, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: .working, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .waiting:
-            return resolveStationary(steady: .waiting, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: .waiting, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .failed:
-            return resolveStationary(steady: .failed, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: .failed, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .reviewing:
-            return resolveStationary(steady: .reviewing, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: .reviewing, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .duty:
-            return resolveStationary(steady: .duty, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: .duty, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .roaming:
-            return resolveStationary(steady: .roaming, activity: activity, inDutyWave: inDutyWave)
+            return resolveStationary(steady: .roaming, activity: activity, inDutyWave: inDutyWave, isDozing: isDozing, isSleeping: isSleeping)
         case .leaving:
             return AnimationSelection(baseAnimation: .idle, preferredExtendedKey: nil, movement: .stationary)
         }
@@ -426,16 +906,20 @@ public enum StageAnimationPolicy {
     private static func resolveStationary(
         steady: SteadyPhase,
         activity: BotActivityKind?,
-        inDutyWave: Bool
+        inDutyWave: Bool,
+        isDozing: Bool = false,
+        isSleeping: Bool = false
     ) -> AnimationSelection {
         switch steady {
         case .working:
-            // Never loop `.running` while stationary; `.idle` keeps calm posture and preserves explicit `activity`.
             if activity == .asking {
                 return AnimationSelection(baseAnimation: .waiting, preferredExtendedKey: "asking", movement: .stationary)
             }
             if activity == .proud {
                 return AnimationSelection(baseAnimation: .review, preferredExtendedKey: "proud", movement: .stationary)
+            }
+            if activity == .running_cmd {
+                return AnimationSelection(baseAnimation: .running, preferredExtendedKey: "running_cmd", movement: .stationary)
             }
             return AnimationSelection(
                 baseAnimation: .idle,
@@ -451,11 +935,16 @@ public enum StageAnimationPolicy {
             let extKey = (activity == .proud) ? "proud" : activity?.rawValue
             return AnimationSelection(baseAnimation: .review, preferredExtendedKey: extKey, movement: .stationary)
         case .duty, .roaming:
-            return AnimationSelection(
-                baseAnimation: inDutyWave ? .waving : .idle,
-                preferredExtendedKey: nil,
-                movement: .stationary
-            )
+            if inDutyWave {
+                return AnimationSelection(baseAnimation: .waving, preferredExtendedKey: nil, movement: .stationary)
+            }
+            if isSleeping {
+                return AnimationSelection(baseAnimation: .idle, preferredExtendedKey: "sleeping", movement: .stationary)
+            }
+            if isDozing {
+                return AnimationSelection(baseAnimation: .idle, preferredExtendedKey: "dozing", movement: .stationary)
+            }
+            return AnimationSelection(baseAnimation: .idle, preferredExtendedKey: nil, movement: .stationary)
         }
     }
 }
@@ -536,5 +1025,14 @@ public struct StageRecallResult: Equatable, Sendable {
         self.visible = visible
         self.visibilityReason = visibilityReason
         self.showcaseUntil = showcaseUntil
+    }
+}
+
+/// Visibility policy for the top-right 14×14 pixel activity badge.
+/// Preserves the badge even when a `v04`/`v05` pack plays its extended sprite animation so activity semantics stay clear.
+public enum ActivityBadgePolicy {
+    public static func shouldShowBadge(activity: BotActivityKind?, usedExtended: Bool) -> Bool {
+        _ = usedExtended
+        return activity != nil
     }
 }

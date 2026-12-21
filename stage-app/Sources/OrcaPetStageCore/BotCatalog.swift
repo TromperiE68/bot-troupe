@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum StableHash {
@@ -45,6 +46,32 @@ public enum BotIdNormalizer {
             result.removeLast()
         }
         return result.isEmpty ? nil : result
+    }
+
+    /// Normalizes a raw Orca bot identifier (`"alpha"` or `"orca:alpha"`) into a canonical bare slug.
+    /// Rejects non-`orca:` colons, nested colons (`"orca:a:b"`), path separators, traversal sequences, and control chars.
+    public static func canonicalOrcaBotSlug(from raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        if trimmed.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix) {
+            let rest = String(trimmed.dropFirst(HarnessIdNormalizer.orcaEntityPrefix.count))
+            guard !rest.isEmpty, !rest.contains(":") else { return nil }
+            return normalize(rest)
+        }
+        guard !trimmed.contains(":") else { return nil }
+        return normalize(trimmed)
+    }
+
+    /// True for group workspace identifiers that must never be treated as individual Orca bots.
+    public static func isGroupBotSlug(_ slug: String) -> Bool {
+        slug.lowercased().hasPrefix("group-")
     }
 
     /// Generates a readable fallback display name from a slug (e.g. `"code-reviewer"` -> `"Code Reviewer"`).
@@ -598,6 +625,70 @@ public extension StageConfig {
         return nil
     }
 
+    /// Reads an explicit user-selected skin for an Orca named bot (`"orca:<slug>"` first).
+    /// Falls back to a legacy bare `<slug>` key ONLY when `<slug>` does not collide with any harness ID/alias.
+    func selectedOrcaBotPet(for rawBotId: String) -> String? {
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: rawBotId),
+              BotRegistry.isPersistable(botId: slug),
+              !BotIdNormalizer.isGroupBotSlug(slug) else {
+            return nil
+        }
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        if let namespaced = botPets[entityId]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !namespaced.isEmpty {
+            return namespaced
+        }
+        if !HarnessIdNormalizer.isHarnessOrAlias(slug),
+           let legacy = botPets[slug]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty {
+            return legacy
+        }
+        return nil
+    }
+
+    /// Returns a copy with an Orca named bot's explicit skin saved strictly under `"orca:<slug>"`.
+    /// Removes a stale legacy bare `<slug>` key ONLY when `<slug>` does not collide with any harness ID/alias.
+    /// Passing `nil`, empty string, or whitespace clears the explicit binding cleanly without touching any other bot or harness.
+    func settingOrcaBotPet(for rawBotId: String, to rawPackId: String?) -> StageConfig {
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: rawBotId),
+              BotRegistry.isPersistable(botId: slug),
+              !BotIdNormalizer.isGroupBotSlug(slug) else {
+            return self
+        }
+        var next = self
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        if !HarnessIdNormalizer.isHarnessOrAlias(slug) {
+            next.botPets.removeValue(forKey: slug)
+        }
+        if let trimmed = rawPackId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            next.botPets[entityId] = trimmed
+        } else {
+            next.botPets.removeValue(forKey: entityId)
+        }
+        return next
+    }
+
+    /// Reads an explicit user-configured accent color override for an Orca named bot (`"orca:<slug>"` first).
+    /// Falls back to a legacy bare `<slug>` key ONLY when `<slug>` does not collide with any harness ID/alias.
+    func selectedOrcaBotColor(for rawBotId: String) -> String? {
+        guard let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: rawBotId),
+              BotRegistry.isPersistable(botId: slug),
+              !BotIdNormalizer.isGroupBotSlug(slug) else {
+            return nil
+        }
+        let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+        if let raw = botColors[entityId], let rgb = BotRGB(hexString: raw) {
+            return rgb.hexString
+        }
+        if !HarnessIdNormalizer.isHarnessOrAlias(slug),
+           let raw = botColors[slug],
+           let rgb = BotRGB(hexString: raw) {
+            return rgb.hexString
+        }
+        return nil
+    }
+
     private static func sanitizeProxyTarget(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let stripped = HarnessIdNormalizer.orcaNamedBotSlug(from: raw) ?? raw
@@ -719,6 +810,12 @@ public struct StatusMessageBank: Codable, Equatable, Sendable {
 
 public final class BotRegistry: @unchecked Sendable {
     public static let onboardingGuideProfileId = "stage-guide"
+    private static let maxBotManifestBytes: Int = 262_144 // 256 KiB
+
+    private struct DirectoryIdentity: Hashable {
+        let device: UInt64
+        let inode: UInt64
+    }
 
     public static let demoFallbackProfiles: [BotProfile] = [
         BotProfile(id: "atlas", displayName: "Atlas", source: "demo"),
@@ -727,8 +824,7 @@ public final class BotRegistry: @unchecked Sendable {
     ]
 
     public static func isPersistable(botId rawId: String) -> Bool {
-        let slug = HarnessIdNormalizer.orcaNamedBotSlug(from: rawId) ?? rawId
-        guard let normalized = BotIdNormalizer.normalize(slug) else { return false }
+        guard let normalized = BotIdNormalizer.canonicalOrcaBotSlug(from: rawId) else { return false }
         return normalized != onboardingGuideProfileId
     }
 
@@ -759,51 +855,141 @@ public final class BotRegistry: @unchecked Sendable {
     }
 
     public let botsDirectory: URL
+    private let expectedUID: uid_t
     private var discoveredById: [String: BotProfile] = [:]
     private var runtimeById: [String: BotProfile] = [:]
 
     public init(botsDirectory: URL = BotRegistry.defaultBotsDirectory, scanImmediately: Bool = true) {
         self.botsDirectory = botsDirectory
+        self.expectedUID = getuid()
         if scanImmediately {
             reloadFromDisk()
         }
     }
 
+    init(botsDirectory: URL, expectedUID: uid_t, scanImmediately: Bool = true) {
+        self.botsDirectory = botsDirectory
+        self.expectedUID = expectedUID
+        if scanImmediately {
+            reloadFromDisk()
+        }
+    }
+
+    /// Scans `botsDirectory` strictly for individual Orca bot directories containing a regular `bot.json`.
+    /// Enforces the same trusted-file boundaries as `PetAssetLoader` and `ConfigStore`:
+    /// `O_NOFOLLOW`, owner `expectedUID`, no group/other write bits (`(st_mode & 0o022) == 0`, so standard
+    /// `0755`/`0644` and private `0700`/`0600` installs work without changing permissions), single hardlink
+    /// (`st_nlink == 1`), and bounded size (`<= 256 KiB`).
+    /// Reads only minimal public roster metadata (`name`, optional valid `#RRGGBB` `avatarColor`);
+    /// never reads `agent`, `members`, chat history, or session data.
     @discardableResult
     public func reloadFromDisk() -> [BotProfile] {
         var found: [String: BotProfile] = [:]
-        var visitedRealPaths: Set<String> = []
-        let fm = FileManager.default
+        var visitedDirs: Set<DirectoryIdentity> = []
 
-        if let entries = try? fm.contentsOfDirectory(
-            at: botsDirectory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                guard visitedRealPaths.insert(resolved.path).inserted else { continue }
-                let botJsonURL = resolved.appendingPathComponent("bot.json")
-                guard fm.fileExists(atPath: botJsonURL.path) else { continue }
-                guard let botId = BotIdNormalizer.normalize(entry.lastPathComponent) else { continue }
+        let rootFD = open(botsDirectory.standardizedFileURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            discoveredById = [:]
+            return []
+        }
+        defer { close(rootFD) }
 
-                var displayName = BotIdNormalizer.defaultDisplayName(for: botId)
-                var accentColorHex: String? = nil
-                if let data = try? Data(contentsOf: botJsonURL),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    if let rawName = obj["name"] as? String {
-                        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            displayName = trimmed
-                        }
-                    }
-                    if let rawColor = obj["avatarColor"] as? String, BotRGB(hexString: rawColor) != nil {
-                        accentColorHex = rawColor
-                    }
+        var rootSt = stat()
+        guard fstat(rootFD, &rootSt) == 0,
+              (rootSt.st_mode & S_IFMT) == S_IFDIR,
+              rootSt.st_uid == expectedUID,
+              (rootSt.st_mode & 0o022) == 0 else {
+            discoveredById = [:]
+            return []
+        }
+
+        let dupFD = dup(rootFD)
+        guard dupFD >= 0, let handle = fdopendir(dupFD) else {
+            if dupFD >= 0 { close(dupFD) }
+            discoveredById = [:]
+            return []
+        }
+        defer { closedir(handle) }
+
+        var entryNames: [String] = []
+        while let entryPtr = readdir(handle) {
+            var entry = entryPtr.pointee
+            let name = withUnsafePointer(to: &entry.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(entry.d_namlen) + 1) {
+                    String(cString: $0)
                 }
+            }
+            guard !name.isEmpty,
+                  !name.hasPrefix("."),
+                  !name.contains(":"),
+                  !name.contains("/"),
+                  !name.contains("\\"),
+                  !name.contains(".."),
+                  !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                continue
+            }
+            entryNames.append(name)
+        }
 
+        for name in entryNames.sorted() {
+            guard let botId = BotIdNormalizer.canonicalOrcaBotSlug(from: name),
+                  Self.isPersistable(botId: botId),
+                  !BotIdNormalizer.isGroupBotSlug(botId) else {
+                continue
+            }
+
+            let botDirFD = name.withCString { cName in
+                openat(rootFD, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard botDirFD >= 0 else { continue }
+            defer { close(botDirFD) }
+
+            var dirSt = stat()
+            guard fstat(botDirFD, &dirSt) == 0,
+                  (dirSt.st_mode & S_IFMT) == S_IFDIR,
+                  dirSt.st_uid == expectedUID,
+                  (dirSt.st_mode & 0o022) == 0 else {
+                continue
+            }
+
+            let dirIdentity = DirectoryIdentity(device: UInt64(dirSt.st_dev), inode: UInt64(dirSt.st_ino))
+            guard visitedDirs.insert(dirIdentity).inserted else { continue }
+
+            let jsonFD = openat(botDirFD, "bot.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard jsonFD >= 0 else { continue }
+            defer { close(jsonFD) }
+
+            var jsonSt = stat()
+            guard fstat(jsonFD, &jsonSt) == 0,
+                  (jsonSt.st_mode & S_IFMT) == S_IFREG,
+                  jsonSt.st_uid == expectedUID,
+                  jsonSt.st_nlink == 1,
+                  (jsonSt.st_mode & 0o022) == 0,
+                  jsonSt.st_size >= 0,
+                  jsonSt.st_size <= off_t(Self.maxBotManifestBytes) else {
+                continue
+            }
+
+            guard let data = Self.readBoundedData(fd: jsonFD, maxBytes: Self.maxBotManifestBytes) else {
+                continue
+            }
+
+            var displayName = BotIdNormalizer.defaultDisplayName(for: botId)
+            var accentColorHex: String? = nil
+            if !HookJSONInspector.exceedsMaxDepth(data, maxDepth: StageRouteValidator.maxJSONDepth),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let rawName = obj["name"] as? String,
+                   let sanitized = BasenameSanitizer.sanitizeDisplayName(rawName, maxLength: StageProtocol.maxDisplayNameLength) {
+                    displayName = sanitized
+                }
+                if let rawColor = obj["avatarColor"] as? String,
+                   let validRGB = BotRGB(hexString: rawColor) {
+                    accentColorHex = validRGB.hexString
+                }
+            }
+
+            // Preserve first deterministic entry if two raw folder names normalize to the same slug.
+            if found[botId] == nil {
                 found[botId] = BotProfile(
                     id: botId,
                     displayName: displayName,
@@ -817,42 +1003,65 @@ public final class BotRegistry: @unchecked Sendable {
         return found.values.sorted { $0.id < $1.id }
     }
 
+    private static func readBoundedData(fd: Int32, maxBytes: Int) -> Data? {
+        let chunkSize = 16 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var result = Data()
+        while true {
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return read(fd, base, chunkSize)
+            }
+            if n > 0 {
+                guard result.count + n <= maxBytes else { return nil }
+                result.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                return result
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+    }
+
     @discardableResult
     public func registerRuntimeBot(id rawId: String, displayName: String? = nil) -> BotProfile? {
+        let sanitizedName = displayName.flatMap {
+            BasenameSanitizer.sanitizeDisplayName($0, maxLength: StageProtocol.maxDisplayNameLength)
+        }
         if let orcaSlug = HarnessIdNormalizer.orcaNamedBotSlug(from: rawId) {
-            guard Self.isPersistable(botId: orcaSlug) else { return nil }
-            let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(orcaSlug)"
-            let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedName: String
-            if let trimmed, !trimmed.isEmpty {
-                resolvedName = trimmed
-            } else if let existing = discoveredById[orcaSlug] ?? runtimeById[entityId] {
-                resolvedName = existing.displayName
-            } else {
-                resolvedName = BotIdNormalizer.defaultDisplayName(for: orcaSlug)
+            guard BotIdNormalizer.canonicalOrcaBotSlug(from: rawId) == orcaSlug,
+                  Self.isPersistable(botId: orcaSlug),
+                  !BotIdNormalizer.isGroupBotSlug(orcaSlug) else {
+                return nil
             }
+            let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(orcaSlug)"
+            let resolvedName = sanitizedName
+                ?? discoveredById[orcaSlug]?.displayName
+                ?? runtimeById[entityId]?.displayName
+                ?? BotIdNormalizer.defaultDisplayName(for: orcaSlug)
             let existingColor = discoveredById[orcaSlug]?.accentColorHex ?? runtimeById[entityId]?.accentColorHex
             let profile = BotProfile(id: entityId, displayName: resolvedName, accentColorHex: existingColor, source: "orca-named")
             runtimeById[entityId] = profile
             return profile
         }
 
-        guard let botId = BotIdNormalizer.normalize(rawId), Self.isPersistable(botId: botId) else { return nil }
-        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName: String
-        if let trimmed, !trimmed.isEmpty {
-            resolvedName = trimmed
-        } else if let existing = discoveredById[botId] ?? runtimeById[botId] {
-            resolvedName = existing.displayName
-        } else {
-            resolvedName = BotIdNormalizer.defaultDisplayName(for: botId)
+        guard let botId = BotIdNormalizer.canonicalOrcaBotSlug(from: rawId),
+              Self.isPersistable(botId: botId),
+              !BotIdNormalizer.isGroupBotSlug(botId) else {
+            return nil
         }
+        let resolvedName = sanitizedName
+            ?? discoveredById[botId]?.displayName
+            ?? runtimeById[botId]?.displayName
+            ?? BotIdNormalizer.defaultDisplayName(for: botId)
 
         let existingColor = discoveredById[botId]?.accentColorHex ?? runtimeById[botId]?.accentColorHex
         let source = discoveredById[botId] != nil ? "filesystem" : "runtime"
         let profile = BotProfile(id: botId, displayName: resolvedName, accentColorHex: existingColor, source: source)
         if discoveredById[botId] != nil {
-            if let trimmed, !trimmed.isEmpty {
+            if sanitizedName != nil {
                 discoveredById[botId] = profile
             }
         } else {
@@ -900,43 +1109,71 @@ public final class BotRegistry: @unchecked Sendable {
         }
     }
 
-    /// Lists Orca named bot profiles (preserving legacy flat IDs and `orca:<slug>` entries) without mixing in harnesses or guide pets.
+    /// Lists Orca named bot profiles (preserving legacy flat IDs and `orca:<slug>` entries) without mixing in harnesses, groups, or guide pets.
     public func orcaNamedBotProfiles(config: StageConfig = .default) -> [BotProfile] {
         var slugs: Set<String> = []
-        for id in discoveredById.keys where Self.isPersistable(botId: id) && !HarnessIdNormalizer.isHarnessOrAlias(id) {
+        for id in discoveredById.keys
+            where Self.isPersistable(botId: id)
+                && !BotIdNormalizer.isGroupBotSlug(id)
+                && !HarnessIdNormalizer.isHarnessOrAlias(id) {
             slugs.insert(id)
         }
         for key in runtimeById.keys {
-            if let orcaSlug = HarnessIdNormalizer.orcaNamedBotSlug(from: key), Self.isPersistable(botId: orcaSlug) {
+            if let orcaSlug = BotIdNormalizer.canonicalOrcaBotSlug(from: key),
+               key.lowercased().hasPrefix(HarnessIdNormalizer.orcaEntityPrefix),
+               Self.isPersistable(botId: orcaSlug),
+               !BotIdNormalizer.isGroupBotSlug(orcaSlug) {
                 slugs.insert(orcaSlug)
-            } else if Self.isPersistable(botId: key) && !HarnessIdNormalizer.isHarnessOrAlias(key) {
-                slugs.insert(key)
+            } else if let flatSlug = BotIdNormalizer.canonicalOrcaBotSlug(from: key),
+                      Self.isPersistable(botId: flatSlug),
+                      !BotIdNormalizer.isGroupBotSlug(flatSlug),
+                      !HarnessIdNormalizer.isHarnessOrAlias(flatSlug) {
+                slugs.insert(flatSlug)
             }
         }
         for key in config.botPets.keys {
-            if let orcaSlug = HarnessIdNormalizer.orcaNamedBotSlug(from: key), Self.isPersistable(botId: orcaSlug) {
+            if let orcaSlug = BotIdNormalizer.canonicalOrcaBotSlug(from: key),
+               key.lowercased().hasPrefix(HarnessIdNormalizer.orcaEntityPrefix),
+               Self.isPersistable(botId: orcaSlug),
+               !BotIdNormalizer.isGroupBotSlug(orcaSlug) {
                 slugs.insert(orcaSlug)
-            } else if Self.isPersistable(botId: key) && !HarnessIdNormalizer.isHarnessOrAlias(key) {
-                slugs.insert(key)
+            } else if let flatSlug = BotIdNormalizer.canonicalOrcaBotSlug(from: key),
+                      Self.isPersistable(botId: flatSlug),
+                      !BotIdNormalizer.isGroupBotSlug(flatSlug),
+                      !HarnessIdNormalizer.isHarnessOrAlias(flatSlug) {
+                slugs.insert(flatSlug)
             }
         }
-        if let duty = config.dutyBot, Self.isPersistable(botId: duty), !HarnessIdNormalizer.isHarnessOrAlias(duty) {
-            slugs.insert(duty)
+        if let duty = config.dutyBot,
+           let dutySlug = BotIdNormalizer.canonicalOrcaBotSlug(from: duty),
+           Self.isPersistable(botId: dutySlug),
+           !BotIdNormalizer.isGroupBotSlug(dutySlug),
+           (duty.lowercased().hasPrefix(HarnessIdNormalizer.orcaEntityPrefix) || !HarnessIdNormalizer.isHarnessOrAlias(dutySlug)) {
+            slugs.insert(dutySlug)
         }
         return slugs.sorted().map { slug in
             let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(slug)"
+            let legacyFlatAllowed = !HarnessIdNormalizer.isHarnessOrAlias(slug)
             let base = discoveredById[slug]
                 ?? runtimeById[entityId]
-                ?? runtimeById[slug]
+                ?? (legacyFlatAllowed ? runtimeById[slug] : nil)
                 ?? BotProfile(id: entityId, displayName: BotIdNormalizer.defaultDisplayName(for: slug), source: "orca-named")
-            let overrideColor = config.botColors[entityId] ?? config.botColors[slug]
-            let overridePet = config.botPets[entityId] ?? config.botPets[slug]
+            let overrideColor = config.selectedOrcaBotColor(for: entityId)
+            let overridePet = config.selectedOrcaBotPet(for: entityId)
+            let resolvedSource: String
+            if discoveredById[slug] != nil {
+                resolvedSource = "filesystem"
+            } else if runtimeById[entityId] != nil || (legacyFlatAllowed && runtimeById[slug] != nil) {
+                resolvedSource = "orca-named"
+            } else {
+                resolvedSource = "config"
+            }
             return BotProfile(
                 id: entityId,
                 displayName: base.displayName,
                 accentColorHex: overrideColor ?? base.accentColorHex,
                 petPackId: overridePet ?? base.petPackId,
-                source: base.source == "filesystem" ? "filesystem" : "orca-named"
+                source: resolvedSource
             )
         }
     }
@@ -944,12 +1181,13 @@ public final class BotRegistry: @unchecked Sendable {
     public func profile(for rawId: String, config: StageConfig = .default) -> BotProfile {
         if let orcaSlug = HarnessIdNormalizer.orcaNamedBotSlug(from: rawId) {
             let entityId = "\(HarnessIdNormalizer.orcaEntityPrefix)\(orcaSlug)"
+            let legacyFlatAllowed = !HarnessIdNormalizer.isHarnessOrAlias(orcaSlug)
             let base = discoveredById[orcaSlug]
                 ?? runtimeById[entityId]
-                ?? runtimeById[orcaSlug]
+                ?? (legacyFlatAllowed ? runtimeById[orcaSlug] : nil)
                 ?? BotProfile(id: entityId, displayName: BotIdNormalizer.defaultDisplayName(for: orcaSlug), source: "orca-named")
-            let overrideColor = config.botColors[entityId] ?? config.botColors[orcaSlug]
-            let overridePet = config.botPets[entityId] ?? config.botPets[orcaSlug]
+            let overrideColor = config.selectedOrcaBotColor(for: entityId)
+            let overridePet = config.selectedOrcaBotPet(for: entityId)
             return BotProfile(
                 id: entityId,
                 displayName: base.displayName,
@@ -992,8 +1230,21 @@ public final class BotRegistry: @unchecked Sendable {
             ids.insert(duty)
         }
         ids = ids.filter { Self.isPersistable(botId: $0) }
+        // Deduplicate non-harness bare slugs against canonical `"orca:<slug>"` entries (prefer `"orca:<slug>"`).
+        var canonicalOrcaSlugs: Set<String> = []
+        for rawId in ids {
+            if let orcaSlug = HarnessIdNormalizer.orcaNamedBotSlug(from: rawId),
+               !HarnessIdNormalizer.isHarnessOrAlias(orcaSlug) {
+                canonicalOrcaSlugs.insert(orcaSlug)
+            }
+        }
         var byCanonicalId: [String: BotProfile] = [:]
         for rawId in ids.sorted() {
+            if HarnessIdNormalizer.orcaNamedBotSlug(from: rawId) == nil,
+               let flatSlug = BotIdNormalizer.canonicalOrcaBotSlug(from: rawId),
+               canonicalOrcaSlugs.contains(flatSlug) {
+                continue
+            }
             let resolved = profile(for: rawId, config: config)
             guard resolved.shouldPersist else { continue }
             if byCanonicalId[resolved.id] == nil {

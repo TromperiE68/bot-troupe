@@ -289,6 +289,10 @@ public struct StageDisplayContext: Equatable, Sendable {
     public let stageHeight: CGFloat
     public let bottomInset: CGFloat
     public let toleranceMs: Int64
+    /// Entities configured to stay visible across app switches while actively working/asking.
+    public let keepVisibleWhileWorkingEntityIds: Set<String>
+    /// Optional unique-Bot visible cap (`nil` = uncapped for legacy callers).
+    public let maxVisiblePets: Int?
 
     public init(
         displayMode: DisplayMode = .follow,
@@ -308,7 +312,9 @@ public struct StageDisplayContext: Equatable, Sendable {
         previousActiveHostPID: Int32? = nil,
         stageHeight: CGFloat = WindowTrackerCore.defaultStageHeight,
         bottomInset: CGFloat = WindowTrackerCore.defaultBottomInset,
-        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs
+        toleranceMs: Int64 = SessionAggregationPolicy.hostStartTimeToleranceMs,
+        keepVisibleWhileWorkingEntityIds: Set<String> = [],
+        maxVisiblePets: Int? = nil
     ) {
         self.displayMode = displayMode
         self.enabled = enabled
@@ -328,6 +334,8 @@ public struct StageDisplayContext: Equatable, Sendable {
         self.stageHeight = stageHeight
         self.bottomInset = bottomInset
         self.toleranceMs = toleranceMs
+        self.keepVisibleWhileWorkingEntityIds = keepVisibleWhileWorkingEntityIds
+        self.maxVisiblePets = maxVisiblePets
     }
 }
 
@@ -402,6 +410,158 @@ public struct StageDisplayDecision: Equatable, Sendable {
         self.windowDecision = windowDecision
         self.unrecognizedHostHints = unrecognizedHostHints
         self.reason = reason
+    }
+}
+
+/// Cache key binding a resolved `Info.plist` `CFBundleIdentifier` to a specific process lifetime and binary path.
+public struct InfoPlistBundleCacheKey: Equatable, Hashable, Sendable {
+    public let pid: Int32
+    public let startedAtMs: Int64?
+    public let executablePath: String
+
+    public init(pid: Int32, startedAtMs: Int64?, executablePath: String) {
+        self.pid = pid
+        self.startedAtMs = startedAtMs
+        self.executablePath = executablePath
+    }
+}
+
+/// Lightweight value-type cache for `Info.plist` bundle identifiers keyed by PID with lifetime validation.
+/// Avoids repeated `open`/`read`/plist parsing on unchanged running processes while invalidating on PID reuse or exec.
+public struct InfoPlistBundleCache: Equatable, Sendable {
+    private struct Entry: Equatable, Sendable {
+        let key: InfoPlistBundleCacheKey
+        let bundleId: String?
+    }
+
+    private var entries: [Int32: Entry] = [:]
+    public private(set) var hits: Int = 0
+    public private(set) var misses: Int = 0
+
+    public var count: Int { entries.count }
+
+    public init() {}
+
+    /// Looks up a cached bundle identifier without running any loader.
+    /// Returns `.some(value)` on cache hit (where `value` may be `nil` for negative-cached entries) and `.none` on miss.
+    public mutating func lookup(for key: InfoPlistBundleCacheKey) -> String?? {
+        guard let entry = entries[key.pid], entry.key == key else {
+            misses += 1
+            return .none
+        }
+        hits += 1
+        return .some(entry.bundleId)
+    }
+
+    public mutating func store(bundleId: String?, for key: InfoPlistBundleCacheKey) {
+        entries[key.pid] = Entry(key: key, bundleId: bundleId)
+    }
+
+    public mutating func bundleId(for key: InfoPlistBundleCacheKey, loader: () -> String?) -> String? {
+        if let cached = lookup(for: key) {
+            return cached
+        }
+        let loaded = loader()
+        store(bundleId: loaded, for: key)
+        return loaded
+    }
+
+    public mutating func prune(alivePIDs: Set<Int32>) {
+        entries = entries.filter { alivePIDs.contains($0.key) }
+    }
+
+    public mutating func invalidate(pid: Int32) {
+        entries.removeValue(forKey: pid)
+    }
+
+    public mutating func reset() {
+        entries.removeAll()
+        hits = 0
+        misses = 0
+    }
+}
+
+/// Pure deduplicator comparing `StageDisplayDecision` (with integer-quantized window frames)
+/// and quantized `screenFrames` to suppress redundant main-thread callbacks on steady polls.
+public struct DisplayDecisionDeduper: Equatable, Sendable {
+    private struct QuantizedRect: Equatable, Sendable {
+        let x: Int
+        let y: Int
+        let width: Int
+        let height: Int
+
+        init(_ rect: CGRect) {
+            self.x = Int(rect.origin.x.rounded())
+            self.y = Int(rect.origin.y.rounded())
+            self.width = Int(rect.size.width.rounded())
+            self.height = Int(rect.size.height.rounded())
+        }
+
+        var cgRect: CGRect {
+            CGRect(x: x, y: y, width: width, height: height)
+        }
+    }
+
+    private var lastDecision: StageDisplayDecision?
+    private var lastScreenFrames: [QuantizedRect]?
+    private var lastFullscreenDisplayIDs: [UInt32]?
+
+    public init() {}
+
+    /// Returns `true` when `decision`, quantized `screenFrames`, or `fullscreenDisplayIDs`
+    /// materially differ from the previous emission, or when `force` is `true`.
+    public mutating func shouldEmit(
+        decision: StageDisplayDecision,
+        screenFrames: [CGRect],
+        fullscreenDisplayIDs: Set<CGDirectDisplayID> = [],
+        force: Bool = false
+    ) -> Bool {
+        let normalizedDecision = Self.quantized(decision)
+        let quantizedScreens = screenFrames.map(QuantizedRect.init)
+        let sortedFullscreenIDs = fullscreenDisplayIDs.map { UInt32($0) }.sorted()
+        if !force,
+           let prevDecision = lastDecision,
+           let prevScreens = lastScreenFrames,
+           let prevFullscreen = lastFullscreenDisplayIDs,
+           prevDecision == normalizedDecision,
+           prevScreens == quantizedScreens,
+           prevFullscreen == sortedFullscreenIDs {
+            return false
+        }
+        lastDecision = normalizedDecision
+        lastScreenFrames = quantizedScreens
+        lastFullscreenDisplayIDs = sortedFullscreenIDs
+        return true
+    }
+
+    public mutating func reset() {
+        lastDecision = nil
+        lastScreenFrames = nil
+        lastFullscreenDisplayIDs = nil
+    }
+
+    private static func quantized(_ decision: StageDisplayDecision) -> StageDisplayDecision {
+        let w = decision.windowDecision
+        let qOrca = w.orcaAppKitFrame.map { QuantizedRect($0).cgRect }
+        let qStage = w.stageAppKitFrame.map { QuantizedRect($0).cgRect }
+        let normalizedWindow = WindowTrackDecision(
+            visible: w.visible,
+            orcaFrontmost: w.orcaFrontmost,
+            orcaAppKitFrame: qOrca,
+            stageAppKitFrame: qStage,
+            reason: w.reason,
+            activeHost: w.activeHost,
+            activeHostName: w.activeHostName,
+            activeHostPID: w.activeHostPID
+        )
+        return StageDisplayDecision(
+            visible: decision.visible,
+            visibleEntityIds: decision.visibleEntityIds,
+            entities: decision.entities,
+            windowDecision: normalizedWindow,
+            unrecognizedHostHints: decision.unrecognizedHostHints,
+            reason: decision.reason
+        )
     }
 }
 
@@ -1616,6 +1776,7 @@ public enum WindowTrackerCore {
         )
         let activeOrcaIds = activeOrcaSessionIds(in: snapshot)
         let hintText = unrecognizedTerminalHint(language: snapshot.language)
+        let liveInteractions = snapshot.activeInteractions.filter { $0.expiresAtMs > snapshot.generatedAtMs }
 
         // Expand Snapshot into display entities (Orca split vs merged stays strictly inside Orca).
         var specs: [DisplayEntitySpec] = []
@@ -1661,6 +1822,31 @@ public enum WindowTrackerCore {
                     pinned: harness.pinnedAlwaysVisible,
                     nestedAllSuppressed: nestedAllSuppressed
                 ))
+            }
+        }
+
+        let specEntityIds = Set(specs.map(\.entityId))
+        var interactionParticipantIds = Set<String>()
+        func resolveParticipantId(_ raw: String) -> String? {
+            guard let norm = StageStateMachine.normalizeEntityId(raw) else { return nil }
+            if specEntityIds.contains(norm) { return norm }
+            if snapshot.orcaSplitNamedBots {
+                let prefixed = "\(HarnessIdNormalizer.orcaEntityPrefix)\(norm)"
+                if specEntityIds.contains(prefixed) { return prefixed }
+            } else if !HarnessIdNormalizer.isHarnessOrAlias(norm), specEntityIds.contains(HarnessID.orca.rawValue) {
+                return HarnessID.orca.rawValue
+            }
+            if HarnessIdNormalizer.orcaNamedBotSlug(from: norm) != nil, specEntityIds.contains(HarnessID.orca.rawValue) {
+                return HarnessID.orca.rawValue
+            }
+            return nil
+        }
+        for ix in liveInteractions {
+            if let fromId = resolveParticipantId(ix.fromBot),
+               let toId = resolveParticipantId(ix.toBot),
+               fromId != toId {
+                interactionParticipantIds.insert(fromId)
+                interactionParticipantIds.insert(toId)
             }
         }
 
@@ -1721,7 +1907,10 @@ public enum WindowTrackerCore {
             return makeSuppressedResult(reason: "fullscreen_occluded")
         }
 
-        // Determine effective frontmost candidate while guarding against hover/drag/menu flicker.
+        // Determine effective frontmost candidate while guarding against hover/drag/menu/Settings flicker.
+        // When our own accessory app (`ownPID`) is frontmost (e.g., Settings window open alongside a host app,
+        // or immediately after closing Settings while macOS keeps the accessory app frontmost), look through
+        // our own windows to the topmost regular same-UID window in z-order so active host pets never vanish.
         let ownAppFrontmost = (context.frontmost?.pid == context.ownPID)
         let keepPrevious = (ownAppFrontmost && (context.isInteracting || context.wasHostFrontmost))
             || (context.isInteracting && context.wasHostFrontmost)
@@ -1731,6 +1920,16 @@ public enum WindowTrackerCore {
                    $0.pid == prevPID && !$0.isTerminated && $0.uid == context.currentUID
                }) {
                 return prevCandidate
+            }
+            if ownAppFrontmost {
+                for w in context.windows {
+                    guard w.layer == 0, w.alpha > 0.05, w.ownerPID != context.ownPID else { continue }
+                    if let candidate = context.runningCandidates.first(where: {
+                        $0.pid == w.ownerPID && $0.isRegularApp && !$0.isHidden && !$0.isTerminated && $0.uid == context.currentUID
+                    }) {
+                        return candidate
+                    }
+                }
             }
             return context.frontmost
         }()
@@ -1799,6 +1998,9 @@ public enum WindowTrackerCore {
         var anyBoundMatch = false
         var anyUnboundTemp = false
         var anyPinnedFallback = false
+        var anyKeepWorkingFallback = false
+        var keepWorkingHostFrame: CGRect? = nil
+        var keepWorkingStageFrame: CGRect? = nil
         var anyActiveOrPinned = false
 
         // Pre-compute frontmost host window state once when follow mode might track a host window.
@@ -1893,7 +2095,8 @@ public enum WindowTrackerCore {
             }
 
             let isActive = spec.urgency.isActive
-            if !isActive && !spec.pinned {
+            let isInActiveInteraction = interactionParticipantIds.contains(spec.entityId)
+            if !isActive && !spec.pinned && !isInActiveInteraction {
                 entities.append(EntityDisplayState(
                     entityId: spec.entityId,
                     target: spec.target,
@@ -1937,7 +2140,7 @@ public enum WindowTrackerCore {
                     matchedHostPID: nil,
                     matchedHostBundleId: nil,
                     hostHintMessage: entityHint,
-                    reason: "desktop"
+                    reason: isInActiveInteraction && !isActive ? "interaction" : "desktop"
                 ))
                 continue
             }
@@ -2029,7 +2232,54 @@ public enum WindowTrackerCore {
                 continue
             }
 
-            if spec.pinned {
+            let isKeepWorkingActive = (spec.urgency == .working || spec.urgency == .asking)
+                && context.keepVisibleWhileWorkingEntityIds.contains(spec.entityId)
+            if isKeepWorkingActive {
+                anyKeepWorkingFallback = true
+                // If this working entity's verified bound host still has an on-screen window,
+                // keep its geometry handy as a clean anchor fallback.
+                if keepWorkingHostFrame == nil {
+                    for binding in bindings {
+                        if case .matched(let bgHost) = resolveVerifiedProcess(
+                            binding: binding,
+                            runningCandidates: context.runningCandidates,
+                            currentUID: context.currentUID,
+                            customHostApps: context.customHostApps,
+                            toleranceMs: context.toleranceMs
+                        ), !bgHost.isHidden,
+                           let best = bestWindow(in: context.windows, matchingHostPID: bgHost.pid, fallbackOwnerName: nil) {
+                            let bgAppKit = convertCGToAppKit(cgRect: best.window.cgBounds, primaryScreenHeight: context.primaryScreenHeight)
+                            keepWorkingHostFrame = bgAppKit
+                            keepWorkingStageFrame = makeStageFrame(
+                                fromAppKitHostFrame: bgAppKit,
+                                stageHeight: context.stageHeight,
+                                bottomInset: context.bottomInset
+                            )
+                            break
+                        }
+                    }
+                }
+                visibleEntityIds.append(spec.entityId)
+                entities.append(EntityDisplayState(
+                    entityId: spec.entityId,
+                    target: spec.target,
+                    harness: spec.harness,
+                    urgency: spec.urgency,
+                    activity: spec.activity,
+                    badgeCount: spec.badgeCount,
+                    winningSessionKey: winner?.key,
+                    winningHostBinding: winnerBinding,
+                    visible: true,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: nil,
+                    matchedHostBundleId: nil,
+                    hostHintMessage: nil,
+                    reason: "working_keep_visible"
+                ))
+                continue
+            }
+
+            if spec.pinned || isInActiveInteraction {
                 anyPinnedFallback = true
                 visibleEntityIds.append(spec.entityId)
                 entities.append(EntityDisplayState(
@@ -2046,7 +2296,7 @@ public enum WindowTrackerCore {
                     matchedHostPID: nil,
                     matchedHostBundleId: nil,
                     hostHintMessage: nil,
-                    reason: "pinned_always_visible"
+                    reason: spec.pinned ? "pinned_always_visible" : "interaction"
                 ))
                 continue
             }
@@ -2078,6 +2328,44 @@ public enum WindowTrackerCore {
                 hostHintMessage: nil,
                 reason: missReason
             ))
+        }
+
+        // Enforce unique-Bot `maxVisiblePets` cap with deterministic priority when configured.
+        if let maxCap = context.maxVisiblePets, visibleEntityIds.count > max(1, maxCap) {
+            let specById = Dictionary(uniqueKeysWithValues: specs.map { ($0.entityId, $0) })
+            let candidates: [StageUniqueBotCapResolver.Candidate] = entities.compactMap { ent in
+                guard ent.visible else { return nil }
+                let spec = specById[ent.entityId]
+                let latestMs = spec?.sessions.map(\.occurredAtMs).max() ?? 0
+                return StageUniqueBotCapResolver.Candidate(
+                    entityId: ent.entityId,
+                    urgency: ent.urgency,
+                    keepVisibleWhileWorking: context.keepVisibleWhileWorkingEntityIds.contains(ent.entityId),
+                    isPinned: spec?.pinned ?? false,
+                    latestOccurredAtMs: latestMs
+                )
+            }
+            let allowed = StageUniqueBotCapResolver.selectVisibleEntityIds(from: candidates, maxVisiblePets: maxCap)
+            visibleEntityIds = visibleEntityIds.filter { allowed.contains($0) }
+            entities = entities.map { ent in
+                guard ent.visible, !allowed.contains(ent.entityId) else { return ent }
+                return EntityDisplayState(
+                    entityId: ent.entityId,
+                    target: ent.target,
+                    harness: ent.harness,
+                    urgency: ent.urgency,
+                    activity: ent.activity,
+                    badgeCount: ent.badgeCount,
+                    winningSessionKey: ent.winningSessionKey,
+                    winningHostBinding: ent.winningHostBinding,
+                    visible: false,
+                    temporarilyVisibleUnbound: false,
+                    matchedHostPID: ent.matchedHostPID,
+                    matchedHostBundleId: ent.matchedHostBundleId,
+                    hostHintMessage: ent.hostHintMessage,
+                    reason: "max_visible_pets_cap"
+                )
+            }
         }
 
         // Compose stage window decision
@@ -2127,8 +2415,14 @@ public enum WindowTrackerCore {
             )
         }
 
-        if anyUnboundTemp || anyPinnedFallback {
-            let reason = anyUnboundTemp ? "unbound_temporary_visible" : "pinned_always_visible"
+        if anyUnboundTemp || anyKeepWorkingFallback || anyPinnedFallback {
+            let reason: String = {
+                if anyKeepWorkingFallback { return "working_keep_visible" }
+                if anyUnboundTemp { return "unbound_temporary_visible" }
+                return "pinned_always_visible"
+            }()
+            let resolvedFrame = keepWorkingHostFrame ?? safeFallbackFrame
+            let resolvedStage = keepWorkingStageFrame ?? fallbackStageFrame
             return StageDisplayDecision(
                 visible: true,
                 visibleEntityIds: visibleEntityIds,
@@ -2136,11 +2430,11 @@ public enum WindowTrackerCore {
                 windowDecision: WindowTrackDecision(
                     visible: true,
                     orcaFrontmost: false,
-                    orcaAppKitFrame: safeFallbackFrame,
-                    stageAppKitFrame: fallbackStageFrame,
+                    orcaAppKitFrame: resolvedFrame,
+                    stageAppKitFrame: resolvedStage,
                     reason: reason,
-                    activeHost: anyUnboundTemp ? "unbound" : "pinned",
-                    activeHostName: anyUnboundTemp ? hintText : "Pinned"
+                    activeHost: anyKeepWorkingFallback ? "working" : (anyUnboundTemp ? "unbound" : "pinned"),
+                    activeHostName: anyKeepWorkingFallback ? "Working" : (anyUnboundTemp ? hintText : "Pinned")
                 ),
                 unrecognizedHostHints: unrecognizedHints,
                 reason: reason

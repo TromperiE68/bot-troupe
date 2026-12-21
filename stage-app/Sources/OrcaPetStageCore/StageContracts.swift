@@ -384,7 +384,7 @@ public struct SessionKey: Codable, Equatable, Hashable, Sendable {
             self.sessionId = Self.defaultAnonymousSessionId
         }
         if harness.isOrca {
-            self.botNamespace = BotIdNormalizer.normalize(botNamespace)
+            self.botNamespace = BotIdNormalizer.canonicalOrcaBotSlug(from: botNamespace)
         } else {
             self.botNamespace = nil
         }
@@ -1130,7 +1130,7 @@ public struct NamedBotSnapshot: Codable, Equatable, Sendable {
         anchored: Bool = false,
         peekEdge: PeekEdge = .none
     ) {
-        self.botId = BotIdNormalizer.normalize(botId) ?? botId.lowercased()
+        self.botId = BotIdNormalizer.canonicalOrcaBotSlug(from: botId) ?? BotIdNormalizer.normalize(botId) ?? botId.lowercased()
         self.displayName = displayName
         self.accentColorHex = accentColorHex
         self.urgency = urgency

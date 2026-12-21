@@ -553,7 +553,7 @@ public enum UnifiedMenuModel {
             iconState = .normal
         }
 
-        let appName = lang == .zh ? "AI Pet Stage 桌宠" : "AI Pet Stage"
+        let appName = "Stage"
         let pauseDetail = pauseRemainingLabel(pausedUntilMs: snapshot.pausedUntilMs, nowMs: nowMs, language: lang)
 
         let accessibilityLabel: String

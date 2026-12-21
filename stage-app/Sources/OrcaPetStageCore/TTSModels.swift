@@ -54,7 +54,7 @@ public struct TTSUtterance: Equatable, Sendable {
         isPushed: Bool = false,
         durationSec: Double? = nil
     ) {
-        self.botId = BotIdNormalizer.normalize(botId) ?? botId.lowercased()
+        self.botId = StageStateMachine.normalizeEntityId(botId) ?? BotIdNormalizer.normalize(botId) ?? botId.lowercased()
         self.text = text
         self.source = source
         self.groupId = groupId
@@ -416,7 +416,7 @@ public final class TTSMatcher: @unchecked Sendable {
         durationSec: Double = 7.0,
         now: Double
     ) -> TTSUtterance? {
-        guard let botId = BotIdNormalizer.normalize(rawBotId) else { return nil }
+        guard let botId = StageStateMachine.normalizeEntityId(rawBotId) else { return nil }
         let clean = Self.normalizeDisplayText(text, wasPreview: false)
         guard !clean.isEmpty else { return nil }
 
@@ -519,7 +519,7 @@ public final class TTSMatcher: @unchecked Sendable {
                 return fromSource
             }
         }
-        return BotIdNormalizer.normalize(item.bot)
+        return StageStateMachine.normalizeEntityId(item.bot)
     }
 
     private func storeCandidate(_ candidate: TTSUtterance) {
