@@ -370,6 +370,7 @@ count_checks: list[tuple[str, str, int, int]] = [
 def check_readme(label: str, path: Path, content: str, is_zh: bool) -> None:
     # 1. Branding & standalone positioning
     for required_token in (
+        "Bot Troupe",
         "AI Pet Stage",
         "OrcaPetStage.app",
         "--with-orca-plugin",
@@ -386,8 +387,8 @@ def check_readme(label: str, path: Path, content: str, is_zh: bool) -> None:
         fail(f"{label}: missing Orca plugin ID '{orca_plugin_id}'")
 
     if is_zh:
-        if "给你的 AI Agent 养一只桌宠" not in content:
-            fail(f"{label}: missing required ZH tagline '给你的 AI Agent 养一只桌宠'")
+        if "可视化多 Bot 协作的像素桌面舞台" not in content:
+            fail(f"{label}: missing required ZH tagline '可视化多 Bot 协作的像素桌面舞台'")
         if "不依赖 Orca" not in content and "无需安装 Orca" not in content:
             fail(f"{label}: missing explicit standalone (zero Orca) statement")
         if "跟着对应的 AI 应用" not in content or "一直在桌面上" not in content:
@@ -397,8 +398,8 @@ def check_readme(label: str, path: Path, content: str, is_zh: bool) -> None:
         if "model-pets" not in content or ".codex-pet" not in content:
             fail(f"{label}: missing optional skin system description")
     else:
-        if "Give your AI agents a pixel desktop pet" not in content:
-            fail(f"{label}: missing required EN tagline 'Give your AI agents a pixel desktop pet'")
+        if "A pixel desktop stage that visualizes multi-bot collaboration in real time." not in content:
+            fail(f"{label}: missing required EN tagline 'A pixel desktop stage that visualizes multi-bot collaboration in real time.'")
         if "without Orca" not in content and "not required" not in content.lower():
             fail(f"{label}: missing explicit standalone (zero Orca) statement")
         if "Follow AI apps" not in content or "Always on desktop" not in content:

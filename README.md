@@ -1,12 +1,12 @@
-# AI Pet Stage
+# Bot Troupe
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-Give your AI agents a pixel desktop pet.
+**A pixel desktop stage that visualizes multi-bot collaboration in real time.**
 
-**AI Pet Stage** (`OrcaPetStage.app`) is a native macOS desktop pet app for local AI coding tools. It runs standalone without Orca, connects to 7 AI tools through local hooks, and offers an optional Orca bridge plugin when you also use Orca.
+**Bot Troupe** (`OrcaPetStage.app`) brings named bots onto a native macOS pixel desktop stage so their roles, delegations, dispatches, replies, and live states play out on screen together—rather than acting as a standalone decorative pet. It currently integrates with **Orca** via an optional bridge plugin and also runs standalone without Orca across 7 local AI coding tools; future adapters are planned for multi-bot collaboration platforms including **Paseo (`paseo-bots`)** and **OpenBot** (with a Windows port planned afterward).
 
-> Compatibility note: the app display name is **AI Pet Stage**. The bundle filename (`OrcaPetStage.app`), bundle ID (`com.local.orca-pet-stage`), config directory (`~/.config/orca-pet-stage/`), and data directory (`~/.local/share/orca-pet-stage/`) stay unchanged so existing installs keep working.
+> Compatibility note: formerly **AI Pet Stage** (`TromperiE68/orca-pet-stage`, now redirected to `TromperiE68/bot-troupe`). The bundle filename (`OrcaPetStage.app`), bundle ID (`com.local.orca-pet-stage`), config directory (`~/.config/orca-pet-stage/`), and data directory (`~/.local/share/orca-pet-stage/`) stay unchanged so existing installs keep working.
 
 Current open-source release: **v1.1.0** (see [CHANGELOG.md](./CHANGELOG.md)).
 
@@ -15,7 +15,7 @@ Current open-source release: **v1.1.0** (see [CHANGELOG.md](./CHANGELOG.md)).
 **Requirements**: macOS 13+ (Apple Silicon or Intel). Building from source requires Xcode Command Line Tools (`swift` 5.9+; Swift 6 / Xcode 16+ for `swift test`). Installing from a prebuilt bundle via `--app-bundle <path>` does not require Xcode Command Line Tools. Orca is not required.
 
 ```bash
-# Build and install AI Pet Stage standalone (does not install the Orca plugin)
+# Build and install Bot Troupe standalone (does not install the Orca plugin)
 ./scripts/install.sh
 
 # Or install from a prebuilt .app bundle
@@ -65,7 +65,7 @@ Uninstall:
 
 ## Supported AI Tools & Host Apps
 
-AI Pet Stage tracks two separate registries: 7 first-class AI tools (the agents emitting hook events) and 11 built-in desktop host presets (the macOS apps whose windows pets follow and activate).
+Bot Troupe tracks two separate registries: 7 first-class AI tools (the agents emitting hook events) and 11 built-in desktop host presets (the macOS apps whose windows bots follow and activate).
 
 ### 7 First-Class AI Tools (Harnesses)
 
