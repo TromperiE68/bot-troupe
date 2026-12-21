@@ -323,7 +323,12 @@ struct LocomotionAndInteractionTests {
             sm.tick(dt: 0.1, now: t)
         }
         let activeAfter = sm.activeInteractions(now: t)
-        #expect(activeAfter.contains(where: { $0.kind == .dispatch && $0.fromBot == "alpha" && $0.toBot == "gamma" }))
+        let hasActiveDispatch = activeAfter.contains(where: { interaction in
+            interaction.kind == .dispatch
+                && interaction.fromBot == "alpha"
+                && interaction.toBot == "gamma"
+        })
+        #expect(hasActiveDispatch)
         #expect(sm.queuedInteractions(for: "alpha").isEmpty)
         #expect(sm.bots["alpha"]?.interactionRole == .sender)
         #expect(sm.bots["gamma"]?.interactionRole == .receiver)
