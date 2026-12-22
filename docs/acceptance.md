@@ -65,12 +65,12 @@ Run on a macOS host with Orca (`>= 1.4.300`) installed; plugin remains **explici
 | --- | --- | --- | --- | --- |
 | O1 | Offline gate (with Orca) | `bash scripts/check.sh` | Runs full standalone suite plus isolated-copy `orca plugin validate`, `orca plugin test`, `orca plugin check` (and `tsc --noEmit` when `tsc` + `plugin/node_modules/@types/node` are present, else prints explicit `SKIPPED`). No `.orca/` pollution in repo. | `[ ]` |
 | O2 | Opt-in plugin staging | `bash scripts/install.sh --with-orca-plugin` | Stages plugin and validates; never passes `--approve`. On exit code `3`, prints `PLUGIN_APPROVAL_REQUIRED` and leaves approval to user inside Orca UI. | `[ ]` |
-| O3 | Minimal permissions & card | Inspect approved `local.orca-pet-stage` in Orca | Declares only `workspace:read` + `agent:read`, four `onError: "pass"` hooks, single minimal status card (`Running`/`Paused`/`Disabled`, connected count, active session count, `Open Pet Settings`, `Split Orca bots`). No removed v0.4 engineering controls. | `[ ]` |
-| O4 | Read-only smoke check | `bash scripts/smoke.sh` | Checks `local.orca-pet-stage` via `orca plugin list` and verifies `plugins.lock.json` does not reference `orca/workspaces`. | `[ ]` |
+| O3 | Minimal permissions & card | Inspect approved `local.bot-pet-stage` in Orca | Declares only `workspace:read` + `agent:read`, four `onError: "pass"` hooks, single minimal status card (`Running`/`Paused`/`Disabled`, connected count, active session count, `Open Pet Settings`, `Split Orca bots`). No removed v0.4 engineering controls. | `[ ]` |
+| O4 | Read-only smoke check | `bash scripts/smoke.sh` | Checks `local.bot-pet-stage` via `orca plugin list` and verifies `plugins.lock.json` does not reference `orca/workspaces`. | `[ ]` |
 | O5 | `Open Pet Settings` | Click button or status bar item inside Orca | Sends empty-body `POST /ui/open-settings`; brings native Settings window to front even when paused or disabled. | `[ ]` |
 | O6 | `Split Orca bots` toggle | Flip toggle on Orca card | Sends `POST /orca/presentation` (`{"orca_split_named_bots": bool}` only), re-reads `GET /state`, expands `orca:<botId>` inside Orca only (or merges into `orca`) without losing active sessions or leaking `group-*` folders. | `[ ]` |
 | O7 | Error persistence | Stop app or mismatch token / occupy port | Card displays persistent `auth_failed`, `port_conflict`, `incompatible`, or `unreachable` banner without auto-dismissing until recovery. | `[ ]` |
-| O8 | Orca-mode uninstall | `bash scripts/uninstall.sh` | Revokes hooks **and** disables/uninstalls `local.orca-pet-stage` **before** removing LaunchAgent, helpers, and `.app`. If `orca plugin uninstall` fails, aborts and retains helpers/app/backups. | `[ ]` |
+| O8 | Orca-mode uninstall | `bash scripts/uninstall.sh` | Revokes hooks **and** disables/uninstalls `local.bot-pet-stage` **before** removing LaunchAgent, helpers, and `.app`. If `orca plugin uninstall` fails, aborts and retains helpers/app/backups. | `[ ]` |
 
 ---
 

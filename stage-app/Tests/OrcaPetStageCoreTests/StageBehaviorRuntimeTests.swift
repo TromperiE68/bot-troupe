@@ -1049,30 +1049,30 @@ struct StageBehaviorRuntimeTests {
         let winH: CGFloat = 132.0
         let gap: CGFloat = 6.0
 
-        // (a) Two originally overlapping pets (alpha=324, beta=333, 9pt apart) plus third stationary pet (gamma=136).
-        //     While dragging alpha right across gamma and beta, stationary pets stay at 0 offset across every drag step.
+        // (a) Two originally overlapping pets (sakiko=324, soyo=333, 9pt apart) plus third stationary pet (tomori=136).
+        //     While dragging sakiko right across tomori and soyo, stationary pets stay at 0 offset across every drag step.
         let dragSweeps: [CGPoint] = [
             CGPoint(x: 324, y: 13),
             CGPoint(x: 220, y: 10),
-            CGPoint(x: 136, y: 4),  // directly on top of gamma
-            CGPoint(x: 333, y: 4),  // directly on top of beta
+            CGPoint(x: 136, y: 4),  // directly on top of tomori
+            CGPoint(x: 333, y: 4),  // directly on top of soyo
             CGPoint(x: 600, y: 40)
         ]
         for dragPos in dragSweeps {
             let resolved = SlotAllocator.resolveNonOverlappingScreenPositions(
                 candidates: [
-                    .init(botId: "orca:alpha", position: dragPos, isDragging: true, priorityRank: 100),
-                    .init(botId: "orca:beta", position: CGPoint(x: 333, y: 4), isDragging: false, priorityRank: 100),
-                    .init(botId: "orca:gamma", position: CGPoint(x: 136, y: 4), isDragging: false, priorityRank: 100)
+                    .init(botId: "orca:sakiko", position: dragPos, isDragging: true, priorityRank: 100),
+                    .init(botId: "orca:soyo", position: CGPoint(x: 333, y: 4), isDragging: false, priorityRank: 100),
+                    .init(botId: "orca:tomori", position: CGPoint(x: 136, y: 4), isDragging: false, priorityRank: 100)
                 ],
                 windowWidth: winW,
                 windowHeight: winH,
                 minHorizontalGap: gap,
                 screenFrames: screens
             )
-            #expect(resolved["orca:alpha"] == dragPos)
-            #expect(resolved["orca:beta"] == CGPoint(x: 333, y: 4))
-            #expect(resolved["orca:gamma"] == CGPoint(x: 136, y: 4))
+            #expect(resolved["orca:sakiko"] == dragPos)
+            #expect(resolved["orca:soyo"] == CGPoint(x: 333, y: 4))
+            #expect(resolved["orca:tomori"] == CGPoint(x: 136, y: 4))
         }
 
         // (b) Dropping directly on top of a stationary pet preserves the exact dropped coordinate (no avoidance nudge).
@@ -1146,29 +1146,29 @@ struct StageBehaviorRuntimeTests {
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
 
         var t: Double = 10_000.0
-        sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
-        sm.handleEvent(bot: "gamma", state: .working, origin: .orca, activity: .reading, now: t)
+        sm.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "tomori", state: .working, origin: .orca, activity: .reading, now: t)
         // Drop both pets 14pt apart (much closer than minSep = spriteWidth * 0.8 = 76.8pt).
-        sm.beginDrag(botId: "alpha", screenCenterX: 300, screenBottomY: 20, now: t)
-        sm.endDrag(botId: "alpha", screenCenterX: 300, screenBottomY: 20, now: t + 0.1)
-        sm.beginDrag(botId: "gamma", screenCenterX: 314, screenBottomY: 20, now: t + 0.2)
-        sm.endDrag(botId: "gamma", screenCenterX: 314, screenBottomY: 20, now: t + 0.3)
+        sm.beginDrag(botId: "sakiko", screenCenterX: 300, screenBottomY: 20, now: t)
+        sm.endDrag(botId: "sakiko", screenCenterX: 300, screenBottomY: 20, now: t + 0.1)
+        sm.beginDrag(botId: "tomori", screenCenterX: 314, screenBottomY: 20, now: t + 0.2)
+        sm.endDrag(botId: "tomori", screenCenterX: 314, screenBottomY: 20, now: t + 0.3)
 
-        let sakikoDropX = try #require(sm.bots["alpha"]?.anchoredX)
+        let sakikoDropX = try #require(sm.bots["sakiko"]?.anchoredX)
         // Right after drop (within 4s buffer), anchoredX stays at drop position.
         for _ in 0..<40 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        #expect(abs((sm.bots["alpha"]?.anchoredX ?? 0) - sakikoDropX) < 1.0)
+        #expect(abs((sm.bots["sakiko"]?.anchoredX ?? 0) - sakikoDropX) < 1.0)
 
         // Advance past the 6-14s active stroll pause and verify both pets move within their roamRadius and separate.
         for _ in 0..<180 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        let sakikoAfter = try #require(sm.bots["alpha"])
-        let tomoriAfter = try #require(sm.bots["gamma"])
+        let sakikoAfter = try #require(sm.bots["sakiko"])
+        let tomoriAfter = try #require(sm.bots["tomori"])
         let sakikoMoved = abs(sakikoAfter.anchoredX - sakikoDropX)
         let tomoriMoved = abs(tomoriAfter.anchoredX - 314.0)
         #expect(sakikoMoved > 5.0 || tomoriMoved > 5.0)
@@ -1181,35 +1181,35 @@ struct StageBehaviorRuntimeTests {
         let cfg = StageConfig.default
         let sm = StageStateMachine(config: cfg, stageWidth: 1000.0)
         var t: Double = 20_000.0
-        sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: nil, now: t)
+        sm.handleEvent(bot: "soyo", state: .working, origin: .orca, activity: nil, now: t)
 
         // Settle from entering -> steady .working
         for _ in 0..<25 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        let settledAt = try #require(sm.bots["beta"]?.phaseEnteredAt)
-        #expect(sm.bots["beta"]?.phase == .working)
+        let settledAt = try #require(sm.bots["soyo"]?.phaseEnteredAt)
+        #expect(sm.bots["soyo"]?.phase == .working)
 
         // 14s cycle: [0, 2) idle, [2, 9) thinking, [9, 13) running, [13, 14) idle
         sm.tick(dt: 0.1, now: settledAt + 1.0)
-        #expect(sm.displayActivity(for: "beta", now: settledAt + 1.0) == nil)
-        #expect(sm.preferredExtendedKey(for: "beta") == nil)
+        #expect(sm.displayActivity(for: "soyo", now: settledAt + 1.0) == nil)
+        #expect(sm.preferredExtendedKey(for: "soyo") == nil)
 
         // [2, 9) thinking window (settledAt + 5.0)
         sm.tick(dt: 0.1, now: settledAt + 5.0)
-        #expect(sm.displayActivity(for: "beta", now: settledAt + 5.0) == .thinking)
-        #expect(sm.preferredExtendedKey(for: "beta") == "thinking")
+        #expect(sm.displayActivity(for: "soyo", now: settledAt + 5.0) == .thinking)
+        #expect(sm.preferredExtendedKey(for: "soyo") == "thinking")
 
         // [9, 13) running window (settledAt + 9.5) -> Row 7 base `.running` with nil extended key
         sm.tick(dt: 0.1, now: settledAt + 9.5)
-        #expect(sm.displayActivity(for: "beta", now: settledAt + 9.5) == .running)
-        #expect(sm.bots["beta"]?.animation == .running)
-        #expect(sm.preferredExtendedKey(for: "beta") == nil)
+        #expect(sm.displayActivity(for: "soyo", now: settledAt + 9.5) == .running)
+        #expect(sm.bots["soyo"]?.animation == .running)
+        #expect(sm.preferredExtendedKey(for: "soyo") == nil)
 
         // [13, 14) tail idle window (settledAt + 13.5)
         sm.tick(dt: 0.1, now: settledAt + 13.5)
-        #expect(sm.displayActivity(for: "beta", now: settledAt + 13.5) == nil)
+        #expect(sm.displayActivity(for: "soyo", now: settledAt + 13.5) == nil)
 
         // v04/v05 badge retention policy keeps badge even when usedExtended == true
         #expect(ActivityBadgePolicy.shouldShowBadge(activity: .coding, usedExtended: true) == true)
@@ -1232,8 +1232,8 @@ struct StageBehaviorRuntimeTests {
         #expect(workerDone.preferredExtendedKey == "worker_done")
     }
 
-    @Test("v2 syncSnapshotInteractions summons absent partner temporarily, schedules reply once, nudges anchored bots without mutating anchorX, and cleans up")
-    func testV2SnapshotInteractionSummonReplyOnceAndAnchoredNudge() throws {
+    @Test("v2 syncSnapshotInteractions summons absent partner temporarily, never invents a reply, nudges anchored bots without mutating anchorX, and cleans up")
+    func testV2SnapshotInteractionSummonWithoutFakeReplyAndAnchoredNudge() throws {
         let dir = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: URL(fileURLWithPath: NSTemporaryDirectory()), create: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -1243,11 +1243,11 @@ struct StageBehaviorRuntimeTests {
         cfg.roamRadiusPt = 75.0
 
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
-        // Pre-anchor alpha at 200 and beta at 350
+        // Pre-anchor sakiko at 200 and soyo at 350
         store.save(PersistedStageState(
             placements: [
-                "orca:alpha": PetPlacement(anchorX: 200, anchorY: 10, roamRadius: 75, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true),
-                "orca:beta": PetPlacement(anchorX: 350, anchorY: 10, roamRadius: 75, relativeEdge: "left", relativeOffsetX: 350, relativeOffsetY: 10, isRelativeToOrca: true)
+                "orca:sakiko": PetPlacement(anchorX: 200, anchorY: 10, roamRadius: 75, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true),
+                "orca:soyo": PetPlacement(anchorX: 350, anchorY: 10, roamRadius: 75, relativeEdge: "left", relativeOffsetX: 350, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -1257,19 +1257,19 @@ struct StageBehaviorRuntimeTests {
         let sessionStore = SessionStore(clock: clock, initialOrcaSplitNamedBots: true)
         _ = sessionStore.beginPendingHandshake(harness: .orca, connectionId: "orca-ix", hookWrittenAtMs: 29_999_000)
 
-        // Only alpha is active; beta has NO active session.
+        // Only sakiko is active; soyo has NO active session.
         _ = sessionStore.ingest(
             event: Event(
                 source: .orca,
                 harness: .orca,
-                eventId: "ix-alpha-1",
+                eventId: "ix-sakiko-1",
                 occurredAtMs: 30_000_000,
                 state: .working,
-                sessionId: "sess-alpha",
+                sessionId: "sess-sakiko",
                 activity: .coding,
                 connectionId: "orca-ix",
-                bot: "alpha",
-                displayName: "Alpha"
+                bot: "sakiko",
+                displayName: "Sakiko"
             ),
             context: .default
         )
@@ -1279,14 +1279,14 @@ struct StageBehaviorRuntimeTests {
 
         var t: Double = 30_000.0
         sm.applySnapshot(sessionStore.snapshot(), now: t)
-        #expect(sm.bots["orca:alpha"] != nil)
-        #expect(sm.bots["orca:beta"] == nil)
+        #expect(sm.bots["orca:sakiko"] != nil)
+        #expect(sm.bots["orca:soyo"] == nil)
 
-        // Send handoff from alpha -> beta while beta is absent.
+        // Send handoff from sakiko -> soyo while soyo is absent.
         let snapWithIx = sessionStore.applyHandoff(
             id: "ix-handoff-1",
-            fromBot: "alpha",
-            toBot: "beta",
+            fromBot: "sakiko",
+            toBot: "soyo",
             kind: .handoff,
             summary: "Please review",
             durationSec: 6.0
@@ -1295,28 +1295,28 @@ struct StageBehaviorRuntimeTests {
         // Re-applying the same snapshot must not duplicate reply scheduling.
         sm.applySnapshot(snapWithIx, now: t + 0.2)
 
-        #expect(sm.bots["orca:beta"] != nil)
-        #expect(sm.bots["orca:alpha"]?.bubble?.kind == .interaction)
-        #expect(sm.bots["orca:alpha"]?.preferredExtendedKey == "handoff")
+        #expect(sm.bots["orca:soyo"] != nil)
+        #expect(sm.bots["orca:sakiko"]?.bubble?.kind == .interaction)
+        #expect(sm.bots["orca:sakiko"]?.preferredExtendedKey == "handoff")
         // Receiver Stage 1 (approach / send / inFlight): waving ready pose with nil extended key
-        #expect(sm.bots["orca:beta"]?.animation == .waving)
-        #expect(sm.bots["orca:beta"]?.preferredExtendedKey == nil)
+        #expect(sm.bots["orca:soyo"]?.animation == .waving)
+        #expect(sm.bots["orca:soyo"]?.preferredExtendedKey == nil)
         // Anchored anchorX must never be mutated, while anchoredTargetX nudged closer.
-        #expect(sm.bots["orca:alpha"]?.placement?.anchorX == 200.0)
-        #expect(sm.bots["orca:beta"]?.placement?.anchorX == 350.0)
+        #expect(sm.bots["orca:sakiko"]?.placement?.anchorX == 200.0)
+        #expect(sm.bots["orca:soyo"]?.placement?.anchorX == 350.0)
 
-        // Advance past p = 0.66 (6.0 * 0.66 = 3.96s) -> beta switches to reply pose, shows reply bubble, and activates 2.8s protection window.
+        // Advance past p = 0.66 (6.0 * 0.66 = 3.96s) -> soyo switches to reply pose, without inventing a reply bubble.
         for _ in 0..<41 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        #expect(sm.bots["orca:beta"]?.preferredExtendedKey == "reply")
-        #expect(sm.bots["orca:beta"]?.bubble?.kind == .interaction)
-        #expect((sm.bots["orca:beta"]?.interactionProtectionUntil ?? 0.0) > t)
-        #expect(sm.bots["orca:alpha"]?.placement?.anchorX == 200.0)
-        #expect(sm.bots["orca:beta"]?.placement?.anchorX == 350.0)
+        #expect(sm.bots["orca:soyo"]?.preferredExtendedKey == "reply")
+        #expect(sm.bots["orca:soyo"]?.bubble == nil)
+        #expect((sm.bots["orca:soyo"]?.interactionProtectionUntil ?? 0.0) > t)
+        #expect(sm.bots["orca:sakiko"]?.placement?.anchorX == 200.0)
+        #expect(sm.bots["orca:soyo"]?.placement?.anchorX == 350.0)
 
-        // Advance past interaction expiry (6s) + linger -> beta exits cleanly without staying permanent.
+        // Advance past interaction expiry (6s) + linger -> soyo exits cleanly without staying permanent.
         clock.advance(ms: 6_000)
         t += 6.0
         sm.applySnapshot(sessionStore.snapshot(), now: t)
@@ -1324,7 +1324,7 @@ struct StageBehaviorRuntimeTests {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        #expect(sm.bots["orca:beta"] == nil)
+        #expect(sm.bots["orca:soyo"] == nil)
         #expect(sm.config.showDiscoveredBots == false)
     }
 
@@ -1340,7 +1340,7 @@ struct StageBehaviorRuntimeTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "orca:alpha": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 120, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
+                "orca:sakiko": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 120, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -1359,8 +1359,8 @@ struct StageBehaviorRuntimeTests {
                 sessionId: "sess-p1-1",
                 activity: .coding,
                 connectionId: "orca-p1-1",
-                bot: "alpha",
-                displayName: "Alpha"
+                bot: "sakiko",
+                displayName: "Sakiko"
             ),
             context: .default
         )
@@ -1376,7 +1376,7 @@ struct StageBehaviorRuntimeTests {
         for _ in 0..<200 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
-            if let st = sm.bots["orca:alpha"], abs(st.anchoredTargetX - st.anchoredX) > 10.0 {
+            if let st = sm.bots["orca:sakiko"], abs(st.anchoredTargetX - st.anchoredX) > 10.0 {
                 caughtMidStroll = true
                 break
             }
@@ -1396,8 +1396,8 @@ struct StageBehaviorRuntimeTests {
                 sessionId: "sess-p1-1",
                 activity: .asking,
                 connectionId: "orca-p1-1",
-                bot: "alpha",
-                displayName: "Alpha"
+                bot: "sakiko",
+                displayName: "Sakiko"
             ),
             context: .default
         )
@@ -1406,7 +1406,7 @@ struct StageBehaviorRuntimeTests {
         t += 0.5
         sm.tick(dt: 0.1, now: t)
 
-        let askingBot = try #require(sm.bots["orca:alpha"])
+        let askingBot = try #require(sm.bots["orca:sakiko"])
         #expect(askingBot.anchoredTargetX == askingBot.anchoredX)
         #expect(sm.needsHighRefreshRate(now: t) == false)
     }
@@ -1421,8 +1421,8 @@ struct StageBehaviorRuntimeTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "orca:alpha": PetPlacement(anchorX: 200, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true),
-                "orca:beta": PetPlacement(anchorX: 600, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 600, relativeOffsetY: 10, isRelativeToOrca: true)
+                "orca:sakiko": PetPlacement(anchorX: 200, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true),
+                "orca:soyo": PetPlacement(anchorX: 600, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 600, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -1432,48 +1432,48 @@ struct StageBehaviorRuntimeTests {
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
 
         var t: Double = 50_000.0
-        sm.handleEvent(bot: "orca:alpha", state: .working, origin: .orca, activity: .coding, now: t)
-        sm.handleEvent(bot: "orca:beta", state: .working, origin: .orca, activity: .reading, now: t)
-        _ = sm.handleInteraction(fromBot: "orca:alpha", toBot: "orca:beta", kind: .handoff, summary: "Sync", durationSec: 8.0, now: t)
+        sm.handleEvent(bot: "orca:sakiko", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "orca:soyo", state: .working, origin: .orca, activity: .reading, now: t)
+        _ = sm.handleInteraction(fromBot: "orca:sakiko", toBot: "orca:soyo", kind: .handoff, summary: "Sync", durationSec: 8.0, now: t)
 
-        let sakikoTarget = try #require(sm.bots["orca:alpha"]?.anchoredTargetX)
-        let soyoTarget = try #require(sm.bots["orca:beta"]?.anchoredTargetX)
+        let sakikoTarget = try #require(sm.bots["orca:sakiko"]?.anchoredTargetX)
+        let soyoTarget = try #require(sm.bots["orca:soyo"]?.anchoredTargetX)
         #expect(sakikoTarget < soyoTarget)
         #expect((soyoTarget - sakikoTarget) >= 130.0)
-        #expect(sm.bots["orca:alpha"]?.facingOverride == true)
-        #expect(sm.bots["orca:beta"]?.facingOverride == false)
-        #expect(sm.bots["orca:alpha"]?.placement?.anchorX == 200.0)
-        #expect(sm.bots["orca:beta"]?.placement?.anchorX == 600.0)
+        #expect(sm.bots["orca:sakiko"]?.facingOverride == true)
+        #expect(sm.bots["orca:soyo"]?.facingOverride == false)
+        #expect(sm.bots["orca:sakiko"]?.placement?.anchorX == 200.0)
+        #expect(sm.bots["orca:soyo"]?.placement?.anchorX == 600.0)
 
         for _ in 0..<25 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        let sAfter = try #require(sm.bots["orca:alpha"])
-        let yAfter = try #require(sm.bots["orca:beta"])
+        let sAfter = try #require(sm.bots["orca:sakiko"])
+        let yAfter = try #require(sm.bots["orca:soyo"])
         #expect(sAfter.anchoredX < yAfter.anchoredX)
         #expect((yAfter.anchoredX - sAfter.anchoredX) >= 130.0)
 
         // Close-starting dual-anchored pair (200 vs 260, roam 240) also pulls cleanly to >= 130pt without reversing.
         store.save(PersistedStageState(
             placements: [
-                "orca:alpha": PetPlacement(anchorX: 200, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true),
-                "orca:beta": PetPlacement(anchorX: 260, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 260, relativeOffsetY: 10, isRelativeToOrca: true)
+                "orca:sakiko": PetPlacement(anchorX: 200, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true),
+                "orca:soyo": PetPlacement(anchorX: 260, anchorY: 10, roamRadius: 240, relativeEdge: "left", relativeOffsetX: 260, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
         ))
         let smClose = StageStateMachine(config: cfg, stageWidth: 1200.0, stateStore: store)
         smClose.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
-        smClose.handleEvent(bot: "orca:alpha", state: .working, origin: .orca, activity: .coding, now: t)
-        smClose.handleEvent(bot: "orca:beta", state: .working, origin: .orca, activity: .reading, now: t)
-        _ = smClose.handleInteraction(fromBot: "orca:alpha", toBot: "orca:beta", kind: .handoff, summary: "Close sync", durationSec: 8.0, now: t)
-        let closeL = try #require(smClose.bots["orca:alpha"]?.anchoredTargetX)
-        let closeR = try #require(smClose.bots["orca:beta"]?.anchoredTargetX)
+        smClose.handleEvent(bot: "orca:sakiko", state: .working, origin: .orca, activity: .coding, now: t)
+        smClose.handleEvent(bot: "orca:soyo", state: .working, origin: .orca, activity: .reading, now: t)
+        _ = smClose.handleInteraction(fromBot: "orca:sakiko", toBot: "orca:soyo", kind: .handoff, summary: "Close sync", durationSec: 8.0, now: t)
+        let closeL = try #require(smClose.bots["orca:sakiko"]?.anchoredTargetX)
+        let closeR = try #require(smClose.bots["orca:soyo"]?.anchoredTargetX)
         #expect(closeL < closeR)
         #expect((closeR - closeL) >= 130.0)
-        #expect(smClose.bots["orca:alpha"]?.facingOverride == true)
-        #expect(smClose.bots["orca:beta"]?.facingOverride == false)
+        #expect(smClose.bots["orca:sakiko"]?.facingOverride == true)
+        #expect(smClose.bots["orca:soyo"]?.facingOverride == false)
     }
 
     @Test("P2-1, P2-2, P2-3, P2-4: Done keeps interaction bubble, follow hides solo summoned bot, drop respects boundingRect, mixed facing uses global X, and reviewing returns to anchor")
@@ -1489,7 +1489,7 @@ struct StageBehaviorRuntimeTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "orca:alpha": PetPlacement(anchorX: 600, anchorY: 10, roamRadius: 160, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true)
+                "orca:sakiko": PetPlacement(anchorX: 600, anchorY: 10, roamRadius: 160, relativeEdge: "left", relativeOffsetX: 200, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -1502,14 +1502,14 @@ struct StageBehaviorRuntimeTests {
             event: Event(
                 source: .orca,
                 harness: .orca,
-                eventId: "p2-alpha-work",
+                eventId: "p2-sakiko-work",
                 occurredAtMs: 60_000_000,
                 state: .working,
                 sessionId: "sess-p2",
                 activity: .coding,
                 connectionId: "orca-p2",
-                bot: "alpha",
-                displayName: "Alpha"
+                bot: "sakiko",
+                displayName: "Sakiko"
             ),
             context: .default
         )
@@ -1521,8 +1521,8 @@ struct StageBehaviorRuntimeTests {
         var t: Double = 60_000.0
         let ixSnap = sessionStore.applyHandoff(
             id: "ix-p2-1",
-            fromBot: "alpha",
-            toBot: "beta",
+            fromBot: "sakiko",
+            toBot: "soyo",
             kind: .worker_done,
             summary: "Worker finished",
             durationSec: 6.0
@@ -1531,8 +1531,8 @@ struct StageBehaviorRuntimeTests {
         // P2-2: In follow mode when Orca partner is hidden (even if globalVisible == true for another host),
         // a summoned Orca partner must NOT appear solo.
         let hiddenSakikoEntity = EntityDisplayState(
-            entityId: "orca:alpha",
-            target: .orcaBot(botId: "alpha"),
+            entityId: "orca:sakiko",
+            target: .orcaBot(botId: "sakiko"),
             harness: .orca,
             urgency: .working,
             activity: .coding,
@@ -1561,12 +1561,12 @@ struct StageBehaviorRuntimeTests {
             reason: "ok"
         )
         sm.applySnapshot(ixSnap, displayDecision: hiddenDecision, now: t)
-        #expect(sm.bots["orca:beta"]?.isVisibleOnStage == false)
+        #expect(sm.bots["orca:soyo"]?.isVisibleOnStage == false)
 
-        // Now bring Orca to foreground -> both visible, facing uses global X (alpha at 600 vs beta local slot + 400).
+        // Now bring Orca to foreground -> both visible, facing uses global X (sakiko at 600 vs soyo local slot + 400).
         let visibleSakikoEntity = EntityDisplayState(
-            entityId: "orca:alpha",
-            target: .orcaBot(botId: "alpha"),
+            entityId: "orca:sakiko",
+            target: .orcaBot(botId: "sakiko"),
             harness: .orca,
             urgency: .working,
             activity: .coding,
@@ -1582,7 +1582,7 @@ struct StageBehaviorRuntimeTests {
         )
         let visibleDecision = StageDisplayDecision(
             visible: true,
-            visibleEntityIds: ["orca:alpha"],
+            visibleEntityIds: ["orca:sakiko"],
             entities: [visibleSakikoEntity],
             windowDecision: WindowTrackDecision(
                 visible: true,
@@ -1595,14 +1595,14 @@ struct StageBehaviorRuntimeTests {
             reason: "ok"
         )
         sm.applySnapshot(ixSnap, displayDecision: visibleDecision, now: t)
-        let alpha = try #require(sm.bots["orca:alpha"])
-        let beta = try #require(sm.bots["orca:beta"])
-        #expect(beta.isVisibleOnStage == true)
+        let sakiko = try #require(sm.bots["orca:sakiko"])
+        let soyo = try #require(sm.bots["orca:soyo"])
+        #expect(soyo.isVisibleOnStage == true)
         let orcaMinX = 400.0
-        let soyoGlobalX = beta.isAnchored ? beta.anchoredX : (orcaMinX + beta.targetX)
-        let sakikoExpectedRight = (alpha.anchoredX < soyoGlobalX) || (alpha.anchoredX == soyoGlobalX && "orca:alpha" < "orca:beta")
-        #expect(alpha.facingOverride == sakikoExpectedRight)
-        #expect(beta.facingOverride == !sakikoExpectedRight)
+        let soyoGlobalX = soyo.isAnchored ? soyo.anchoredX : (orcaMinX + soyo.targetX)
+        let sakikoExpectedRight = (sakiko.anchoredX < soyoGlobalX) || (sakiko.anchoredX == soyoGlobalX && "orca:sakiko" < "orca:soyo")
+        #expect(sakiko.facingOverride == sakikoExpectedRight)
+        #expect(soyo.facingOverride == !sakikoExpectedRight)
 
         // P2-1: .done snapshot refresh must NOT overwrite active .interaction bubble.
         clock.advance(ms: 500)
@@ -1611,22 +1611,22 @@ struct StageBehaviorRuntimeTests {
             event: Event(
                 source: .orca,
                 harness: .orca,
-                eventId: "p2-alpha-done",
+                eventId: "p2-sakiko-done",
                 occurredAtMs: clock.now().wallMs,
                 state: .done,
                 sessionId: "sess-p2",
                 connectionId: "orca-p2",
-                bot: "alpha",
-                displayName: "Alpha",
+                bot: "sakiko",
+                displayName: "Sakiko",
                 outcome: .success
             ),
             context: .default
         )
         sm.applySnapshot(doneSnap.snapshot, displayDecision: visibleDecision, now: t)
-        #expect(sm.bots["orca:alpha"]?.bubble?.kind == .interaction)
-        #expect(sm.bots["orca:alpha"]?.bubble?.text == "Worker finished")
+        #expect(sm.bots["orca:sakiko"]?.bubble?.kind == .interaction)
+        #expect(sm.bots["orca:sakiko"]?.bubble?.text == "Worker finished")
 
-        // P2-4: After interaction expires while alpha is in .reviewing, alpha walks back to anchorX=600 and stops cleanly.
+        // P2-4: After interaction expires while sakiko is in .reviewing, sakiko walks back to anchorX=600 and stops cleanly.
         clock.advance(ms: 7_000)
         t += 7.0
         sm.applySnapshot(sessionStore.snapshot(), displayDecision: visibleDecision, now: t)
@@ -1634,7 +1634,7 @@ struct StageBehaviorRuntimeTests {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        if let revSakiko = sm.bots["orca:alpha"] {
+        if let revSakiko = sm.bots["orca:sakiko"] {
             #expect(abs(revSakiko.anchoredX - 600.0) <= 1.0)
             #expect(abs(revSakiko.anchoredTargetX - revSakiko.anchoredX) <= 1.0)
             #expect(sm.needsHighRefreshRate(now: t) == false)
@@ -1678,16 +1678,16 @@ struct StageBehaviorRuntimeTests {
         let screens = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
         let exactOverlap = SlotAllocator.resolveNonOverlappingScreenPositions(
             candidates: [
-                .init(botId: "orca:alpha", position: CGPoint(x: 420, y: 24), priorityRank: 100),
-                .init(botId: "orca:beta", position: CGPoint(x: 420, y: 24), priorityRank: 100)
+                .init(botId: "orca:sakiko", position: CGPoint(x: 420, y: 24), priorityRank: 100),
+                .init(botId: "orca:soyo", position: CGPoint(x: 420, y: 24), priorityRank: 100)
             ],
             windowWidth: 124,
             windowHeight: 132,
             minHorizontalGap: 6,
             screenFrames: screens
         )
-        #expect(exactOverlap["orca:alpha"] == CGPoint(x: 420, y: 24))
-        #expect(exactOverlap["orca:beta"] == CGPoint(x: 420, y: 24))
+        #expect(exactOverlap["orca:sakiko"] == CGPoint(x: 420, y: 24))
+        #expect(exactOverlap["orca:soyo"] == CGPoint(x: 420, y: 24))
 
         let droppedOnPeer = SlotAllocator.resolveDropPosition(
             droppedPosition: CGPoint(x: 420, y: 24),
@@ -1708,21 +1708,21 @@ struct StageBehaviorRuntimeTests {
         let sm = StageStateMachine(config: cfg, stageWidth: 1200.0, stateStore: stateStore)
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
         var t: Double = 90_000.0
-        sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
-        sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: .reading, now: t)
-        sm.beginDrag(botId: "alpha", screenCenterX: 160, screenBottomY: 24, now: t)
-        sm.endDrag(botId: "alpha", screenCenterX: 160, screenBottomY: 24, now: t + 0.1)
-        sm.beginDrag(botId: "beta", screenCenterX: 980, screenBottomY: 24, now: t + 0.2)
-        sm.endDrag(botId: "beta", screenCenterX: 980, screenBottomY: 24, now: t + 0.3)
+        sm.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "soyo", state: .working, origin: .orca, activity: .reading, now: t)
+        sm.beginDrag(botId: "sakiko", screenCenterX: 160, screenBottomY: 24, now: t)
+        sm.endDrag(botId: "sakiko", screenCenterX: 160, screenBottomY: 24, now: t + 0.1)
+        sm.beginDrag(botId: "soyo", screenCenterX: 980, screenBottomY: 24, now: t + 0.2)
+        sm.endDrag(botId: "soyo", screenCenterX: 980, screenBottomY: 24, now: t + 0.3)
 
         t += 1.0
-        sm.handleInteraction(fromBot: "alpha", toBot: "beta", kind: .handoff, summary: "Please check", now: t)
+        sm.handleInteraction(fromBot: "sakiko", toBot: "soyo", kind: .handoff, summary: "Please check", now: t)
         for _ in 0..<80 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        let sAfter = try #require(sm.bots["alpha"])
-        let yAfter = try #require(sm.bots["beta"])
+        let sAfter = try #require(sm.bots["sakiko"])
+        let yAfter = try #require(sm.bots["soyo"])
         #expect(abs(sAfter.anchoredX - yAfter.anchoredX) < 820.0)
         #expect(sAfter.anchoredX < yAfter.anchoredX)
     }
@@ -1745,7 +1745,7 @@ struct StageBehaviorRuntimeTests {
                 source: .orca, harness: .orca, eventId: "norm-orca-1",
                 occurredAtMs: tStart, state: .working,
                 sessionId: "ORCA_SESSION_ID:\(upperUUID)",
-                connectionId: "orca-norm-1", bot: "alpha", displayName: "Alpha"
+                connectionId: "orca-norm-1", bot: "sakiko", displayName: "Sakiko"
             ),
             provenance: .authenticatedOrcaPlugin,
             context: ctx
@@ -1754,7 +1754,7 @@ struct StageBehaviorRuntimeTests {
             activeWorkers: [
                 OrcaStructuredWorkerRecord(
                     dispatchId: "ctx-norm-1",
-                    botId: "alpha",
+                    botId: "sakiko",
                     sessionId: lowerUUID,
                     occurredAtMs: tStart + 50
                 )
@@ -1765,7 +1765,7 @@ struct StageBehaviorRuntimeTests {
         _ = store.applySync(
             LegacySyncPayload(
                 source: .orca,
-                entries: [LegacySyncEntry(bot: "alpha", displayName: "Alpha", state: .working, sessionId: "orca_session_id:\(lowerUUID)", occurredAtMs: tStart)],
+                entries: [LegacySyncEntry(bot: "sakiko", displayName: "Sakiko", state: .working, sessionId: "orca_session_id:\(lowerUUID)", occurredAtMs: tStart)],
                 occurredAtMs: tStart + 100,
                 provenance: .authenticatedOrcaPlugin
             ),
@@ -1779,7 +1779,7 @@ struct StageBehaviorRuntimeTests {
                 sessionId: "codex-child-1",
                 connectionId: "codex-norm-1",
                 parentSessionId: "ORCA_SESSION_ID:\(upperUUID)",
-                bot: "alpha"
+                bot: "sakiko"
             ),
             provenance: .authenticatedHookHTTP,
             context: ctx
@@ -1791,7 +1791,7 @@ struct StageBehaviorRuntimeTests {
         }
 
         let snap = store.snapshot(context: ctx)
-        let orcaBot = snap.harnesses.first { $0.harness == .orca }?.namedBots.first { $0.botId == "alpha" }
+        let orcaBot = snap.harnesses.first { $0.harness == .orca }?.namedBots.first { $0.botId == "sakiko" }
         #expect(orcaBot?.badgeCount == 1)
         #expect(orcaBot?.sessions.count == 1)
         #expect(orcaBot?.sessions.first?.key.sessionId == lowerUUID)

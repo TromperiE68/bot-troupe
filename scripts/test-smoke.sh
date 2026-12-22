@@ -98,7 +98,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>AI Pet Stage</string>
   <key>CFBundleName</key><string>AI Pet Stage</string>
   <key>CFBundleExecutable</key><string>OrcaPetStage</string>
-  <key>CFBundleIdentifier</key><string>com.local.orca-pet-stage.test</string>
+  <key>CFBundleIdentifier</key><string>com.local.bot-pet-stage.test</string>
   <key>CFBundleShortVersionString</key><string>0.5.0</string>
   <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -114,19 +114,19 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 # Clean KeepAlive=false LaunchAgent plist
-cat > "${PLIST_DIR}/com.local.orca-pet-stage.test.plist" <<EOF
+cat > "${PLIST_DIR}/com.local.bot-pet-stage.test.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.local.orca-pet-stage.test</string>
+  <key>Label</key><string>com.local.bot-pet-stage.test</string>
   <key>ProgramArguments</key><array><string>${APP_DIR}/Contents/MacOS/OrcaPetStage</string></array>
   <key>RunAtLoad</key><false/>
   <key>KeepAlive</key><false/>
 </dict>
 </plist>
 EOF
-chmod 600 "${PLIST_DIR}/com.local.orca-pet-stage.test.plist"
+chmod 600 "${PLIST_DIR}/com.local.bot-pet-stage.test.plist"
 
 # Mock orca CLI
 cat > "${MOCK_ORCA_DIR}/orca" <<'SH'
@@ -136,7 +136,7 @@ if [[ "${1:-}" == "plugin" && "${2:-}" == "list" ]]; then
     echo "mock orca error" >&2
     exit 1
   fi
-  echo "local.orca-pet-stage 0.5.0 enabled"
+  echo "local.bot-pet-stage 0.5.0 enabled"
   exit 0
 fi
 exit 0
@@ -144,7 +144,7 @@ SH
 chmod 755 "${MOCK_ORCA_DIR}/orca"
 
 cat > "${LOCK_FILE}" <<JSON
-{"plugins":{"local.orca-pet-stage":{"source":{"path":"${INSTALL_ROOT}/plugin"}}}}
+{"plugins":{"local.bot-pet-stage":{"source":{"path":"${INSTALL_ROOT}/plugin"}}}}
 JSON
 chmod 600 "${LOCK_FILE}"
 
@@ -333,7 +333,7 @@ run_smoke() {
     ORCA_PET_STAGE_BIN_DIR="${BIN_DIR}" \
     ORCA_PET_STAGE_APP_PATH="${APP_DIR}" \
     ORCA_PET_STAGE_PLIST_DIR="${PLIST_DIR}" \
-    ORCA_PET_STAGE_PLIST_LABEL="com.local.orca-pet-stage.test" \
+    ORCA_PET_STAGE_PLIST_LABEL="com.local.bot-pet-stage.test" \
     ORCA_PET_STAGE_PLUGINS_LOCK="${LOCK_FILE}" \
     ORCA_PET_STAGE_SKIP_LAUNCHCTL=1 \
     ORCA_PET_STAGE_SKIP_ORCA="${2:-0}" \
@@ -373,7 +373,7 @@ printf 'v2\n' > "${MOCK_MODE_FILE}"
 echo "==> [2/7] Mock Orca mode passes and rejects worktree provenance"
 # ---------------------------------------------------------------------------
 OUT_ORCA="$(run_smoke "${MOCK_ORCA_DIR}:${EMPTY_PATH}" "0" "${MOCK_ORCA_DIR}/orca")"
-grep -q "local.orca-pet-stage 0.5.0 enabled" <<< "${OUT_ORCA}"
+grep -q "local.bot-pet-stage 0.5.0 enabled" <<< "${OUT_ORCA}"
 grep -q "Plugin source clean:" <<< "${OUT_ORCA}"
 
 MOCK_ORCA_LIST_FAIL=1 assert_fail "orca plugin list failure" \
@@ -381,12 +381,12 @@ MOCK_ORCA_LIST_FAIL=1 assert_fail "orca plugin list failure" \
 
 BAD_WT_SEG="orca""/""workspaces"
 cat > "${LOCK_FILE}" <<JSON
-{"plugins":{"local.orca-pet-stage":{"source":{"path":"/tmp/${BAD_WT_SEG}/tmp-wt/plugin"}}}}
+{"plugins":{"local.bot-pet-stage":{"source":{"path":"/tmp/${BAD_WT_SEG}/tmp-wt/plugin"}}}}
 JSON
 assert_fail "worktree plugin provenance" \
   run_smoke "${MOCK_ORCA_DIR}:${EMPTY_PATH}" "0" "${MOCK_ORCA_DIR}/orca"
 cat > "${LOCK_FILE}" <<JSON
-{"plugins":{"local.orca-pet-stage":{"source":{"path":"${INSTALL_ROOT}/plugin"}}}}
+{"plugins":{"local.bot-pet-stage":{"source":{"path":"${INSTALL_ROOT}/plugin"}}}}
 JSON
 
 # ---------------------------------------------------------------------------
@@ -403,7 +403,7 @@ assert_fail "symlinked token" env \
   ORCA_PET_STAGE_PORT="${TEST_PORT}" ORCA_PET_STAGE_TOKEN_PATH="${SYM_TOKEN}" \
   ORCA_PET_STAGE_CONFIG_PATH="${CONFIG_FILE}" ORCA_PET_STAGE_STATE_PATH="${STATE_FILE}" \
   ORCA_PET_STAGE_BIN_DIR="${BIN_DIR}" ORCA_PET_STAGE_APP_PATH="${APP_DIR}" \
-  ORCA_PET_STAGE_PLIST_DIR="${PLIST_DIR}" ORCA_PET_STAGE_PLIST_LABEL="com.local.orca-pet-stage.test" \
+  ORCA_PET_STAGE_PLIST_DIR="${PLIST_DIR}" ORCA_PET_STAGE_PLIST_LABEL="com.local.bot-pet-stage.test" \
   ORCA_PET_STAGE_SKIP_LAUNCHCTL=1 ORCA_PET_STAGE_SKIP_ORCA=1 \
   bash "${SMOKE_SH}"
 
@@ -434,22 +434,22 @@ mv "${WORK_DIR}/OrcaPetStage.saved" "${APP_DIR}/Contents/MacOS/OrcaPetStage"
 # ---------------------------------------------------------------------------
 echo "==> [5/7] Legacy KeepAlive=true plist fails with migration guidance"
 # ---------------------------------------------------------------------------
-cat > "${PLIST_DIR}/com.local.orca-pet-stage.legacy.plist" <<EOF
+cat > "${PLIST_DIR}/com.local.bot-pet-stage.legacy.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.local.orca-pet-stage.legacy</string>
+  <key>Label</key><string>com.local.bot-pet-stage.legacy</string>
   <key>ProgramArguments</key><array><string>${APP_DIR}/Contents/MacOS/OrcaPetStage</string></array>
   <key>KeepAlive</key><true/>
 </dict>
 </plist>
 EOF
-chmod 600 "${PLIST_DIR}/com.local.orca-pet-stage.legacy.plist"
+chmod 600 "${PLIST_DIR}/com.local.bot-pet-stage.legacy.plist"
 KA_ERR="$(run_smoke "${EMPTY_PATH}" "1" "" 2>&1 || true)"
 grep -q "Legacy KeepAlive detected" <<< "${KA_ERR}"
 assert_fail "legacy KeepAlive=true plist" run_smoke "${EMPTY_PATH}" "1" ""
-rm -f "${PLIST_DIR}/com.local.orca-pet-stage.legacy.plist"
+rm -f "${PLIST_DIR}/com.local.bot-pet-stage.legacy.plist"
 
 # ---------------------------------------------------------------------------
 echo "==> [6/7] Bad /health, leaked fields, and non-401 unauth /state fail"
@@ -475,7 +475,7 @@ TMPDIR="${SLASH_TMP}" env \
   ORCA_PET_STAGE_BIN_DIR="${BIN_DIR}//" \
   ORCA_PET_STAGE_APP_PATH="${APP_DIR}/" \
   ORCA_PET_STAGE_PLIST_DIR="${PLIST_DIR}//" \
-  ORCA_PET_STAGE_PLIST_LABEL="com.local.orca-pet-stage.test" \
+  ORCA_PET_STAGE_PLIST_LABEL="com.local.bot-pet-stage.test" \
   ORCA_PET_STAGE_PLUGINS_LOCK="${LOCK_FILE}/" \
   ORCA_PET_STAGE_SKIP_LAUNCHCTL=1 \
   ORCA_PET_STAGE_ORCA_BIN="${MOCK_ORCA_DIR}/orca" \

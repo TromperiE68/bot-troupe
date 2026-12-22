@@ -4,7 +4,7 @@
 
 **A pixel desktop stage that visualizes multi-bot collaboration in real time.**
 
-**Bot Troupe** (`OrcaPetStage.app`) brings named bots onto a native macOS pixel desktop stage so their roles, delegations, dispatches, replies, and live states play out on screen together—rather than acting as a standalone decorative pet. It currently integrates with **Orca** via an optional bridge plugin and also runs standalone without Orca across 7 local AI coding tools; future adapters are planned for multi-bot collaboration platforms including **Paseo (`paseo-bots`)** and **OpenBot** (with a Windows port planned afterward).
+**Bot Troupe** (`OrcaPetStage.app`) brings named bots onto a native macOS pixel desktop stage so their roles, delegations, dispatches, replies, and live states play out on screen together—rather than acting as a standalone decorative pet. It currently integrates with **Orca** via an optional bridge plugin, includes an optional Phase 1 **Paseo** server adapter, and runs standalone without Orca across 7 local AI coding tools; fuller multi-bot collaboration adapters are planned for **Paseo (`paseo-bots`)** and **OpenBot** (with a Windows port planned afterward).
 
 > Compatibility note: formerly **AI Pet Stage** (`TromperiE68/orca-pet-stage`, now redirected to `TromperiE68/bot-troupe`). The bundle filename (`OrcaPetStage.app`), bundle ID (`com.local.orca-pet-stage`), config directory (`~/.config/orca-pet-stage/`), and data directory (`~/.local/share/orca-pet-stage/`) stay unchanged so existing installs keep working.
 
@@ -16,15 +16,15 @@ Current open-source release: **v1.1.0** (see [CHANGELOG.md](./CHANGELOG.md)).
 
 ```bash
 # Build and install Bot Troupe standalone (does not install the Orca plugin)
-./scripts/install.sh
+./orca-pet-stage/scripts/install.sh
 
 # Or install from a prebuilt .app bundle
-./scripts/install.sh --app-bundle /path/to/OrcaPetStage.app
+./orca-pet-stage/scripts/install.sh --app-bundle /path/to/OrcaPetStage.app
 
 # Preview and install hooks for detected AI tools (optional CLI path)
-python3 ./scripts/integrate-tools.py status
-python3 ./scripts/integrate-tools.py install all --dry-run
-python3 ./scripts/integrate-tools.py install all
+python3 ./orca-pet-stage/scripts/integrate-tools.py status
+python3 ./orca-pet-stage/scripts/integrate-tools.py install all --dry-run
+python3 ./orca-pet-stage/scripts/integrate-tools.py install all
 ```
 
 You can also connect tools from the native Pet Settings window (`⌘,` or menu bar icon → Settings… → Pets). Every hook write previews a redacted diff and saves a private `0600` backup first.
@@ -40,7 +40,7 @@ Hooks always call the stable installed helper:
 Optional Orca bridge: if you use Orca (`>= 1.4.300`), opt in explicitly:
 
 ```bash
-./scripts/install.sh --with-orca-plugin
+./orca-pet-stage/scripts/install.sh --with-orca-plugin
 ```
 
 `install.sh` never installs, enables, or approves the Orca plugin by default. Even with `--with-orca-plugin`, permission fingerprints are never auto-approved; approve the plugin manually inside Orca when prompted.
@@ -50,16 +50,16 @@ Uninstall:
 ```bash
 # Revokes managed hooks (and the optional Orca plugin if present) before removing binaries.
 # Keeps config.json, state.json, and backups.
-./scripts/uninstall.sh
+./orca-pet-stage/scripts/uninstall.sh
 
 # Also delete config, state, auth token, logs, and backups
-./scripts/uninstall.sh --purge
+./orca-pet-stage/scripts/uninstall.sh --purge
 ```
 
 ## Stage v1.1 Highlights
 
 - **31-row action & state policy**: 19 primary skin rows (113 frames) plus up to 12 optional dual-sheet rows (31 rows / 167 frames), with independent `waiting` and `running` semantics, real per-frame skin durations (`frameDurationsMs`), and graceful fallback for optional extended actions.
-- **Built-in persona bubbles without TTS**: `StageHelper say`, `notify-stage.sh --say`, and the zero-dependency stdio MCP tool `stage_say` (`StageHelper mcp`) let any Bot speak a short in-character line. TTS stays a purely optional extension, and `done`/`failed` starts bubble dwell (`max(bubbleDurationSec, 8s)`) and exit timing instead of overwriting the line.
+- **Built-in persona bubbles without TTS**: `StageHelper say`, `notify-stage.sh --say`, and the zero-dependency stdio MCP tool `stage_say` (`StageHelper mcp`) are the single standard interface for any Bot to emit a short summary or in-character line directly to the local stage, with zero external or TTS dependencies. Voice playback (TTS) is a completely optional, independent add-on (off by default); being offline, uninstalled, or failing has zero impact on bubbles or core features, and `done`/`failed` starts bubble dwell (`max(bubbleDurationSec, 8s)`) and exit timing instead of overwriting the line.
 - **26 embedded original VFX assets**: Stardew-style transparent emote bubbles, work props, locomotion dust, impact starbursts, and four cross-bot hero items (wax-sealed letter, ribbon scroll, emerald reply seal, golden guild medal). Cross-bot performances are bidirectional with sender launch, parcel flight, a 68% arrival hit, dual-stage starburst, and receiver `reply` acknowledgement.
 - **Behavior settings**: **Stage Effects / 舞台特效** (global VFX toggle, Reduce Motion aware) and **Animation Activity / 动画活跃度** (`Off (Static)`, `Low`, `Medium`, `High`).
 
@@ -81,7 +81,7 @@ Defined in `HarnessID.sevenTools` (`StageContracts.swift`) and configured by `Ho
 | Gemini CLI | `gemini-cli` / `gemini` | `~/.gemini/settings.json` | `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, `PreCompress`, `Notification` (timeout `5000ms`). Always outputs `{}`. Separate from Antigravity. |
 | OpenCode | `opencode` / `opencode` | `~/.config/opencode/plugins/orca-pet-stage.js` | Non-blocking ESM plugin spawning the stable helper directly without a shell; forwards session, tool, permission, question, and file-edit events. |
 
-Orca (`orca`) is separate from the 7 tools above: it is an optional multi-bot bridge extension installed only with `--with-orca-plugin`. Unknown or custom emitters isolate into the `external` namespace.
+Orca (`orca`) is separate from the 7 tools above: it is an optional multi-bot bridge extension installed only with `--with-orca-plugin`. Paseo (`paseo`) is also supported as an optional Phase 1 server-only backend adapter (works without Orca; projects into one aggregate Paseo stage entity with conservative standalone-CLI overlap safety — see [docs/paseo.md](./docs/paseo.md)). Unknown or custom emitters isolate into the `external` namespace.
 
 ### 11 Built-In Desktop Host Presets
 
@@ -116,7 +116,7 @@ Double-clicking a pet verifies the running process's UID, regular top-level `.ap
     1. Appear: `Follow AI apps` (default) / `Always on desktop`.
     2. Presence & linger: global maximum visible unique pets (`1–20`, default `3`), global appearance while working (`On demand` by default or `Keep visible while working`), and post-task linger duration (`0–300s`, supporting `0s` immediate exit and fractional seconds, default `6s`), with optional per-Bot / per-tool overrides (`Inherit global` to restore inheritance).
     3. Alerts: chime when waiting (default on) and when done (default off). PCM audio (`44.1kHz` 16-bit mono) is synthesized in memory with no bundled sound files.
-    4. Voice: `Off` / `System` (`AVSpeechSynthesizer`) / `Custom…` (loopback HTTP URL or direct-argv command requiring local confirmation).
+    4. Voice: `Off` (default) / `System` (`AVSpeechSynthesizer`) / `Custom…` (loopback HTTP URL or direct-argv command requiring local confirmation). TTS is completely optional and independent; offline, uninstalled, or failing TTS never affects bubbles or core stage features.
     5. Animation Activity: `Off (Static)` / `Low` / `Medium` (default) / `High`; scales stroll pauses, micro-motion amplitude, frame timing, and VFX cadence, with Off freezing pets in place and pausing all stage effects.
     6. Stage Effects: global toggle (default on) for Stardew-style state emotes, work props, and collaboration bursts; auto-disabled under Reduce Motion and paused while Animation Activity is Off (Static).
     7. Launch at login: macOS 13+ `SMAppService.mainApp`.
@@ -144,21 +144,22 @@ Formal releases (`scripts/package-release.sh`) validate `assets/model-pets/manif
 
 ## Optional Orca Bridge Plugin
 
-`plugin/` provides `local.orca-pet-stage` (Orca `>= 1.4.300`) as an optional extension:
+`plugin/` provides `local.bot-pet-stage` (Orca `>= 1.4.300`) as an optional extension:
 
 - Declares read-only permissions (`workspace:read`, `agent:read`) and 4 non-blocking `onError: "pass"` hooks (`agent.tool.before`, `agent.tool.after`, `agent.prompt.before`, `terminal.send`).
 - The right-sidebar card contains only runtime status (connected harness count, active session count, persistent errors), Open Pet Settings (`POST /ui/open-settings`, empty body), and Split Orca bots (`POST /orca/presentation`, boolean intent only).
 - Does not install itself, auto-approve permissions, write `config.json`, or aggregate sessions.
+- Event `summary` forwarded to `POST /event` only carries sanitized, truncated task titles (never chat bodies or TTS output). Bots emit independent persona/summary bubbles through `StageHelper say` / stdio MCP `stage_say` without any TTS dependency.
 
 ## CLI & Direct Usage
 
 ```bash
 # Inspect hook status (supports --json)
-python3 ./scripts/integrate-tools.py status
+python3 ./orca-pet-stage/scripts/integrate-tools.py status
 
 # Install or remove hooks for one tool or all detected tools
-python3 ./scripts/integrate-tools.py install claude
-python3 ./scripts/integrate-tools.py uninstall all
+python3 ./orca-pet-stage/scripts/integrate-tools.py install claude
+python3 ./orca-pet-stage/scripts/integrate-tools.py uninstall all
 
 # Send manual status, bubble, or handoff events through the installed stable helper
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --state working --activity coding --cwd-basename my-repo
@@ -186,16 +187,16 @@ Handoff summaries are capped at `80` characters with control characters stripped
 
 ```bash
 # Offline app tests, release build, Orca plugin checks, hook tests, and optional shellcheck/tsc
-./scripts/check.sh
+./orca-pet-stage/scripts/check.sh
 
 # Isolated 7-tool hook installer & StageHelper tests (fake HOME + ephemeral loopback listeners)
-bash ./scripts/test-tools.sh
+bash ./orca-pet-stage/scripts/test-tools.sh
 
 # README consistency gate against Swift source registries
-bash ./scripts/test-docs.sh
+bash ./orca-pet-stage/scripts/test-docs.sh
 
 # Standalone read-only runtime smoke check (zero Orca required; GET /health and GET /state only)
-./scripts/smoke.sh
+./orca-pet-stage/scripts/smoke.sh
 ```
 
 | Document | Scope |
@@ -207,14 +208,17 @@ bash ./scripts/test-docs.sh
 | [docs/pets.md](./docs/pets.md) | Skin discovery, `model-pets` contract, and security checks |
 | [docs/settings.md](./docs/settings.md) | Native 3-tab Settings window and TTS trust confirmation |
 | [docs/stage-v1.1.md](./docs/stage-v1.1.md) | Stage v1.1 31-row policy, persona bubbles/MCP, 26 VFX assets, collaboration choreography, and settings |
+| [docs/stage060-optimization.md](./docs/stage060-optimization.md) | v0.6 reversible managed-pack Trash transaction, collapsible Settings lists, benchmark data, verification evidence, and GitHub research notes |
 | [docs/menu.md](./docs/menu.md) | Menu bar icon, unified menu, single instance, and login item |
 | [docs/stage.md](./docs/stage.md) | Stage projection, locomotion rules, and recall recovery |
 | [docs/orca.md](./docs/orca.md) | Optional Orca bridge plugin protocol and error states |
+| [docs/paseo.md](./docs/paseo.md) | Optional Paseo Phase 1 backend adapter, lease contract, overlap policy, and limitations |
 | [docs/config.md](./docs/config.md) | `config.json` / `state.json` schema v2 and v1 migration |
 | [docs/adapters.md](./docs/adapters.md) | `StageHelper` hook normalizer and loopback transport |
 | [docs/release.md](./docs/release.md) | Standalone install, uninstall, `model-pets` manifest, and packaging |
 | [docs/security.md](./docs/security.md) | Security architecture, HTTP route matrix, and audit guide |
 | [docs/acceptance.md](./docs/acceptance.md) | Offline gates, standalone/Orca acceptance matrices, and gap rules |
+| [docs/decisions-orca-pet-stage.md](./docs/decisions-orca-pet-stage.md) | v0.5.0 open-source improvement decisions, cross-track contracts, change catalog, and generic acceptance plan |
 
 ## Acknowledgments
 

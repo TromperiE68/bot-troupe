@@ -574,12 +574,17 @@ public enum HTTPSecurityGuard {
 public enum StageRouteAction: Equatable, Sendable {
     case health
     case state
+    case interactions
     case event
     case sync
     case interaction
     case bubble
     case openSettings
     case orcaPresentation
+    case adaptersCapabilities
+    case adaptersRegister
+    case adaptersRenew
+    case adaptersRelease
     case forbiddenConfig
     case notFound
 }
@@ -637,6 +642,8 @@ public enum StageRouteValidator {
             return .health
         case ("GET", "/state"):
             return .state
+        case ("GET", "/interactions"):
+            return .interactions
         case ("POST", "/event"):
             return .event
         case ("POST", "/sync"):
@@ -649,6 +656,14 @@ public enum StageRouteValidator {
             return .openSettings
         case ("POST", "/orca/presentation"):
             return .orcaPresentation
+        case ("GET", "/adapters/capabilities"):
+            return .adaptersCapabilities
+        case ("POST", "/adapters/register"):
+            return .adaptersRegister
+        case ("POST", "/adapters/renew"):
+            return .adaptersRenew
+        case ("POST", "/adapters/release"):
+            return .adaptersRelease
         default:
             return .notFound
         }
@@ -1079,6 +1094,12 @@ public final class StageRouteDispatcher {
     public let onSnapshotUpdated: (Snapshot, Double) -> Void
     public let nowProvider: () -> Double
     public let allowInteractionsProvider: () -> Bool
+    public let interactionAuditBuffer: InteractionAuditBuffer
+    public let adapterRegistry: AdapterRegistry
+    private let interactionDedupeLock = NSLock()
+    private var seenHTTPInteractionIds = Set<String>()
+    private var seenHTTPInteractionOrder: [String] = []
+    private static let maxSeenHTTPInteractionIds = 512
 
     public init(
         port: UInt16,
@@ -1091,7 +1112,9 @@ public final class StageRouteDispatcher {
         onSetOrcaPresentation: @escaping (Bool) -> Result<Bool, HTTPErrorDetail>,
         onSnapshotUpdated: @escaping (Snapshot, Double) -> Void,
         nowProvider: @escaping () -> Double = { Date().timeIntervalSince1970 },
-        allowInteractionsProvider: @escaping () -> Bool = { true }
+        allowInteractionsProvider: @escaping () -> Bool = { true },
+        interactionAuditBuffer: InteractionAuditBuffer = InteractionAuditBuffer(),
+        adapterRegistry: AdapterRegistry = AdapterRegistry()
     ) {
         self.port = port
         self.authToken = authToken
@@ -1104,6 +1127,18 @@ public final class StageRouteDispatcher {
         self.onSnapshotUpdated = onSnapshotUpdated
         self.nowProvider = nowProvider
         self.allowInteractionsProvider = allowInteractionsProvider
+        self.interactionAuditBuffer = interactionAuditBuffer
+        self.adapterRegistry = adapterRegistry
+        sessionStore.setPaseoSessionExpiryHandler { [weak sessionStore, weak adapterRegistry] expiredIds in
+            guard let sessionStore, let adapterRegistry else { return }
+            adapterRegistry.withSerializedLeaseOperation {
+                let stillActive = sessionStore.activePaseoSessionIDs(in: Set(expiredIds))
+                let reallyExpired = expiredIds.filter { !stillActive.contains($0) }
+                if !reallyExpired.isEmpty {
+                    adapterRegistry.releaseExpiredPaseoSessions(reallyExpired)
+                }
+            }
+        }
     }
 
     public func handle(_ request: ParsedHTTPRequest, skipSecurityGuard: Bool = false) -> StageRouteResponse {
@@ -1125,10 +1160,18 @@ public final class StageRouteDispatcher {
             return .json(StageRouteValidator.buildHealthPayload(version: version))
 
         case .state:
+            let expiredIds = sweepExpiredAdapterLeases(now: now)
             let ctx = snapshotContextProvider()
             let snap = sessionStore.snapshot(context: ctx)
+            if !expiredIds.isEmpty {
+                onSnapshotUpdated(snap, now)
+            }
             let orcaConn = sessionStore.connectionSnapshot(for: .orca)
             return .json(StageRouteValidator.buildStatePayload(snapshot: snap, orcaConnection: orcaConn))
+
+        case .interactions:
+            let records = interactionAuditBuffer.snapshot().map { $0.jsonObject() }
+            return .json(["ok": true, "count": records.count, "interactions": records])
 
         case .forbiddenConfig:
             return .error("config_write_forbidden", statusCode: 403, statusText: "Forbidden")
@@ -1170,6 +1213,18 @@ public final class StageRouteDispatcher {
         case .bubble:
             return handleBubble(body: request.body, now: now)
 
+        case .adaptersCapabilities:
+            return .json(adapterRegistry.capabilities().jsonObject())
+
+        case .adaptersRegister:
+            return handleAdaptersRegister(body: request.body, now: now, nowMs: nowMs)
+
+        case .adaptersRenew:
+            return handleAdaptersRenew(body: request.body, now: now, nowMs: nowMs)
+
+        case .adaptersRelease:
+            return handleAdaptersRelease(body: request.body, now: now, nowMs: nowMs)
+
         case .notFound:
             return .error("not_found", statusCode: 404, statusText: "Not Found")
         }
@@ -1203,7 +1258,125 @@ public final class StageRouteDispatcher {
         case .success(let payload):
             switch payload {
             case .agentStatus(let decoded):
+                if decoded.event.source == .paseo {
+                    var snapshotToNotify: Snapshot?
+                    var needsSnapshotNotify = false
+                    let response: StageRouteResponse = adapterRegistry.withSerializedLeaseOperation {
+                        // Enforce Paseo adapter lease and session ownership atomically with ingest & recording.
+                        let (leaseRes, expiredIds) = adapterRegistry.validateEventLease(
+                            connectionId: decoded.event.connectionId,
+                            source: .paseo,
+                            sessionId: decoded.event.sessionId,
+                            nowMs: nowMs
+                        )
+                        if !expiredIds.isEmpty {
+                            _ = sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, context: ctx, notify: false)
+                        }
+                        guard case .success(let lease) = leaseRes else {
+                            if !expiredIds.isEmpty {
+                                needsSnapshotNotify = true
+                            }
+                            if case .failure(let err) = leaseRes {
+                                return .error(err.code, statusCode: err.httpStatus, statusText: err.httpStatusText)
+                            }
+                            return .error("lease_expired", statusCode: 409, statusText: "Conflict")
+                        }
+
+                        // Conservative unverified overlap policy: defer to standalone CLI when hook is installed or status unknown.
+                        if case .deferToStandalone(let reason) = adapterRegistry.evaluatePaseoEventOverlap(
+                            provider: decoded.event.adapterProvider
+                        ) {
+                            if !expiredIds.isEmpty {
+                                needsSnapshotNotify = true
+                            }
+                            return .json([
+                                "ok": true,
+                                "accepted": false,
+                                "reason": reason,
+                                "handshake_verified": false
+                            ])
+                        }
+
+                        // Yield late Paseo events when standalone CLI already latched the turn.
+                        if adapterRegistry.shouldPaseoYieldToStandaloneLatch(
+                            connectionId: lease.connectionId,
+                            sessionId: decoded.event.sessionId,
+                            turnId: decoded.event.turnId,
+                            nowMs: nowMs
+                        ) {
+                            if !expiredIds.isEmpty {
+                                needsSnapshotNotify = true
+                            }
+                            return .json([
+                                "ok": true,
+                                "accepted": false,
+                                "reason": "standalone_turn_latched",
+                                "handshake_verified": false
+                            ])
+                        }
+
+                        let result = sessionStore.ingest(decoded, context: ctx)
+                        if result.isAccepted, let sid = decoded.event.sessionId {
+                            adapterRegistry.recordAdmittedSession(connectionId: lease.connectionId, sessionId: sid)
+                        }
+                        snapshotToNotify = result.snapshot
+                        if case .rejected(let reason) = result.outcome {
+                            return .json([
+                                "ok": false,
+                                "accepted": false,
+                                "error": Self.rejectCode(for: reason),
+                                "handshake_verified": false
+                            ], statusCode: Self.rejectHTTPStatus(for: reason), statusText: Self.rejectHTTPStatusText(for: reason))
+                        }
+                        return .json([
+                            "ok": true,
+                            "accepted": true,
+                            "handshake_verified": result.handshake == .verified || result.handshake == .refreshed,
+                            "harness": decoded.event.harness.rawValue,
+                            "state": decoded.event.state.rawValue
+                        ])
+                    }
+                    if let snap = snapshotToNotify {
+                        onSnapshotUpdated(snap, now)
+                    } else if needsSnapshotNotify {
+                        onSnapshotUpdated(sessionStore.snapshot(context: ctx), now)
+                    }
+                    // Drain any Paseo session expirations recorded during ingest strictly outside operationLock.
+                    sessionStore.drainPendingPaseoExpiryNotifications()
+                    return response
+                } else if decoded.event.source == .hook, decoded.event.providerSessionDigest != nil {
+                    // Certified claim arbitration BEFORE ingest/handshake.
+                    var needsExpiredSnapshotNotify = false
+                    let claimDecision: StandaloneClaimDecision = adapterRegistry.withSerializedLeaseOperation {
+                        let (decision, expiredIds) = adapterRegistry.evaluateStandaloneClaimArbitration(
+                            harness: decoded.event.harness,
+                            providerSessionDigest: decoded.event.providerSessionDigest,
+                            turnId: decoded.event.turnId,
+                            nowMs: nowMs
+                        )
+                        if !expiredIds.isEmpty {
+                            _ = sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, context: ctx, notify: false)
+                            if decision == .suppressForAdapterClaim {
+                                needsExpiredSnapshotNotify = true
+                            }
+                        }
+                        return decision
+                    }
+                    if claimDecision == .suppressForAdapterClaim {
+                        if needsExpiredSnapshotNotify {
+                            onSnapshotUpdated(sessionStore.snapshot(context: ctx), now)
+                        }
+                        return .json([
+                            "ok": true,
+                            "accepted": true,
+                            "suppressed": "adapter_claim",
+                            "handshake_verified": false
+                        ])
+                    }
+                }
+
                 let result = sessionStore.ingest(decoded, context: ctx)
+                sessionStore.drainPendingPaseoExpiryNotifications()
                 // Strictly only call HookInstaller.recordVerifiedHandshake when an authenticated real event returns `.verified`.
                 if result.isAccepted,
                    result.handshake == .verified,
@@ -1280,6 +1453,7 @@ public final class StageRouteDispatcher {
     }
 
     private func handleInteraction(body: Data, now: Double) -> StageRouteResponse {
+        let timestamp = InteractionAuditEntry.formatTimestamp(Date(timeIntervalSince1970: now))
         let json: [String: Any]
         switch StageRouteValidator.validateJSONObjectBody(body) {
         case .success(let obj):
@@ -1287,44 +1461,97 @@ public final class StageRouteDispatcher {
         case .failure(let err):
             return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
         }
+        let rawID = json["event_id"] ?? json["eventId"] ?? json["id"]
+        let eventId = rawID as? String
+        let source = (json["source"] as? String)?.lowercased() ?? "http"
+        let cleanSummary = InteractionSummarySanitizer.sanitize((json["summary"] as? String) ?? "")
+
+        func reject(_ reason: String) -> StageRouteResponse {
+            interactionAuditBuffer.record(.init(eventId: "", timestamp: timestamp, fromBot: "", toBot: "",
+                kind: "", summary: "", source: "", status: .dropped, reason: reason))
+            return .error(reason)
+        }
+        guard json["summon"] == nil else { return reject("unsupported_summon") }
+        guard rawID == nil || InteractionAuditEntry.validID(eventId ?? ""),
+              json["source"] == nil || json["source"] is String,
+              InteractionAuditEntry.validID(source, limit: 48), !source.contains(":") else {
+            return reject("invalid_identifier")
+        }
+        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"]) ?? 6.0
+        let rawTime = json["occurredAtMs"] ?? json["occurred_at_ms"]
+        let occurredAtMs = rawTime.flatMap(JSONTypeHelper.double) ?? (now * 1000).rounded(.down)
+        guard rawTime == nil || JSONTypeHelper.double(rawTime) != nil,
+              occurredAtMs > 0, occurredAtMs <= now * 1000 + 1000,
+              occurredAtMs.rounded() == occurredAtMs else { return reject("invalid_time") }
+        guard occurredAtMs + max(0.5, min(60, durationSec)) * 1000 > now * 1000 else {
+            return reject("expired")
+        }
+
         guard allowInteractionsProvider() else {
+            _ = reject("interactions_disabled")
             return .json(["ok": true, "skipped": "disabled", "handshake_verified": false])
         }
-        guard let fromBot = BotIdNormalizer.normalizeInteractionEndpoint((json["fromBot"] ?? json["from_bot"]) as? String),
-              let toBot = BotIdNormalizer.normalizeInteractionEndpoint((json["toBot"] ?? json["to_bot"]) as? String),
+        let from = (json["fromBot"] ?? json["from_bot"]) as? String
+        let to = (json["toBot"] ?? json["to_bot"]) as? String
+        guard InteractionAuditEntry.validID(from ?? ""), InteractionAuditEntry.validID(to ?? ""),
+              let fromBot = BotIdNormalizer.normalizeInteractionEndpoint(from),
+              let toBot = BotIdNormalizer.normalizeInteractionEndpoint(to),
               !BotIdNormalizer.areEquivalentInteractionEndpoints(fromBot, toBot) else {
-            return .error("invalid_interaction")
+            return reject("invalid_interaction")
         }
         let rawKind = json["kind"] as? String
         let kind: BotInteractionKind
-        if let rawKind, !rawKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let parsed = BotInteractionKind(fuzzy: rawKind) else {
-                return .error("invalid_interaction")
-            }
+        if json["kind"] != nil {
+            guard let rawKind, InteractionAuditEntry.validID(rawKind, limit: 32),
+                  let parsed = BotInteractionKind(fuzzy: rawKind) else { return reject("invalid_kind") }
             kind = parsed
         } else {
             kind = .handoff
         }
-        let summary = (json["summary"] as? String) ?? ""
+        let effectiveId = eventId ?? UUID().uuidString
+        let scopedID = source + ":" + effectiveId
+        func audit(_ status: InteractionAuditStatus, reason: String = "") {
+            interactionAuditBuffer.record(.init(eventId: effectiveId, timestamp: timestamp, occurredAtMs: Int64(occurredAtMs),
+                fromBot: fromBot, toBot: toBot, kind: kind.rawValue, summary: cleanSummary,
+                source: source, status: status, reason: reason))
+        }
+        if isDuplicateHTTPInteractionId(scopedID) {
+            audit(.deduped, reason: "duplicate_event_id")
+            return .json(["ok": true, "deduped": true, "kind": kind.rawValue, "handshake_verified": false])
+        }
         let rawReplySummary = (json["reply_summary"] ?? json["replySummary"]) as? String
-        let replySummary = BubbleLineSanitizer.sanitize(rawReplySummary, maxLength: StageInteraction.maxReplySummaryLength) ?? ""
-        let durationSec = JSONTypeHelper.double(json["durationSec"] ?? json["duration_sec"]) ?? 6.0
+        let replySummary = InteractionSummarySanitizer.sanitize(rawReplySummary, maxLength: StageInteraction.maxReplySummaryLength)
         let ctx = snapshotContextProvider()
         let snap = sessionStore.applyHandoff(
+            id: scopedID,
             fromBot: fromBot,
             toBot: toBot,
             kind: kind,
-            summary: summary,
+            summary: cleanSummary,
             replySummary: replySummary,
             durationSec: durationSec,
+            source: source,
+            occurredAtMs: Int64(occurredAtMs),
             context: ctx
         )
+        audit(.accepted)
         onSnapshotUpdated(snap, now)
         return .json([
             "ok": true,
             "kind": kind.rawValue,
             "handshake_verified": false
         ])
+    }
+
+    private func isDuplicateHTTPInteractionId(_ eventId: String) -> Bool {
+        interactionDedupeLock.lock()
+        defer { interactionDedupeLock.unlock() }
+        guard seenHTTPInteractionIds.insert(eventId).inserted else { return true }
+        seenHTTPInteractionOrder.append(eventId)
+        if seenHTTPInteractionOrder.count > Self.maxSeenHTTPInteractionIds {
+            seenHTTPInteractionIds.remove(seenHTTPInteractionOrder.removeFirst())
+        }
+        return false
     }
 
     private func handleBubble(body: Data, now: Double) -> StageRouteResponse {
@@ -1362,6 +1589,263 @@ public final class StageRouteDispatcher {
             "playing": playing,
             "handshake_verified": false
         ])
+    }
+
+    // MARK: - Authenticated Adapter Lease Routes
+
+    /// Expires stale adapter leases and removes their owned sessions outside `AdapterRegistry`'s leaf lock.
+    @discardableResult
+    public func sweepExpiredAdapterLeases(now: Double? = nil) -> [String] {
+        let effectiveNow = now ?? nowProvider()
+        let nowMs = Int64((effectiveNow * 1000.0).rounded())
+        return adapterRegistry.sweepExpiredLeases(nowMs: nowMs) { expiredIds in
+            let ctx = snapshotContextProvider()
+            _ = sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, context: ctx, notify: false)
+        }
+    }
+
+    private func handleAdaptersRegister(body: Data, now: Double, nowMs: Int64) -> StageRouteResponse {
+        let obj: [String: Any]
+        switch StageRouteValidator.validateJSONObjectBody(body) {
+        case .success(let parsed):
+            obj = parsed
+        case .failure(let err):
+            return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+        }
+        guard let v = JSONTypeHelper.int(obj["v"]), v == 1 else {
+            return .error("unsupported_adapter_version", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let rawSource = obj["source"] as? String,
+              let source = EventSource(rawValue: rawSource) else {
+            return .error("invalid_field_source", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let instanceId = obj["instance_id"] as? String else {
+            return .error("invalid_field_instance_id", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let writerNonce = obj["writer_nonce"] as? String else {
+            return .error("invalid_field_writer_nonce", statusCode: 400, statusText: "Bad Request")
+        }
+        let capabilities: [String]
+        if let rawCaps = obj["capabilities"] {
+            guard let arr = rawCaps as? [String] else {
+                return .error("invalid_field_capabilities", statusCode: 400, statusText: "Bad Request")
+            }
+            capabilities = arr
+        } else {
+            capabilities = []
+        }
+
+        let ctx = snapshotContextProvider()
+        var needsSnapshotNotify = false
+        let response: StageRouteResponse = adapterRegistry.withSerializedLeaseOperation {
+            let (result, expiredIds) = adapterRegistry.register(
+                source: source,
+                instanceId: instanceId,
+                writerNonce: writerNonce,
+                capabilities: capabilities,
+                nowMs: nowMs
+            )
+            if !expiredIds.isEmpty {
+                _ = sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, context: ctx, notify: false)
+            }
+            switch result {
+            case .failure(let err):
+                if !expiredIds.isEmpty {
+                    needsSnapshotNotify = true
+                }
+                return .error(err.code, statusCode: err.httpStatus, statusText: err.httpStatusText)
+            case .success(let registered):
+                needsSnapshotNotify = true
+                return .json(registered.jsonObject())
+            }
+        }
+        if needsSnapshotNotify {
+            onSnapshotUpdated(sessionStore.snapshot(context: ctx), now)
+        }
+        return response
+    }
+
+    private func handleAdaptersRenew(body: Data, now: Double, nowMs: Int64) -> StageRouteResponse {
+        let obj: [String: Any]
+        switch StageRouteValidator.validateJSONObjectBody(body) {
+        case .success(let parsed):
+            obj = parsed
+        case .failure(let err):
+            return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+        }
+        guard let v = JSONTypeHelper.int(obj["v"]), v == 1 else {
+            return .error("unsupported_adapter_version", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let rawSource = obj["source"] as? String,
+              let source = EventSource(rawValue: rawSource) else {
+            return .error("invalid_field_source", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let instanceId = obj["instance_id"] as? String else {
+            return .error("invalid_field_instance_id", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let connectionId = obj["connection_id"] as? String else {
+            return .error("missing_connection_id", statusCode: 409, statusText: "Conflict")
+        }
+        guard let writerNonce = obj["writer_nonce"] as? String else {
+            return .error("invalid_field_writer_nonce", statusCode: 400, statusText: "Bad Request")
+        }
+        let activeSessionIds: [String]
+        if let rawIds = obj["active_session_ids"] {
+            guard let arr = rawIds as? [String], arr.count <= 512 else {
+                return .error("invalid_field_active_session_ids", statusCode: 400, statusText: "Bad Request")
+            }
+            activeSessionIds = arr
+        } else {
+            activeSessionIds = []
+        }
+
+        var claims: [AdapterClaim] = []
+        if let rawClaims = obj["claims"] {
+            guard let arr = rawClaims as? [[String: Any]], arr.count <= 512 else {
+                return .error("invalid_field_claims", statusCode: 400, statusText: "Bad Request")
+            }
+            for item in arr {
+                guard let sessionId = item["session_id"] as? String,
+                      !sessionId.isEmpty, sessionId.count <= StageProtocol.maxIdentifierLength,
+                      let agentIdDigest = item["agent_id_digest"] as? String,
+                      AdapterTupleDigest.isLowercaseHex64(agentIdDigest),
+                      let provider = item["provider"] as? String,
+                      AdapterTupleDigest.isValidAdapterProvider(provider),
+                      let providerDigest = item["provider_session_digest"] as? String,
+                      AdapterTupleDigest.isLowercaseHex64(providerDigest),
+                      let certified = JSONTypeHelper.bool(item["certified"]) else {
+                    return .error("invalid_field_claims", statusCode: 400, statusText: "Bad Request")
+                }
+                claims.append(AdapterClaim(
+                    sessionId: sessionId,
+                    agentIdDigest: agentIdDigest,
+                    provider: provider,
+                    providerSessionDigest: providerDigest,
+                    certified: certified
+                ))
+            }
+        }
+
+        let ctx = snapshotContextProvider()
+        var needsSnapshotNotify = false
+        let response: StageRouteResponse = adapterRegistry.withSerializedLeaseOperation {
+            let (result, expiredIds) = adapterRegistry.renew(
+                source: source,
+                instanceId: instanceId,
+                connectionId: connectionId,
+                writerNonce: writerNonce,
+                activeSessionIds: activeSessionIds,
+                claims: claims,
+                nowMs: nowMs
+            )
+            if !expiredIds.isEmpty {
+                _ = sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, context: ctx, notify: false)
+            }
+            switch result {
+            case .failure(let err):
+                if !expiredIds.isEmpty {
+                    needsSnapshotNotify = true
+                }
+                return .error(err.code, statusCode: err.httpStatus, statusText: err.httpStatusText)
+            case .success(let renewed):
+                var reconciledDropped = 0
+                if !renewed.droppedSessionIds.isEmpty {
+                    // Only reclaim abandoned non-terminal sessions during renew; leave fresh
+                    // `done`/`failed` terminal records to expire naturally via their store TTL (6s/12s),
+                    // keeping their lease ownership intact until TTL expiry or explicit release.
+                    let outcome = sessionStore.removeSessionsDetailed(
+                        harness: .paseo,
+                        sessionIds: renewed.droppedSessionIds,
+                        context: ctx,
+                        notify: false,
+                        preserveTerminal: true
+                    )
+                    reconciledDropped = outcome.removedIds.count
+                    let preservedSet = Set(outcome.preservedTerminalIds)
+                    let ownershipToClear = renewed.droppedSessionIds.filter { !preservedSet.contains($0) }
+                    adapterRegistry.finalizeRenewDroppedSessions(
+                        connectionId: renewed.connectionId,
+                        removedIds: ownershipToClear
+                    )
+                    if outcome.removedCount > 0 {
+                        needsSnapshotNotify = true
+                    }
+                }
+                if !expiredIds.isEmpty {
+                    needsSnapshotNotify = true
+                }
+                var payload = renewed.jsonObject()
+                payload["reconciled_dropped"] = reconciledDropped
+                return .json(payload)
+            }
+        }
+        if needsSnapshotNotify {
+            onSnapshotUpdated(sessionStore.snapshot(context: ctx), now)
+        }
+        return response
+    }
+
+    private func handleAdaptersRelease(body: Data, now: Double, nowMs: Int64) -> StageRouteResponse {
+        let obj: [String: Any]
+        switch StageRouteValidator.validateJSONObjectBody(body) {
+        case .success(let parsed):
+            obj = parsed
+        case .failure(let err):
+            return .error(err.code, statusCode: err.statusCode, statusText: err.statusText)
+        }
+        guard let v = JSONTypeHelper.int(obj["v"]), v == 1 else {
+            return .error("unsupported_adapter_version", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let rawSource = obj["source"] as? String,
+              let source = EventSource(rawValue: rawSource) else {
+            return .error("invalid_field_source", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let instanceId = obj["instance_id"] as? String else {
+            return .error("invalid_field_instance_id", statusCode: 400, statusText: "Bad Request")
+        }
+        guard let connectionId = obj["connection_id"] as? String else {
+            return .error("missing_connection_id", statusCode: 409, statusText: "Conflict")
+        }
+        guard let writerNonce = obj["writer_nonce"] as? String else {
+            return .error("invalid_field_writer_nonce", statusCode: 400, statusText: "Bad Request")
+        }
+
+        let ctx = snapshotContextProvider()
+        var needsSnapshotNotify = false
+        let response: StageRouteResponse = adapterRegistry.withSerializedLeaseOperation {
+            let (result, expiredIds) = adapterRegistry.release(
+                source: source,
+                instanceId: instanceId,
+                connectionId: connectionId,
+                writerNonce: writerNonce,
+                nowMs: nowMs
+            )
+            if !expiredIds.isEmpty {
+                _ = sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, context: ctx, notify: false)
+            }
+            switch result {
+            case .failure(let err):
+                if !expiredIds.isEmpty {
+                    needsSnapshotNotify = true
+                }
+                return .error(err.code, statusCode: err.httpStatus, statusText: err.httpStatusText)
+            case .success(let released):
+                if !released.clearedSessionIds.isEmpty {
+                    _ = sessionStore.removeSessions(
+                        harness: .paseo,
+                        sessionIds: released.clearedSessionIds,
+                        context: ctx,
+                        notify: false
+                    )
+                }
+                needsSnapshotNotify = true
+                return .json(released.jsonObject())
+            }
+        }
+        if needsSnapshotNotify {
+            onSnapshotUpdated(sessionStore.snapshot(context: ctx), now)
+        }
+        return response
     }
 
     private static func rejectCode(for reason: SessionRejectReason) -> String {

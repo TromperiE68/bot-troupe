@@ -405,6 +405,7 @@ public struct SweepReport: Equatable, Sendable {
     public let detectedSleepGap: Bool
     public let expiredSessions: Int
     public let expiredFoldedChildren: Int
+    public let expiredPaseoSessionIds: [String]
     public let promotedBufferedChildren: Int
     public let prunedDedupEntries: Int
     public let prunedFingerprints: Int
@@ -629,11 +630,16 @@ public final class SessionStore: @unchecked Sendable {
     public let limits: SessionStoreLimits
 
     private let queue = DispatchQueue(label: "orca-pet-stage.session-store")
+    private let sweepTimerQueue = DispatchQueue(label: "orca-pet-stage.session-store.sweep-timer")
     private let callbackQueue: DispatchQueue
     private let onSnapshotChange: (@Sendable (Snapshot) -> Void)?
+    private let leaseSweeperLock = NSLock()
+    private var leaseExpirySweeper: (@Sendable () -> Bool)?
+    private var paseoSessionExpiryHandler: (@Sendable ([String]) -> Void)?
 
     // Mutable state guarded strictly by `queue`.
     private var activeSessions: [SessionKey: SessionRecord] = [:]
+    private var pendingExpiredPaseoSessionIds = Set<String>()
     private var foldedChildren: [SessionKey: FoldedChildRecord] = [:]
     private var pendingParentBuffer: [SessionKey: PendingParentRecord] = [:]
 
@@ -655,6 +661,9 @@ public final class SessionStore: @unchecked Sendable {
     private var speechOverlays: [PetTarget: SpeechOverlayRecord] = [:]
 
     private var orcaSplitNamedBots: Bool
+    private var legacyRequiresHandshake = false
+    private var lastOrcaObservationMs: Int64?
+    private var acceptsLegacyOrcaUpdates: Bool { !orcaExplicitlyDisconnected && !legacyRequiresHandshake }
     private var focusedOrcaBot: String?
     private var engagedOrcaBots: [String: Int64] = [:]
 
@@ -681,6 +690,64 @@ public final class SessionStore: @unchecked Sendable {
         sweepTimer = nil
     }
 
+    /// Registers an optional lease-expiry sweeper invoked strictly OUTSIDE `queue`
+    /// before periodic sweeps, manual `sweep()`, `wake()`, and `snapshot()` reads.
+    /// Returns `true` if any expired-lease sessions were removed.
+    public func setLeaseExpirySweeper(_ sweeper: (@Sendable () -> Bool)?) {
+        leaseSweeperLock.lock()
+        leaseExpirySweeper = sweeper
+        leaseSweeperLock.unlock()
+    }
+
+    private func runLeaseExpirySweeper() -> Bool {
+        leaseSweeperLock.lock()
+        let sweeper = leaseExpirySweeper
+        leaseSweeperLock.unlock()
+        return sweeper?() ?? false
+    }
+
+    /// Registers a callback invoked strictly OUTSIDE `queue` after `sweep()`/`wake()`
+    /// naturally expires any Paseo sessions, keeping `AdapterRegistry` ownership in sync.
+    public func setPaseoSessionExpiryHandler(_ handler: (@Sendable ([String]) -> Void)?) {
+        leaseSweeperLock.lock()
+        paseoSessionExpiryHandler = handler
+        leaseSweeperLock.unlock()
+    }
+
+    private func notifyExpiredPaseoSessionsOutsideLock(_ sessionIds: [String]) {
+        guard !sessionIds.isEmpty else { return }
+        leaseSweeperLock.lock()
+        let handler = paseoSessionExpiryHandler
+        leaseSweeperLock.unlock()
+        handler?(sessionIds)
+    }
+
+    /// Drains any Paseo session IDs expired by prior `sweepLocked` calls and notifies
+    /// the registered handler strictly OUTSIDE `queue` (callers must also release any
+    /// outer `AdapterRegistry.operationLock` before calling this).
+    public func drainPendingPaseoExpiryNotifications() {
+        let expiredIds: [String] = queue.sync {
+            guard !pendingExpiredPaseoSessionIds.isEmpty else { return [] }
+            let sorted = pendingExpiredPaseoSessionIds.sorted()
+            pendingExpiredPaseoSessionIds.removeAll()
+            return sorted
+        }
+        notifyExpiredPaseoSessionsOutsideLock(expiredIds)
+    }
+
+    /// Returns the subset of `candidates` that still have an active Paseo record
+    /// in a single `queue.sync` pass (avoids per-ID lock round-trips).
+    public func activePaseoSessionIDs(in candidates: Set<String>) -> Set<String> {
+        guard !candidates.isEmpty else { return [] }
+        return queue.sync {
+            var live = Set<String>()
+            for key in activeSessions.keys where key.harness == .paseo && candidates.contains(key.sessionId) {
+                live.insert(key.sessionId)
+            }
+            return live
+        }
+    }
+
     // MARK: - Periodic 1 Hz Sweep Timer
 
     public func startPeriodicSweep(
@@ -690,20 +757,29 @@ public final class SessionStore: @unchecked Sendable {
         let clampedInterval = max(0.1, intervalSec.isFinite ? intervalSec : 1.0)
         queue.sync {
             sweepTimer?.cancel()
-            let timer = DispatchSource.makeTimerSource(queue: queue)
+            let timer = DispatchSource.makeTimerSource(queue: sweepTimerQueue)
             timer.schedule(deadline: .now() + clampedInterval, repeating: clampedInterval)
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
-                let ctx = contextProvider?() ?? .default
-                let reading = self.clock.now()
-                let report = self.sweepLocked(reading: reading, context: ctx, forceWake: false)
-                if report.expiredSessions > 0
-                    || report.expiredFoldedChildren > 0
-                    || report.promotedBufferedChildren > 0
-                    || report.expiredInteractions > 0
-                    || report.expiredSpeechOverlays > 0 {
-                    self.notifyChangeOutsideLock(report.snapshot)
+                let expiredLeases = self.runLeaseExpirySweeper()
+                var snapshotToNotify: Snapshot?
+                self.queue.sync {
+                    let ctx = contextProvider?() ?? .default
+                    let reading = self.clock.now()
+                    let report = self.sweepLocked(reading: reading, context: ctx, forceWake: false)
+                    if expiredLeases
+                        || report.expiredSessions > 0
+                        || report.expiredFoldedChildren > 0
+                        || report.promotedBufferedChildren > 0
+                        || report.expiredInteractions > 0
+                        || report.expiredSpeechOverlays > 0 {
+                        snapshotToNotify = report.snapshot
+                    }
                 }
+                if let snapshotToNotify {
+                    self.notifyChangeOutsideLock(snapshotToNotify)
+                }
+                self.drainPendingPaseoExpiryNotifications()
             }
             sweepTimer = timer
             timer.resume()
@@ -1220,7 +1296,7 @@ public final class SessionStore: @unchecked Sendable {
     ) -> Snapshot {
         let snap = queue.sync { () -> Snapshot in
             _ = sweepLocked(reading: reading, context: context, forceWake: false)
-            guard sync.source == .orca, sync.provenance.isAuthenticated, !sync.isSimulated else {
+            guard acceptsLegacyOrcaUpdates, sync.source == .orca, sync.provenance.isAuthenticated, !sync.isSimulated else {
                 return buildSnapshotLocked(reading: reading, context: context)
             }
 
@@ -1229,6 +1305,10 @@ public final class SessionStore: @unchecked Sendable {
             guard syncAgeMs >= -limits.maxFutureSkewMs && syncAgeMs <= limits.maxEventAgeMs else {
                 return buildSnapshotLocked(reading: reading, context: context)
             }
+            guard baseWallMs >= (lastOrcaObservationMs ?? .min) else {
+                return buildSnapshotLocked(reading: reading, context: context)
+            }
+            lastOrcaObservationMs = baseWallMs
             let syncObservationCont = SessionMath.saturatingSub(reading.continuousMs, max(0, syncAgeMs))
 
             if sync.focusedBotProvided {
@@ -1362,6 +1442,9 @@ public final class SessionStore: @unchecked Sendable {
                     isLegacyIsolated: false
                 )
             }
+
+            // Unmarked legacy, partial and decoder-truncated snapshots supply positive evidence only.
+            guard sync.isComplete else { return buildSnapshotLocked(reading: reading, context: context) }
 
             // 1) Prune stale sync-originated non-asking, non-generation-bound Orca sessions missing from sync.entries
             //    per session key (so same-Bot multi-session does not leak finished sibling sessions).
@@ -1662,12 +1745,15 @@ public final class SessionStore: @unchecked Sendable {
     ) -> Snapshot {
         let snap = queue.sync { () -> Snapshot in
             _ = sweepLocked(reading: reading, context: context, forceWake: false)
-            if payload.source == .orca,
+            let observation = payload.occurredAtMs ?? reading.wallMs
+            if acceptsLegacyOrcaUpdates, payload.source == .orca,
+               observation >= (lastOrcaObservationMs ?? .min), observation <= SessionMath.saturatingAdd(reading.wallMs, limits.maxFutureSkewMs),
                payload.provenance.isAuthenticated,
                !payload.provenance.isSimulated,
                !payload.provenance.isReplay,
                let bot = payload.bot,
                let normBot = BotIdNormalizer.canonicalOrcaBotSlug(from: bot) {
+                lastOrcaObservationMs = observation
                 focusedOrcaBot = normBot
                 engagedOrcaBots[normBot] = max(engagedOrcaBots[normBot] ?? 0, payload.occurredAtMs ?? reading.wallMs)
             }
@@ -1696,10 +1782,12 @@ public final class SessionStore: @unchecked Sendable {
         summary: String = "",
         replySummary: String = "",
         durationSec: Double = 6.0,
+        source: String = "snapshot",
+        occurredAtMs: Int64? = nil,
         context: SnapshotContext = .default
     ) -> Snapshot {
         let reading = clock.now()
-        let startedAtMs = reading.wallMs
+        let startedAtMs = min(occurredAtMs ?? reading.wallMs, reading.wallMs)
         let clampedDurationMs = Int64((max(0.5, min(60.0, durationSec)) * 1000.0).rounded())
         let summaryModel = InteractionSummary(
             id: id,
@@ -1708,6 +1796,7 @@ public final class SessionStore: @unchecked Sendable {
             kind: kind,
             summary: summary,
             replySummary: replySummary,
+            source: source,
             startedAtMs: startedAtMs,
             expiresAtMs: SessionMath.saturatingAdd(startedAtMs, clampedDurationMs)
         )
@@ -1848,6 +1937,7 @@ public final class SessionStore: @unchecked Sendable {
                 purgeRetiredGenerationStateLocked(harness: harness, newGeneration: newGeneration, reading: reading)
             }
             if harness == .orca {
+                lastOrcaObservationMs = nil
                 orcaExplicitlyDisconnected = false
             }
             connections[harness] = ConnectionRecord(
@@ -1916,6 +2006,87 @@ public final class SessionStore: @unchecked Sendable {
         return snap
     }
 
+    /// Removes only the specified session IDs for `harness` (used by adapter lease reconciliation, expiry, and revocation)
+    /// without touching other instances' sessions, other harnesses, or adding blocking tombstones.
+    @discardableResult
+    public func removeSessions(
+        harness: HarnessID,
+        sessionIds: [String],
+        context: SnapshotContext = .default,
+        notify: Bool = true,
+        preserveTerminal: Bool = false
+    ) -> Int {
+        removeSessionsDetailed(
+            harness: harness,
+            sessionIds: sessionIds,
+            context: context,
+            notify: notify,
+            preserveTerminal: preserveTerminal
+        ).removedCount
+    }
+
+    /// Removes matching sessions and reports both actually removed IDs and any terminal IDs
+    /// preserved for their store TTL so callers can keep lease ownership strictly in sync.
+    @discardableResult
+    public func removeSessionsDetailed(
+        harness: HarnessID,
+        sessionIds: [String],
+        context: SnapshotContext = .default,
+        notify: Bool = true,
+        preserveTerminal: Bool = false
+    ) -> (removedCount: Int, removedIds: [String], preservedTerminalIds: [String]) {
+        let targets = Set(sessionIds)
+        guard !targets.isEmpty else { return (0, [], []) }
+        let reading = clock.now()
+        var removedCount = 0
+        var removedIdSet = Set<String>()
+        var preservedIdSet = Set<String>()
+        let snap = queue.sync { () -> Snapshot in
+            var activeKeysToRemove: [SessionKey] = []
+            for (key, record) in activeSessions where key.harness == harness && targets.contains(key.sessionId) {
+                if preserveTerminal && (record.state == .done || record.state == .failed) {
+                    preservedIdSet.insert(key.sessionId)
+                    continue
+                }
+                activeKeysToRemove.append(key)
+            }
+            for key in activeKeysToRemove {
+                if activeSessions.removeValue(forKey: key) != nil {
+                    removedCount += 1
+                    removedIdSet.insert(key.sessionId)
+                    _ = removeFoldedChildrenLocked(of: key)
+                }
+            }
+            var foldedKeysToRemove: [SessionKey] = []
+            for (key, folded) in foldedChildren where key.harness == harness && targets.contains(key.sessionId) {
+                if preserveTerminal && (folded.record.state == .done || folded.record.state == .failed) {
+                    preservedIdSet.insert(key.sessionId)
+                    continue
+                }
+                foldedKeysToRemove.append(key)
+            }
+            for key in foldedKeysToRemove {
+                if foldedChildren.removeValue(forKey: key) != nil {
+                    removedCount += 1
+                    removedIdSet.insert(key.sessionId)
+                }
+            }
+            let bufferedKeys = pendingParentBuffer.keys.filter { $0.harness == harness && targets.contains($0.sessionId) }
+            for key in bufferedKeys {
+                if pendingParentBuffer.removeValue(forKey: key) != nil {
+                    removedCount += 1
+                    removedIdSet.insert(key.sessionId)
+                }
+            }
+            return buildSnapshotLocked(reading: reading, context: context)
+        }
+        if notify && removedCount > 0 {
+            notifyChangeOutsideLock(snap)
+        }
+        let preserved = preservedIdSet.subtracting(removedIdSet).sorted()
+        return (removedCount, removedIdSet.sorted(), preserved)
+    }
+
     /// Updates projection mode ONLY; underlying Orca named-bot sessions remain isolated and untouched.
     @discardableResult
     public func setOrcaSplitNamedBots(
@@ -1970,11 +2141,14 @@ public final class SessionStore: @unchecked Sendable {
         at reading: SessionClockReading? = nil,
         context: SnapshotContext = .default
     ) -> SweepReport {
+        let expiredLeases = runLeaseExpirySweeper()
         let effectiveReading = reading ?? clock.now()
         let report = queue.sync {
             sweepLocked(reading: effectiveReading, context: context, forceWake: false)
         }
-        if report.expiredSessions > 0
+        drainPendingPaseoExpiryNotifications()
+        if expiredLeases
+            || report.expiredSessions > 0
             || report.expiredFoldedChildren > 0
             || report.promotedBufferedChildren > 0
             || report.expiredInteractions > 0
@@ -1990,10 +2164,12 @@ public final class SessionStore: @unchecked Sendable {
         at reading: SessionClockReading? = nil,
         context: SnapshotContext = .default
     ) -> SweepReport {
+        _ = runLeaseExpirySweeper()
         let effectiveReading = reading ?? clock.now()
         let report = queue.sync {
             sweepLocked(reading: effectiveReading, context: context, forceWake: true)
         }
+        drainPendingPaseoExpiryNotifications()
         notifyChangeOutsideLock(report.snapshot)
         return report
     }
@@ -2001,6 +2177,7 @@ public final class SessionStore: @unchecked Sendable {
     // MARK: - Read-Only Queries & Projections
 
     public func snapshot(context: SnapshotContext = .default) -> Snapshot {
+        _ = runLeaseExpirySweeper()
         let reading = clock.now()
         return queue.sync {
             buildSnapshotLocked(reading: reading, context: context)
@@ -2330,6 +2507,12 @@ public final class SessionStore: @unchecked Sendable {
                 }
             }
         }
+        let expiredPaseoSessionIds = expiredParentKeys
+            .filter { $0.harness == .paseo }
+            .map { $0.sessionId }
+        if !expiredPaseoSessionIds.isEmpty {
+            pendingExpiredPaseoSessionIds.formUnion(expiredPaseoSessionIds)
+        }
         for key in expiredParentKeys {
             activeSessions.removeValue(forKey: key)
             expiredSessions += 1
@@ -2445,6 +2628,7 @@ public final class SessionStore: @unchecked Sendable {
             detectedSleepGap: detectedSleepGap,
             expiredSessions: expiredSessions,
             expiredFoldedChildren: expiredFolded,
+            expiredPaseoSessionIds: expiredPaseoSessionIds,
             promotedBufferedChildren: promotedCount,
             prunedDedupEntries: prunedDedup,
             prunedFingerprints: prunedFingerprints,
@@ -3267,6 +3451,7 @@ public final class SessionStore: @unchecked Sendable {
         }
 
         let wasPending = (conn.state == .pendingHandshake)
+        if harness == .orca { legacyRequiresHandshake = false }
         conn.state = .connected
         if wasPending || conn.lastHandshakeAtMs == nil {
             conn.lastHandshakeAtMs = decoded.event.occurredAtMs
@@ -3297,6 +3482,7 @@ public final class SessionStore: @unchecked Sendable {
         disconnectedAtWallMs[harness] = max(disconnectedAtWallMs[harness] ?? Int64.min, reading.wallMs)
         if harness == .orca {
             if reason == .userDisconnected || reason == .hookUninstalled {
+                legacyRequiresHandshake = true
                 orcaExplicitlyDisconnected = true
             }
             // Always purge derived Orca structured-worker sessions on disconnect/uninstall without harming other harnesses.
@@ -3771,6 +3957,12 @@ public final class SessionStore: @unchecked Sendable {
         context: SnapshotContext
     ) -> Snapshot {
         var harnessesToInclude: [HarnessID] = HarnessID.firstClassHarnesses
+        let hasPaseoState = activeSessions.keys.contains { $0.harness == .paseo }
+            || context.detectedHarnesses.contains(.paseo)
+            || context.selectedPetPackIds[.paseo] != nil
+        if hasPaseoState {
+            harnessesToInclude.append(.paseo)
+        }
         let hasExternalState = activeSessions.keys.contains { $0.harness == .external }
             || context.detectedHarnesses.contains(.external)
             || context.selectedPetPackIds[.external] != nil

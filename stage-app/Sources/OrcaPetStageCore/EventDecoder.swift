@@ -228,10 +228,10 @@ public enum BubbleLineSanitizer {
     public static let agentSayMaxLength: Int = 48
 
     private static let secretAssignmentRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|authorization)\s*[:=]\s*\S+"#
+        pattern: #"(?i)\b(?:api[ _-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|authorization)\s*[:=]\s*\S+"#
     )
     private static let bearerRegex = try! NSRegularExpression(
-        pattern: #"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"#
+        pattern: #"(?i)\bbearer\s+(?!(?:authentication|auth|token|tokens|scheme)\b(?![-._~+/=]))[A-Za-z0-9._~+/=-]+"#
     )
     private static let tokenLiteralRegex = try! NSRegularExpression(
         pattern: #"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{8,}|AIza[0-9A-Za-z_-]{12,})\b"#
@@ -295,9 +295,10 @@ public enum BubbleLineSanitizer {
         cleaned = replacing(markdownEmphasisRegex, in: cleaned, with: "")
 
         // 4. Redact secrets, tokens, bearer strings, file URLs, and absolute/home paths.
-        cleaned = replacing(bearerRegex, in: cleaned, with: " ")
-        cleaned = replacing(secretAssignmentRegex, in: cleaned, with: " ")
-        cleaned = replacing(tokenLiteralRegex, in: cleaned, with: " ")
+        let range = NSRange(cleaned.startIndex..., in: cleaned)
+        guard ![bearerRegex, secretAssignmentRegex, tokenLiteralRegex].contains(where: {
+            $0.firstMatch(in: cleaned, range: range) != nil
+        }) else { return nil }
         cleaned = replacing(fileURLRegex, in: cleaned, with: " ")
         cleaned = replacing(absPathRegex, in: cleaned, with: " ")
 
@@ -439,6 +440,7 @@ public struct DecodedAgentStatus: Equatable, Sendable {
             && !isReplay
             && !isManualOrSynthetic
             && event.harness.isFirstClass
+            && !event.harness.isPaseo
             && event.source == (event.harness.isOrca ? .orca : .hook)
             && (provenance.authenticatedSource == nil || provenance.authenticatedSource == event.source)
     }
@@ -509,6 +511,7 @@ public struct LegacySyncPayload: Equatable, Sendable {
     public let focusedBot: String?
     public let focusedBotProvided: Bool
     public let engagedBots: [String: Int64]?
+    public let isComplete: Bool
     public let entries: [LegacySyncEntry]
     public let occurredAtMs: Int64?
     public let isSimulated: Bool
@@ -521,6 +524,7 @@ public struct LegacySyncPayload: Equatable, Sendable {
         focusedBotProvided: Bool = false,
         engagedBots: [String: Int64]? = nil,
         entries: [LegacySyncEntry] = [],
+        isComplete: Bool = true,
         occurredAtMs: Int64? = nil,
         isSimulated: Bool = false,
         droppedSensitiveFieldCount: Int = 0,
@@ -530,6 +534,7 @@ public struct LegacySyncPayload: Equatable, Sendable {
         self.focusedBot = focusedBot
         self.focusedBotProvided = focusedBotProvided
         self.engagedBots = engagedBots
+        self.isComplete = isComplete
         self.entries = entries
         self.occurredAtMs = occurredAtMs
         self.isSimulated = isSimulated
@@ -582,9 +587,12 @@ public enum EventDecodeError: Error, Equatable, Sendable, CustomStringConvertibl
     case missingRequiredField(String)
     case invalidFieldType(String)
     case invalidFieldValue(String)
+    case invalidSourceHarnessPair
     case unexpectedField(String)
     case forbiddenSensitiveField(String)
     case forbiddenConfigField(String)
+    case forbiddenPaseoField(String)
+    case invalidOutcomeStatePair
     case selfReferencingParent
     case validationFailed([ContractValidationError])
 
@@ -600,9 +608,12 @@ public enum EventDecodeError: Error, Equatable, Sendable, CustomStringConvertibl
         case .missingRequiredField(let field): return "missing_required_field(\(field))"
         case .invalidFieldType(let field): return "invalid_field_type(\(field))"
         case .invalidFieldValue(let field): return "invalid_field_value(\(field))"
+        case .invalidSourceHarnessPair: return "invalid_source_harness_pair"
         case .unexpectedField(let field): return "unexpected_field(\(field))"
         case .forbiddenSensitiveField(let field): return "forbidden_sensitive_field(\(field))"
         case .forbiddenConfigField(let field): return "forbidden_config_field(\(field))"
+        case .forbiddenPaseoField(let field): return "forbidden_paseo_field(\(field))"
+        case .invalidOutcomeStatePair: return "invalid_outcome_state_pair"
         case .selfReferencingParent: return "self_referencing_parent"
         case .validationFailed(let errs): return "validation_failed(\(errs.count))"
         }
@@ -645,6 +656,8 @@ public enum EventDecoder {
         "big_task",
         "summary",
         "bubble_source",
+        "provider_session_digest",
+        "adapter_provider",
         // Optional monotonic downgrade flags (can only mark an event synthetic/untrusted for handshake).
         "simulated",
         "is_simulated",
@@ -652,6 +665,16 @@ public enum EventDecoder {
         "is_replay",
         "demo",
         "is_demo"
+    ]
+
+    private static let paseoForbiddenKeys: Set<String> = [
+        "bot",
+        "display_name",
+        "parent_session_id",
+        "summary",
+        "cwd_basename",
+        "host_bundle",
+        "host_pid"
     ]
 
     private static let sensitiveKeysLower: Set<String> = {
@@ -883,6 +906,50 @@ public enum EventDecoder {
             return .failure(.invalidFieldValue("harness"))
         }
 
+        // Strict v2 pairing: source == .paseo <-> harness == .paseo, and non-paseo transports may not impersonate .paseo.
+        if (source == .paseo) != (harness == .paseo) {
+            return .failure(.invalidSourceHarnessPair)
+        }
+        if source == .paseo {
+            if let authSource = provenance.authenticatedSource, authSource != .paseo {
+                return .failure(.invalidSourceHarnessPair)
+            }
+            for key in obj.keys.sorted() where paseoForbiddenKeys.contains(key) {
+                return .failure(.forbiddenPaseoField(sanitizeErrorKey(key)))
+            }
+        }
+
+        // Optional: provider_session_digest (strict 64 lowercase hex chars)
+        let providerSessionDigest: String?
+        if let rawDigest = obj["provider_session_digest"], !(rawDigest is NSNull) {
+            guard let digestStr = strictString(rawDigest) else {
+                return .failure(.invalidFieldType("provider_session_digest"))
+            }
+            guard AdapterTupleDigest.isLowercaseHex64(digestStr) else {
+                return .failure(.invalidFieldValue("provider_session_digest"))
+            }
+            providerSessionDigest = digestStr
+        } else {
+            providerSessionDigest = nil
+        }
+
+        // Optional: adapter_provider (ASCII [a-z0-9_-]{1,48}, permitted only when source == .paseo)
+        let adapterProvider: String?
+        if let rawProvider = obj["adapter_provider"], !(rawProvider is NSNull) {
+            guard source == .paseo else {
+                return .failure(.invalidFieldValue("adapter_provider"))
+            }
+            guard let providerStr = strictString(rawProvider) else {
+                return .failure(.invalidFieldType("adapter_provider"))
+            }
+            guard AdapterTupleDigest.isValidAdapterProvider(providerStr) else {
+                return .failure(.invalidFieldValue("adapter_provider"))
+            }
+            adapterProvider = providerStr
+        } else {
+            adapterProvider = nil
+        }
+
         // Required: event_id
         guard let rawEventId = obj["event_id"] else {
             return .failure(.missingRequiredField("event_id"))
@@ -894,6 +961,9 @@ public enum EventDecoder {
         if trimmedEventId.isEmpty
             || trimmedEventId.count > StageProtocol.maxEventIdLength
             || BasenameSanitizer.containsUnsafeControl(trimmedEventId) {
+            return .failure(.invalidFieldValue("event_id"))
+        }
+        if source == .paseo, !AdapterTupleDigest.isValidPaseoEventId(trimmedEventId) {
             return .failure(.invalidFieldValue("event_id"))
         }
 
@@ -951,6 +1021,18 @@ public enum EventDecoder {
         switch parseOptionalStrictIdentifier(obj, key: "turn_id", maxLength: StageProtocol.maxIdentifierLength, disallowSlashesAndSpaces: false) {
         case .success(let value): turnId = value
         case .failure(let err): return .failure(err)
+        }
+
+        if source == .paseo {
+            guard let sessionId else {
+                return .failure(.missingRequiredField("session_id"))
+            }
+            guard AdapterTupleDigest.isValidPaseoSessionId(sessionId) else {
+                return .failure(.invalidFieldValue("session_id"))
+            }
+            if let turnId, !AdapterTupleDigest.isValidPaseoTurnId(turnId) {
+                return .failure(.invalidFieldValue("turn_id"))
+            }
         }
 
         let seq: UInt64?
@@ -1095,6 +1177,18 @@ public enum EventDecoder {
             outcome = nil
         }
 
+        if source == .paseo, let outcome {
+            if state == .done && outcome != .success {
+                return .failure(.invalidOutcomeStatePair)
+            }
+            if state == .failed && outcome != .failure {
+                return .failure(.invalidOutcomeStatePair)
+            }
+            if outcome == .cancellation && state != .idle {
+                return .failure(.invalidOutcomeStatePair)
+            }
+        }
+
         let toolCount: Int?
         if let rawCount = obj["tool_count"], !(rawCount is NSNull) {
             guard let countInt = strictInt64(rawCount) else {
@@ -1168,7 +1262,9 @@ public enum EventDecoder {
             toolCount: toolCount,
             bigTask: bigTask,
             summary: summary,
-            bubbleSource: bubbleSource
+            bubbleSource: bubbleSource,
+            providerSessionDigest: providerSessionDigest,
+            adapterProvider: adapterProvider
         )
 
         let validationErrors = event.validate(nowMs: nowMs)
@@ -1329,6 +1425,7 @@ public enum EventDecoder {
             focusedBotProvided: focusedBotProvided,
             engagedBots: engagedBots,
             entries: entries,
+            isComplete: (obj["complete"] as? Bool) == true && (obj["bots"] as? [Any])?.count == entries.count,
             occurredAtMs: occurredAtMs,
             isSimulated: provenance.isSimulated || isSim || payloadSim || provenance.isReplay || isReplay || payloadReplay,
             droppedSensitiveFieldCount: droppedCount,

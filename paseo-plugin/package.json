@@ -1,0 +1,18 @@
+{
+  "name": "bot-troupe-stage-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone open-source Paseo server plugin bridging agent lifecycle events to Bot Troupe Stage.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "exports": {
+    ".": "./index.server.ts"
+  },
+  "scripts": {
+    "test": "node --test test/adapter.test.ts",
+    "typecheck": "tsc --noEmit"
+  }
+}

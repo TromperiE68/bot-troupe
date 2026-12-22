@@ -1625,7 +1625,7 @@ struct SessionTests {
             state: .working,
             sessionId: "parent-sess",
             activity: .thinking,
-            bot: "alpha"
+            bot: "sakiko"
         ), provenance: .authenticatedOrcaPlugin)
         _ = store.ingest(event: makeV2Event(
             harness: .codex,
@@ -1682,5 +1682,80 @@ private final class SessionTestActivator: HostAppActivating, @unchecked Sendable
     func activate(pid: Int32, bundleId: String) -> Bool {
         calls.append((pid: pid, bundleId: bundleId))
         return true
+    }
+}
+
+extension SessionTests {
+    @Test func incompleteMembershipDoesNotPrune() throws {
+        let clock = ManualSessionClock()
+        let store = SessionStore(clock: clock)
+        _ = store.applySync(.init(entries: [.init(bot: "alpha", state: .working, sessionId: "live")]))
+        let key = SessionKey(harness: .orca, sessionId: "live", botNamespace: "alpha")
+        #expect(store.sessionSnapshot(for: key) != nil)
+        let incomplete: [[String: Any]] = [
+            ["bots": [], "complete": false], ["bots": []],
+            ["bots": [["bot": "broken"]], "complete": true]
+        ]
+        for payload in incomplete {
+            var raw = payload
+            raw["type"] = "sync"
+            raw["source"] = "orca"
+            _ = store.ingest(data: try jsonData(raw), provenance: .authenticatedOrcaPlugin)
+            #expect(store.sessionSnapshot(for: key) != nil)
+        }
+        let full: [String: Any] = ["type": "sync", "source": "orca", "bots": [], "complete": true]
+        _ = store.ingest(data: try jsonData(full), provenance: .authenticatedOrcaPlugin)
+        #expect(store.sessionSnapshot(for: key) == nil)
+    }
+
+    @Test func incompletePollsNeverAccumulateGenerationMisses() {
+        let clock = ManualSessionClock()
+        let store = SessionStore(clock: clock)
+        let start = clock.now().wallMs
+        _ = store.beginPendingHandshake(harness: .orca, connectionId: "gen", hookWrittenAtMs: start)
+        for state in [AgentEventState.working, .asking] {
+            let event = makeV2Event(source: .orca, harness: .orca, eventId: state.rawValue,
+                occurredAtMs: start, state: state, sessionId: state.rawValue, connectionId: "gen", bot: "alpha")
+            #expect(store.ingest(event: event, provenance: .authenticatedOrcaPlugin).isAccepted)
+        }
+        clock.advance(ms: 60_000)
+        for _ in 0..<4 {
+            clock.advance(ms: 10_000)
+            _ = store.applySync(.init(entries: [], isComplete: false))
+        }
+        for state in [AgentEventState.working, .asking] {
+            let key = SessionKey(harness: .orca, sessionId: state.rawValue, botNamespace: "alpha")
+            #expect(store.sessionSnapshot(for: key) != nil)
+        }
+    }
+}
+
+extension SessionTests {
+    @Test func legacyDisconnectAndObservationOrder() {
+        let clock = ManualSessionClock()
+        let store = SessionStore(clock: clock)
+        let start = clock.now().wallMs
+        let live = LegacySyncPayload(focusedBot: "alpha", entries: [.init(bot: "alpha", state: .working, sessionId: "live")], occurredAtMs: start)
+        let key = SessionKey(harness: .orca, sessionId: "live", botNamespace: "alpha")
+        _ = store.disconnect(harness: .orca)
+        _ = store.applySync(live)
+        _ = store.applyWorkspaceChanged(.init(bot: "beta"))
+        #expect(store.focusedBotForOrca() == nil)
+        #expect(store.sessionSnapshot(for: key) == nil)
+        _ = store.beginPendingHandshake(harness: .orca, connectionId: "new", hookWrittenAtMs: start)
+        _ = store.applySync(live)
+        #expect(store.sessionSnapshot(for: key) == nil)
+        let event = makeV2Event(source: .orca, harness: .orca, eventId: "verify", occurredAtMs: start,
+            state: .working, sessionId: "verify", connectionId: "new", bot: "beta")
+        #expect(store.ingest(event: event, provenance: .authenticatedOrcaPlugin).isAccepted)
+        _ = store.applyWorkspaceChanged(.init(bot: "beta"))
+        #expect(store.focusedBotForOrca() == "beta")
+        _ = store.applySync(live)
+        _ = store.applySync(.init(focusedBot: "old", occurredAtMs: start - 1000))
+        #expect(store.focusedBotForOrca() == "alpha")
+        #expect(store.sessionSnapshot(for: key) != nil)
+        clock.advance(ms: 1000)
+        _ = store.applySync(.init(occurredAtMs: start + 1000))
+        #expect(store.sessionSnapshot(for: key) == nil)
     }
 }

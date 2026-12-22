@@ -496,7 +496,7 @@ public final class HookInstaller: @unchecked Sendable {
         case .cursor: return ".cursor/hooks.json"
         case .geminiCLI: return ".gemini/settings.json"
         case .openCode: return ".config/opencode/plugins/\(marker).js"
-        case .orca, .external: return nil
+        case .orca, .paseo, .external: return nil
         }
     }
 
@@ -694,6 +694,33 @@ public final class HookInstaller: @unchecked Sendable {
         HarnessID.sevenTools.map { detectStatus(for: $0) }
     }
 
+    /// Read-only helper reporting whether our standalone CLI hook is installed for a canonical provider.
+    /// Never writes, creates, or modifies any user hook configuration file.
+    /// Returns `.unknown` when the provider cannot be mapped or its config cannot be safely inspected.
+    public func standaloneHookInstallState(forProvider provider: String) -> StandaloneHookInstallState {
+        let canon = AdapterTupleDigest.canonicalProvider(provider)
+        let harness: HarnessID
+        switch canon {
+        case "claude-code": harness = .claudeCode
+        case "codex": harness = .codex
+        case "opencode": harness = .openCode
+        case "cursor": harness = .cursor
+        case "gemini-cli": harness = .geminiCLI
+        case "deepseek-harness": harness = .deepseekHarness
+        case "antigravity": harness = .antigravity
+        default:
+            return .unknown
+        }
+        let status = detectStatus(for: harness)
+        if status.configInstalled || status.hookEntries > 0 || status.needsMigration {
+            return .installed
+        }
+        if status.hasConflict || status.errorMessage != nil {
+            return .unknown
+        }
+        return .notInstalled
+    }
+
     public func detectStatus(for harness: HarnessID) -> HookToolStatus {
         guard let relativePath = Self.relativeConfigPath(for: harness) else {
             return HookToolStatus(
@@ -881,7 +908,7 @@ public final class HookInstaller: @unchecked Sendable {
             return safeEntryExists(relativePath: ".dsh") || config.executableInPath("dsh")
         case .openCode:
             return safeEntryExists(relativePath: ".config/opencode") || config.executableInPath("opencode")
-        case .orca, .external:
+        case .orca, .paseo, .external:
             return false
         }
     }
@@ -2763,7 +2790,7 @@ public final class HookInstaller: @unchecked Sendable {
         case .geminiCLI: return "--gemini-hook"
         case .deepseekHarness: return "--dsh-hook"
         case .openCode: return "--opencode-hook"
-        case .orca, .external: return ""
+        case .orca, .paseo, .external: return ""
         }
     }
 
@@ -2776,7 +2803,7 @@ public final class HookInstaller: @unchecked Sendable {
         case .geminiCLI: return Self.geminiEvents
         case .deepseekHarness: return Self.dshEvents
         case .openCode: return Self.knownOpenCodeEvents
-        case .orca, .external: return []
+        case .orca, .paseo, .external: return []
         }
     }
 
@@ -3405,7 +3432,7 @@ public final class HookInstaller: @unchecked Sendable {
             }
             root["hooks"] = .object(hooks)
 
-        case .openCode, .orca, .external:
+        case .openCode, .orca, .paseo, .external:
             throw HookInstallerError.unsupportedHarness(harness)
         }
 
@@ -3522,7 +3549,7 @@ public final class HookInstaller: @unchecked Sendable {
                 }
             }
 
-        case .openCode, .orca, .external:
+        case .openCode, .orca, .paseo, .external:
             throw HookInstallerError.unsupportedHarness(harness)
         }
 

@@ -149,6 +149,13 @@ public enum HarnessAppIconCatalog {
                 fallbackSystemName: "terminal",
                 fallbackIcon: .openCode
             )
+        case .paseo:
+            return HarnessAppIconSpec(
+                bundleIds: [],
+                fallbackPaths: [],
+                fallbackSystemName: "network",
+                fallbackIcon: .external
+            )
         case .external:
             return HarnessAppIconSpec(
                 bundleIds: [],

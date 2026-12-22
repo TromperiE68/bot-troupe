@@ -1659,7 +1659,7 @@ struct OrcaPetStageCoreTests {
         #expect(sm.activeInteractions(now: t0).isEmpty)
     }
 
-    @Test("handleInteraction summons pair, brings them closer facing each other, replies at 1.2s, and cleans up on expiry")
+    @Test("handleInteraction summons pair, brings them closer facing each other, shows an explicit reply, and cleans up on expiry")
     func testInteractionChoreographyReplyAndExpiry() {
         let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
         let t0 = 140_000.0
@@ -1669,6 +1669,7 @@ struct OrcaPetStageCoreTests {
             toBot: "builder",
             kind: .handoff,
             summary: "Hand off check\nscript",
+            replySummary: "Review started",
             durationSec: 7.0,
             summon: true,
             now: t0
@@ -1695,10 +1696,10 @@ struct OrcaPetStageCoreTests {
         #expect(sm.bots["builder"]?.animation == .waving)
         #expect(sm.bots["builder"]?.preferredExtendedKey == nil)
 
-        // At p >= 0.66 (t0 + 4.8): receiver hits Stage 2 reply pose + natural reply bubble + 2.8s protection window
+        // At p >= 0.66 (t0 + 4.8): receiver hits Stage 2 reply pose + explicit reply bubble + 2.8s protection window
         sm.tick(dt: 0.1, now: t0 + 4.8)
         #expect(sm.bots["builder"]?.bubble?.kind == .interaction)
-        #expect(sm.bots["builder"]?.bubble?.text.isEmpty == false)
+        #expect(sm.bots["builder"]?.bubble?.text == "Review started")
         #expect(sm.bots["builder"]?.preferredExtendedKey == "reply")
         #expect((sm.bots["builder"]?.interactionProtectionUntil ?? 0.0) >= t0 + 4.8 + 2.7)
 
@@ -2290,4 +2291,14 @@ struct OrcaPetStageCoreTests {
         let events = CrossPetBridgeCore.scanDirectory(at: dir.path, now: now)
         #expect(events.count == CrossPetBridgeCore.maxFilesPerScan)
     }
+}
+
+@Test func realInteractionPreemptsInference() {
+    let sm = StageStateMachine(config: .default, stageWidth: 1280, registry: BotRegistry(scanImmediately: false))
+    sm.handleEvent(bot: "alpha", state: .working, now: 1000)
+    sm.handleEvent(bot: "alpha", state: .done, now: 1002)
+    sm.handleEvent(bot: "beta", state: .working, now: 1003)
+    #expect(sm.activeInteractions(now: 1003).first?.kind == .collab)
+    let real = sm.handleInteraction(fromBot: "alpha", toBot: "beta", kind: .question, now: 1004)
+    #expect(sm.activeInteractions(now: 1004).first?.id == real?.id)
 }

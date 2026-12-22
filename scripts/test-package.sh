@@ -123,7 +123,7 @@ if [[ "\${1:-}" == "plugin" && "\${2:-}" == "install" ]]; then
 fi
 if [[ "\${1:-}" == "plugin" && "\${2:-}" == "list" ]]; then
   if [[ "\${MOCK_ORCA_LIST_HAS_PLUGIN:-0}" == "1" ]]; then
-    echo "local.orca-pet-stage 0.5.0 enabled"
+    echo "local.bot-pet-stage 0.5.0 enabled"
   fi
   exit 0
 fi

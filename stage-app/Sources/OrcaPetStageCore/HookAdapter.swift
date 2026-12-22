@@ -1472,7 +1472,9 @@ public enum HookEventNormalizer {
             toolCount: event.toolCount,
             bigTask: event.bigTask,
             summary: event.summary,
-            bubbleSource: event.bubbleSource
+            bubbleSource: event.bubbleSource,
+            providerSessionDigest: event.providerSessionDigest,
+            adapterProvider: event.adapterProvider
         )
     }
 
@@ -1811,12 +1813,146 @@ public protocol HookHTTPPosting: Sendable {
     func post(endpoint: String, body: Data, bearerToken: String, policy: HookTransportPolicy) -> HookHTTPResult
 }
 
+/// Optional capability negotiation for standalone CLI corroboration (`GET /adapters/capabilities`).
+/// Implementations must remain strictly loopback-only, short-timeout, and fail-open.
+public protocol HookCapabilitiesFetching: Sendable {
+    func getCapabilities(bearerToken: String, policy: HookTransportPolicy) -> Data?
+}
+
+/// In-memory cache for `GET /adapters/capabilities` matching keys (never written to disk).
+public final class AdapterCapabilitiesCache: @unchecked Sendable {
+    private struct Entry {
+        let matchingKey: String
+        let fetchedAtMs: Int64
+    }
+
+    private let lock = NSLock()
+    private let ttlMs: Int64
+    private let failureBackoffMs: Int64
+    private var entriesByPort: [UInt16: Entry] = [:]
+    private var lastFailureByPort: [UInt16: Int64] = [:]
+
+    public init(ttlMs: Int64 = 60_000, failureBackoffMs: Int64 = 5_000) {
+        self.ttlMs = max(1_000, ttlMs)
+        self.failureBackoffMs = max(500, failureBackoffMs)
+    }
+
+    public func matchingKey(
+        fetcher: HookCapabilitiesFetching,
+        bearerToken: String,
+        policy: HookTransportPolicy,
+        nowMs: Int64
+    ) -> String? {
+        lock.lock()
+        if let entry = entriesByPort[policy.port],
+           nowMs >= entry.fetchedAtMs,
+           nowMs - entry.fetchedAtMs < ttlMs {
+            lock.unlock()
+            return entry.matchingKey
+        }
+        if let failedAt = lastFailureByPort[policy.port],
+           nowMs >= failedAt,
+           nowMs - failedAt < failureBackoffMs {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        guard let data = fetcher.getCapabilities(bearerToken: bearerToken, policy: policy),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let key = obj["matching_key"] as? String,
+              AdapterTupleDigest.isLowercaseHex64(key),
+              (obj["matching_algorithm"] as? String) == AdapterTupleDigest.matchingAlgorithm else {
+            lock.lock()
+            lastFailureByPort[policy.port] = nowMs
+            lock.unlock()
+            return nil
+        }
+
+        lock.lock()
+        entriesByPort[policy.port] = Entry(matchingKey: key, fetchedAtMs: nowMs)
+        lastFailureByPort.removeValue(forKey: policy.port)
+        lock.unlock()
+        return key
+    }
+
+    public func invalidate(port: UInt16? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let port {
+            entriesByPort.removeValue(forKey: port)
+            lastFailureByPort.removeValue(forKey: port)
+        } else {
+            entriesByPort.removeAll()
+            lastFailureByPort.removeAll()
+        }
+    }
+}
+
 /// Fixed IPv4 loopback (`127.0.0.1`) HTTP/1.1 POST transport built on POSIX sockets.
 /// Guarantees zero DNS lookup, zero proxy usage, zero HTTP redirect following, and bounded short timeouts.
-public struct LoopbackHookHTTPClient: HookHTTPPosting {
+public struct LoopbackHookHTTPClient: HookHTTPPosting, HookCapabilitiesFetching {
     private static let allowedEndpoints: Set<String> = ["/event", "/bubble", "/interaction"]
 
     public init() {}
+
+    private enum LoopbackConnectResult {
+        case connected(Int32)
+        case timedOut
+        case connectFailed
+        case ioError
+    }
+
+    private func connectLoopbackSocket(
+        port: UInt16,
+        connectTimeoutSec: Double,
+        totalDeadlineNs: UInt64
+    ) -> LoopbackConnectResult {
+        let sock = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard sock >= 0 else { return .ioError }
+
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.stride))
+
+        // Non-blocking mode applies strictly to this private socket descriptor.
+        let flags = Darwin.fcntl(sock, F_GETFL, 0)
+        guard flags >= 0, Darwin.fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            Darwin.close(sock)
+            return .ioError
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.stride)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+        let connectTimeoutMs = Int32(max(50.0, connectTimeoutSec * 1_000.0))
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.stride))
+            }
+        }
+
+        if connectRC != 0 {
+            if errno != EINPROGRESS {
+                Darwin.close(sock)
+                return .connectFailed
+            }
+            let connectDeadline = min(totalDeadlineNs, DispatchTime.now().uptimeNanoseconds &+ UInt64(connectTimeoutMs) * 1_000_000)
+            guard waitForSocket(sock, events: Int16(POLLOUT), deadlineNs: connectDeadline) else {
+                Darwin.close(sock)
+                return .timedOut
+            }
+            var soError: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.stride)
+            guard Darwin.getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else {
+                Darwin.close(sock)
+                return .connectFailed
+            }
+        }
+        return .connected(sock)
+    }
 
     public func post(endpoint: String, body: Data, bearerToken: String, policy: HookTransportPolicy) -> HookHTTPResult {
         guard Self.allowedEndpoints.contains(endpoint) else {
@@ -1826,47 +1962,23 @@ public struct LoopbackHookHTTPClient: HookHTTPPosting {
             return .payloadTooLarge
         }
 
-        let sock = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard sock >= 0 else { return .ioError }
-        defer { Darwin.close(sock) }
-
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.stride))
-
-        // Non-blocking mode applies strictly to this private socket descriptor.
-        let flags = Darwin.fcntl(sock, F_GETFL, 0)
-        guard flags >= 0, Darwin.fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0 else {
+        let totalDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(100.0, policy.requestTimeoutSec * 1_000.0)) * 1_000_000
+        let sock: Int32
+        switch connectLoopbackSocket(
+            port: policy.port,
+            connectTimeoutSec: min(policy.connectTimeoutSec, policy.requestTimeoutSec),
+            totalDeadlineNs: totalDeadlineNs
+        ) {
+        case .connected(let fd):
+            sock = fd
+        case .timedOut:
+            return .timedOut
+        case .connectFailed:
+            return .connectFailed
+        case .ioError:
             return .ioError
         }
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.stride)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = policy.port.bigEndian
-        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
-
-        let totalDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(100.0, policy.requestTimeoutSec * 1_000.0)) * 1_000_000
-        let connectTimeoutMs = Int32(max(50.0, min(policy.connectTimeoutSec, policy.requestTimeoutSec) * 1_000.0))
-
-        let connectRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.stride))
-            }
-        }
-
-        if connectRC != 0 {
-            if errno != EINPROGRESS {
-                return .connectFailed
-            }
-            guard waitForSocket(sock, events: Int16(POLLOUT), deadlineNs: min(totalDeadlineNs, DispatchTime.now().uptimeNanoseconds &+ UInt64(connectTimeoutMs) * 1_000_000)) else {
-                return .timedOut
-            }
-            var soError: Int32 = 0
-            var soLen = socklen_t(MemoryLayout<Int32>.stride)
-            guard Darwin.getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else {
-                return .connectFailed
-            }
-        }
+        defer { Darwin.close(sock) }
 
         let header = "POST \(endpoint) HTTP/1.1\r\n"
             + "Host: 127.0.0.1:\(policy.port)\r\n"
@@ -1892,6 +2004,63 @@ public struct LoopbackHookHTTPClient: HookHTTPPosting {
             return .delivered(statusCode: statusCode)
         }
         return .httpStatus(statusCode)
+    }
+
+    public func getCapabilities(bearerToken: String, policy: HookTransportPolicy) -> Data? {
+        let shortTimeoutSec = min(policy.requestTimeoutSec, 0.25)
+        let totalDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(50.0, shortTimeoutSec * 1_000.0)) * 1_000_000
+        guard case .connected(let sock) = connectLoopbackSocket(
+            port: policy.port,
+            connectTimeoutSec: min(policy.connectTimeoutSec, shortTimeoutSec),
+            totalDeadlineNs: totalDeadlineNs
+        ) else {
+            return nil
+        }
+        defer { Darwin.close(sock) }
+
+        let header = "GET /adapters/capabilities HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:\(policy.port)\r\n"
+            + "Authorization: Bearer \(bearerToken)\r\n"
+            + "Connection: close\r\n"
+            + "\r\n"
+        guard sendAll(Data(header.utf8), on: sock, deadlineNs: totalDeadlineNs) else {
+            return nil
+        }
+        return readHTTP200Body(from: sock, deadlineNs: totalDeadlineNs)
+    }
+
+    private func readHTTP200Body(from sock: Int32, deadlineNs: UInt64) -> Data? {
+        var response = Data()
+        var scratch = [UInt8](repeating: 0, count: 1024)
+        let headerSep = Data("\r\n\r\n".utf8)
+        let maxBytes = max(HookLimits.maxHTTPResponseBytes, 8192)
+
+        while response.count < maxBytes {
+            guard waitForSocket(sock, events: Int16(POLLIN), deadlineNs: deadlineNs) else {
+                break
+            }
+            let n = scratch.withUnsafeMutableBufferPointer { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.recv(sock, base, ptr.count, 0)
+            }
+            if n > 0 {
+                response.append(contentsOf: scratch[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+                continue
+            } else {
+                return nil
+            }
+        }
+
+        guard let sepRange = response.range(of: headerSep) else { return nil }
+        let headerText = String(decoding: response[..<sepRange.lowerBound], as: UTF8.self)
+        guard let firstLine = headerText.split(separator: "\r\n", maxSplits: 1).first,
+              parseStatusLine(String(firstLine)) == 200 else {
+            return nil
+        }
+        return Data(response[sepRange.upperBound...])
     }
 
     private func waitForSocket(_ sock: Int32, events: Int16, deadlineNs: UInt64) -> Bool {
@@ -2960,15 +3129,18 @@ public struct LoopbackHookDispatcher: HookEventDispatching {
     private let httpClient: HookHTTPPosting
     private let processProvider: HookProcessProviding
     private let nowMsProvider: @Sendable () -> Int64
+    private let capabilitiesCache: AdapterCapabilitiesCache?
 
     public init(
         httpClient: HookHTTPPosting = LoopbackHookHTTPClient(),
         processProvider: HookProcessProviding = DarwinProcessProvider(),
-        nowMsProvider: @escaping @Sendable () -> Int64 = { HookEventNormalizer.currentEpochMs() }
+        nowMsProvider: @escaping @Sendable () -> Int64 = { HookEventNormalizer.currentEpochMs() },
+        capabilitiesCache: AdapterCapabilitiesCache? = AdapterCapabilitiesCache()
     ) {
         self.httpClient = httpClient
         self.processProvider = processProvider
         self.nowMsProvider = nowMsProvider
+        self.capabilitiesCache = capabilitiesCache
     }
 
     public func dispatch(command: StageHelperCommand, context: HookDispatchContext) -> HookDispatchOutcome {
@@ -2991,20 +3163,102 @@ public struct LoopbackHookDispatcher: HookEventDispatching {
                 environment: context.environment,
                 processProvider: processProvider
             )
-            guard let event = HookEventNormalizer.normalizeHook(
+            let nowMs = nowMsProvider()
+            guard let rawEvent = HookEventNormalizer.normalizeHook(
                 invocation: invocation,
                 rawJSON: rawData,
                 hostMetadata: host,
-                nowMs: nowMsProvider(),
+                nowMs: nowMs,
                 currentHome: context.environment["HOME"],
                 environment: context.environment
-            ), let payload = HookEventNormalizer.encodeEvent(event) else {
+            ) else {
                 return .failedFailOpen
             }
             guard case .ok(let token) = HookTokenReader.read(from: context.transport.tokenPath) else {
                 return .failedFailOpen
             }
-            let result = httpClient.post(endpoint: "/event", body: payload, bearerToken: token, policy: context.transport)
+
+            // shortcut: corroboration probe opt-in while certifiedOverlapProviders is empty, enable automatically once a provider fixture is certified
+            let eventToSend: Event
+            var postPolicy = context.transport
+            if Self.isCorroborationEnabled(environment: context.environment),
+               let sessionId = rawEvent.sessionId,
+               !sessionId.isEmpty,
+               let cache = capabilitiesCache,
+               let fetcher = httpClient as? HookCapabilitiesFetching {
+                let startNs = DispatchTime.now().uptimeNanoseconds
+                let totalBudgetNs = UInt64(max(100.0, context.transport.requestTimeoutSec * 1_000.0)) * 1_000_000
+                let totalDeadlineNs = startNs &+ totalBudgetNs
+                let capBudgetSec = max(0.1, min(0.25, context.transport.requestTimeoutSec * 0.4))
+                let capPolicy = HookTransportPolicy(
+                    port: context.transport.port,
+                    tokenPath: context.transport.tokenPath,
+                    connectTimeoutSec: min(context.transport.connectTimeoutSec, capBudgetSec),
+                    requestTimeoutSec: capBudgetSec
+                )
+                let matchingKey = cache.matchingKey(
+                    fetcher: fetcher,
+                    bearerToken: token,
+                    policy: capPolicy,
+                    nowMs: nowMs
+                )
+                let afterCapNs = DispatchTime.now().uptimeNanoseconds
+                let remainingSec = totalDeadlineNs > afterCapNs
+                    ? Double(totalDeadlineNs - afterCapNs) / 1_000_000_000.0
+                    : 0.1
+                let postTimeoutSec = max(0.1, remainingSec)
+                postPolicy = HookTransportPolicy(
+                    port: context.transport.port,
+                    tokenPath: context.transport.tokenPath,
+                    connectTimeoutSec: min(context.transport.connectTimeoutSec, postTimeoutSec),
+                    requestTimeoutSec: postTimeoutSec
+                )
+                if let matchingKey {
+                    let digest = AdapterTupleDigest.providerSessionDigest(
+                        matchingKey: matchingKey,
+                        provider: rawEvent.harness.rawValue,
+                        rawProviderSessionId: sessionId
+                    )
+                    eventToSend = Event(
+                        v: rawEvent.v,
+                        type: rawEvent.type,
+                        source: rawEvent.source,
+                        harness: rawEvent.harness,
+                        eventId: rawEvent.eventId,
+                        occurredAtMs: rawEvent.occurredAtMs,
+                        state: rawEvent.state,
+                        sessionId: rawEvent.sessionId,
+                        turnId: rawEvent.turnId,
+                        seq: rawEvent.seq,
+                        activity: rawEvent.activity,
+                        cwdBasename: rawEvent.cwdBasename,
+                        hostBundle: rawEvent.hostBundle,
+                        hostPid: rawEvent.hostPid,
+                        hostStartedAt: rawEvent.hostStartedAt,
+                        connectionId: rawEvent.connectionId,
+                        callId: rawEvent.callId,
+                        parentSessionId: rawEvent.parentSessionId,
+                        bot: rawEvent.bot,
+                        displayName: rawEvent.displayName,
+                        outcome: rawEvent.outcome,
+                        toolCount: rawEvent.toolCount,
+                        bigTask: rawEvent.bigTask,
+                        summary: rawEvent.summary,
+                        bubbleSource: rawEvent.bubbleSource,
+                        providerSessionDigest: digest,
+                        adapterProvider: nil
+                    )
+                } else {
+                    eventToSend = rawEvent
+                }
+            } else {
+                eventToSend = rawEvent
+            }
+
+            guard let payload = HookEventNormalizer.encodeEvent(eventToSend) else {
+                return .failedFailOpen
+            }
+            let result = httpClient.post(endpoint: "/event", body: payload, bearerToken: token, policy: postPolicy)
             if case .delivered = result {
                 return .delivered
             }
@@ -3062,8 +3316,7 @@ public struct LoopbackHookDispatcher: HookEventDispatching {
                 "fromBot": args.fromBot,
                 "toBot": args.toBot,
                 "kind": args.kind.rawValue,
-                "source": args.source,
-                "summon": true
+                "source": args.source
             ]
             if let summary = args.summary {
                 body["summary"] = summary
@@ -3099,6 +3352,15 @@ public struct LoopbackHookDispatcher: HookEventDispatching {
                 bestEffort: args.bestEffort
             )
         }
+    }
+
+    public static let adapterCorroborationEnvKey = "ORCA_PET_STAGE_ENABLE_ADAPTER_CORROBORATION"
+
+    public static func isCorroborationEnabled(environment: [String: String]) -> Bool {
+        guard let raw = environment[adapterCorroborationEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return raw == "1" || raw == "true"
     }
 
     private func postAuthenticated(

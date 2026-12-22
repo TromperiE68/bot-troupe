@@ -56,6 +56,15 @@ Rules:
   - `LoopbackHookHTTPClient` (raw IPv4 `127.0.0.1` TCP socket, allowlisted `/event`, `/bubble`, `/interaction`, `0.5s` connect / `1.2s` total timeout, no DNS, no proxies, no redirect following).
   - `NoOpHookDispatcher` remains available for isolated unit tests.
 
+### Paseo Adapter Corroboration & Overlap Safety
+
+When an optional daemon adapter such as Paseo (`source: "paseo"`, `harness: "paseo"`) runs on the same host alongside standalone CLI hooks, `StageHelper` keeps standalone hooks independent and fail-open without any blanket environment kill switch:
+
+- **Adapter endpoints (loopback only)**: The backend exposes `GET /adapters/capabilities`, `POST /adapters/register`, `POST /adapters/renew`, and `POST /adapters/release` under the same `Host` / `Origin` / `Sec-Fetch-Site` and bearer-token guards. `matching_key` is never exposed in `GET /state`, `GET /health`, logs, or disk files; helpers cache it only in memory after authenticated capability negotiation. See [docs/paseo.md](./paseo.md) for full request/response schemas.
+- **Optional `provider_session_digest` corroboration**: On v2 `POST /event`, `StageHelper` may attach `provider_session_digest` (64-char lowercase hex HMAC-SHA256 of canonical length-delimited `["provider-session", canonicalProvider, rawProviderSessionId]` under `matching_key`). Raw provider session IDs and environment variables are never sent, and legacy payloads remain unchanged when unsupported.
+- **No blanket env suppression**: Hooks never suppress solely based on `SUPPRESS_HOOKS=1`, `PASEO_AGENT_ID`, `PASEO_TERMINAL_ID`, workspace, cwd, PID, title, or provider name. Unverified provider overlap with an installed (or unknown-status) standalone hook conservatively defers to the standalone CLI (`adapter_provider` on Paseo events returns `200` `{ "ok": true, "accepted": false, "reason": "unverified_overlap_deferred_to_standalone" }`).
+- **Fail-open claim arbitration**: Only a single fresh active lease carrying a certified claim matching `(harness.rawValue, provider_session_digest)` suppresses a standalone status event before ingest/handshake (`200` `{ "ok": true, "accepted": true, "suppressed": "adapter_claim" }`). First-event races, immediate standalone latching, and fail-open rules follow the canonical policy in [docs/paseo.md](./paseo.md#standalone-cli-overlap--corroboration) while preserving hook stdin, stdout JSON, exit `0`, and `say`/MCP behavior.
+
 ### Built-in Agent Persona Bubble (`stage.say`) & MCP stdio Server
 - **CLI**: `StageHelper say --text '<persona line>' [--bot <id>] [--session <id>] [--turn <id>] [--tool <name>] [--quiet]` posts a v2 `POST /event` with `bubble_source: "agent_say"` and a sanitized 48-char `summary`. Default target is `deepseek-harness` (override with `--bot` or `ORCA_PET_STAGE_BOT`); any non-harness `--bot` value is treated as an Orca named Bot slug. Session defaults to `ORCA_PET_STAGE_SESSION_ID` → `ORCA_AGENT_SESSION_ID` → `ORCA_SESSION_ID`.
 - **Wrapper**: `scripts/notify-stage.sh --say '<persona line>'` forwards to the co-located `StageHelper say --text ...` (same token/port env resolution).

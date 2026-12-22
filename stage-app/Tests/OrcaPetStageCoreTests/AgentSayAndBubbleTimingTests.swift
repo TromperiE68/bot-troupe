@@ -495,9 +495,9 @@ struct AgentSayAndBubbleTimingTests {
         #expect(json["bubble_source"] as? String == "agent_say")
         #expect(json["summary"] as? String == sayLine)
 
-        // Orca named bot target (`--bot alpha`) routes to harness orca + bot namespace + source orca.
+        // Orca named bot target (`--bot sakiko`) routes to harness orca + bot namespace + source orca.
         let orcaResult = AgentSayParser.parse(
-            arguments: ["--text", sayLine, "--bot", "alpha", "--session", "sess-x"],
+            arguments: ["--text", sayLine, "--bot", "sakiko", "--session", "sess-x"],
             environment: env
         )
         if case .success(.say(let oa)) = orcaResult {
@@ -506,14 +506,14 @@ struct AgentSayAndBubbleTimingTests {
             ))
             #expect(orcaEvent.harness == .orca)
             #expect(orcaEvent.source == .orca)
-            #expect(orcaEvent.bot == "alpha")
+            #expect(orcaEvent.bot == "sakiko")
             #expect(orcaEvent.sessionId == "sess-x")
         } else {
             Issue.record("Expected Orca bot say args to parse")
         }
 
         // Missing text / unknown option fail with typed parse errors.
-        if case .failure(let err) = AgentSayParser.parse(arguments: ["--bot", "alpha"], environment: env) {
+        if case .failure(let err) = AgentSayParser.parse(arguments: ["--bot", "sakiko"], environment: env) {
             #expect(err == .invalidSayText)
         } else {
             Issue.record("Expected missing --text to fail")
@@ -728,7 +728,7 @@ struct AgentSayAndBubbleTimingTests {
         #expect((deliverer.requests.last?.text ?? "").isEmpty == false)
     }
 
-    @Test("StageHelper say --bot orca:alpha succeeds without --connection-id (no HTTP 409) while still rejecting mismatched explicit connection_id")
+    @Test("StageHelper say --bot orca:sakiko succeeds without --connection-id (no HTTP 409) while still rejecting mismatched explicit connection_id")
     func testAgentSayAllowedWithoutConnectionIdWhenHarnessHasActiveGeneration() throws {
         let clock = ManualSessionClock(wallMs: baseWall, continuousMs: 20_000)
         let store = SessionStore(clock: clock, initialOrcaSplitNamedBots: true)
@@ -748,9 +748,9 @@ struct AgentSayAndBubbleTimingTests {
             nowProvider: { Double(self.baseWall) / 1000.0 }
         )
 
-        // 1. CLI `StageHelper say --bot orca:alpha --text '收工啦'` without `--connection-id` must return HTTP 200 (never 409)
+        // 1. CLI `StageHelper say --bot orca:sakiko --text '收工啦'` without `--connection-id` must return HTTP 200 (never 409)
         //    and must NOT falsely verify the pending Orca handshake.
-        let parsed = AgentSayParser.parse(arguments: ["--bot", "orca:alpha", "--text", sayLine], environment: [:])
+        let parsed = AgentSayParser.parse(arguments: ["--bot", "orca:sakiko", "--text", sayLine], environment: [:])
         guard case .success(.say(let sayArgs)) = parsed,
               let payload = AgentSayPayloadBuilder.encodeEventPayload(args: sayArgs, environment: [:], nowMs: baseWall, eventId: "evt-say-no-conn") else {
             Issue.record("Failed to build agent_say payload")
@@ -770,13 +770,13 @@ struct AgentSayAndBubbleTimingTests {
         let snap = store.snapshot()
         let orca = try #require(snap.harnesses.first(where: { $0.harness == .orca }))
         #expect(orca.connection.isHandshakeVerified == false)
-        let alpha = try #require(orca.namedBots.first(where: { $0.botId == "alpha" }))
-        #expect(alpha.sessions.first?.summary == sayLine)
-        #expect(alpha.sessions.first?.bubbleSource == .agentSay)
+        let sakiko = try #require(orca.namedBots.first(where: { $0.botId == "sakiko" }))
+        #expect(sakiko.sessions.first?.summary == sayLine)
+        #expect(sakiko.sessions.first?.bubbleSource == .agentSay)
 
         // 2. Explicit wrong `--connection-id` is STILL rejected with HTTP 409.
         let badParsed = AgentSayParser.parse(
-            arguments: ["--bot", "orca:alpha", "--connection-id", "orca-wrong-gen", "--text", sayLine],
+            arguments: ["--bot", "orca:sakiko", "--connection-id", "orca-wrong-gen", "--text", sayLine],
             environment: [:]
         )
         guard case .success(.say(let badArgs)) = badParsed,

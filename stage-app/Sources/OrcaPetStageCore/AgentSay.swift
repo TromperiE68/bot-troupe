@@ -172,7 +172,7 @@ public enum AgentSayPayloadBuilder {
                 source: resolvedHarness == .orca ? .orca : .hook
             )
         }
-        // Any non-harness identifier is treated as an Orca named Bot slug (e.g. `--bot alpha`).
+        // Any non-harness identifier is treated as an Orca named Bot slug (e.g. `--bot sakiko`).
         if let slug = BotIdNormalizer.canonicalOrcaBotSlug(from: candidate) ?? BotIdNormalizer.normalize(candidate) {
             return ResolvedTarget(harness: .orca, botNamespace: slug, source: .orca)
         }

@@ -1,0 +1,1561 @@
+{
+  "schema_version": 1,
+  "contract": "paseo-phase1-contract-v1",
+  "algorithm": "hmac-sha256-tuple-v1",
+  "description": "Synthetic open-source cross-language conformance vectors and wire fixtures for Bot Troupe x Paseo Phase 1.",
+  "keys": {
+    "profile_key": "0000000000000000000000000000000000000000000000000000000000000001",
+    "matching_key": "0000000000000000000000000000000000000000000000000000000000000002",
+    "alt_key": "0000000000000000000000000000000000000000000000000000000000000003"
+  },
+  "canonical_tuple_vectors": [
+    {
+      "name": "basic_ascii",
+      "key_name": "profile_key",
+      "parts": [
+        "session",
+        "inst_01",
+        "srv_01",
+        "agent_01"
+      ],
+      "canonical_utf8_byte_length": 39,
+      "canonical_hex": "373a73657373696f6e00373a696e73745f303100363a7372765f303100383a6167656e745f3031",
+      "hmac_sha256_hex": "97cbdf6a7b36ad7dcd4d5cd37007d5bae995074b6dbefc18d4346f8123524ffa"
+    },
+    {
+      "name": "empty_parts",
+      "key_name": "profile_key",
+      "parts": [],
+      "canonical_utf8_byte_length": 0,
+      "canonical_hex": "",
+      "hmac_sha256_hex": "ecdad6c79cd8fd9669e0eb33b33a3130d1c9955b812b46e778a7dec7ff68e629"
+    },
+    {
+      "name": "empty_element",
+      "key_name": "profile_key",
+      "parts": [
+        "session",
+        "",
+        "srv_01",
+        "agent_01"
+      ],
+      "canonical_utf8_byte_length": 32,
+      "canonical_hex": "373a73657373696f6e00303a00363a7372765f303100383a6167656e745f3031",
+      "hmac_sha256_hex": "1f2703e74210b629a7fb06139f54045da600b0cc699a11b9bdae20477cae9c09"
+    },
+    {
+      "name": "two_empty_elements",
+      "key_name": "profile_key",
+      "parts": [
+        "",
+        ""
+      ],
+      "canonical_utf8_byte_length": 5,
+      "canonical_hex": "303a00303a",
+      "hmac_sha256_hex": "81b3d463fae2e82d69272fc7f4fc07ae321796708c6f08b9b093bbfc90c2461a"
+    },
+    {
+      "name": "case_upper",
+      "key_name": "profile_key",
+      "parts": [
+        "session",
+        "inst_01",
+        "srv_01",
+        "AgentA"
+      ],
+      "canonical_utf8_byte_length": 37,
+      "canonical_hex": "373a73657373696f6e00373a696e73745f303100363a7372765f303100363a4167656e7441",
+      "hmac_sha256_hex": "8063b9da7edc2e5550ddf7686b72a23b72be8c795cadaa9afc398179e9e7e26a"
+    },
+    {
+      "name": "case_lower",
+      "key_name": "profile_key",
+      "parts": [
+        "session",
+        "inst_01",
+        "srv_01",
+        "agenta"
+      ],
+      "canonical_utf8_byte_length": 37,
+      "canonical_hex": "373a73657373696f6e00373a696e73745f303100363a7372765f303100363a6167656e7461",
+      "hmac_sha256_hex": "b437a765fb57bd71eb7310e48a1a9ad60bca2144d8e6acf1432251bbd89a44b8"
+    },
+    {
+      "name": "colon_left",
+      "key_name": "profile_key",
+      "parts": [
+        "a:b",
+        "c"
+      ],
+      "canonical_utf8_byte_length": 9,
+      "canonical_hex": "333a613a6200313a63",
+      "hmac_sha256_hex": "d4846601f93fe0aae622aa832e4fdae3f0ed2d7283cbf3551a891a7860290220"
+    },
+    {
+      "name": "colon_right",
+      "key_name": "profile_key",
+      "parts": [
+        "a",
+        "b:c"
+      ],
+      "canonical_utf8_byte_length": 9,
+      "canonical_hex": "313a6100333a623a63",
+      "hmac_sha256_hex": "986002d6a8c05ddf1fc19e7b7421214ec7a38b6bb0c4f53368140ce72b0fb85f"
+    },
+    {
+      "name": "nul_left",
+      "key_name": "profile_key",
+      "parts": [
+        "a\u0000b",
+        "c"
+      ],
+      "canonical_utf8_byte_length": 9,
+      "canonical_hex": "333a61006200313a63",
+      "hmac_sha256_hex": "098d2dca1db779d2eb48877c52342d403d849f71a6fa6423b34dab2c7e7b15c4"
+    },
+    {
+      "name": "nul_right",
+      "key_name": "profile_key",
+      "parts": [
+        "a",
+        "b\u0000c"
+      ],
+      "canonical_utf8_byte_length": 9,
+      "canonical_hex": "313a6100333a620063",
+      "hmac_sha256_hex": "56808cdc50bee17f28daec53a66e87d1b770df0f2ef8596963e6e60f35fb3496"
+    },
+    {
+      "name": "nul_split_three",
+      "key_name": "profile_key",
+      "parts": [
+        "a",
+        "b",
+        "c"
+      ],
+      "canonical_utf8_byte_length": 11,
+      "canonical_hex": "313a6100313a6200313a63",
+      "hmac_sha256_hex": "32ea1e8a1611b950f5d250d18f16863af4d02802366f186a732d4f20768e82bf"
+    },
+    {
+      "name": "length_spoof_left",
+      "key_name": "profile_key",
+      "parts": [
+        "1:a",
+        "b"
+      ],
+      "canonical_utf8_byte_length": 9,
+      "canonical_hex": "333a313a6100313a62",
+      "hmac_sha256_hex": "6df986f87fa15f5c3891e179fcd1987daac904eb509d67e9882c3cfe8f386d42"
+    },
+    {
+      "name": "length_spoof_right",
+      "key_name": "profile_key",
+      "parts": [
+        "a",
+        "1:b"
+      ],
+      "canonical_utf8_byte_length": 9,
+      "canonical_hex": "313a6100333a313a62",
+      "hmac_sha256_hex": "5c8dd64b2f142284f1362642e7a21c2cb804e064fd7f4fc2d8adcf0302a3a331"
+    },
+    {
+      "name": "utf8_cjk",
+      "key_name": "profile_key",
+      "parts": [
+        "session",
+        "inst-1",
+        "srv-1",
+        "测试"
+      ],
+      "canonical_utf8_byte_length": 35,
+      "canonical_hex": "373a73657373696f6e00363a696e73742d3100353a7372762d3100363ae6b58be8af95",
+      "hmac_sha256_hex": "1b898d0fe8015810ed3717470d91a368035159ab8e0f04e6c6f375954cf7920d"
+    },
+    {
+      "name": "utf8_emoji",
+      "key_name": "profile_key",
+      "parts": [
+        "session",
+        "inst-1",
+        "srv-1",
+        "🐾🚀"
+      ],
+      "canonical_utf8_byte_length": 37,
+      "canonical_hex": "373a73657373696f6e00363a696e73742d3100353a7372762d3100383af09f90bef09f9a80",
+      "hmac_sha256_hex": "437e91aa76ab328b76ff2b9218e329a722f6337efaf5db532a07ad3024f2a3ce"
+    },
+    {
+      "name": "whitespace_untrimmed",
+      "key_name": "matching_key",
+      "parts": [
+        "provider-session",
+        "claude-code",
+        "  Sess_ID:abc-123/xyz  "
+      ],
+      "canonical_utf8_byte_length": 61,
+      "canonical_hex": "31363a70726f76696465722d73657373696f6e0031313a636c617564652d636f64650032333a2020536573735f49443a6162632d3132332f78797a2020",
+      "hmac_sha256_hex": "942220efda4abb68296abcea97d2189bd2270cddce4b5de9071428e389b81464"
+    },
+    {
+      "name": "whitespace_trimmed",
+      "key_name": "matching_key",
+      "parts": [
+        "provider-session",
+        "claude-code",
+        "Sess_ID:abc-123/xyz"
+      ],
+      "canonical_utf8_byte_length": 57,
+      "canonical_hex": "31363a70726f76696465722d73657373696f6e0031313a636c617564652d636f64650031393a536573735f49443a6162632d3132332f78797a",
+      "hmac_sha256_hex": "4cf003504addda5bc25b0f5388987e1d55835d4bc480c61d8de43689411281bc"
+    },
+    {
+      "name": "key_diff_profile",
+      "key_name": "profile_key",
+      "parts": [
+        "paseo-agent",
+        "inst_01",
+        "srv_01",
+        "agent_01"
+      ],
+      "canonical_utf8_byte_length": 44,
+      "canonical_hex": "31313a706173656f2d6167656e7400373a696e73745f303100363a7372765f303100383a6167656e745f3031",
+      "hmac_sha256_hex": "1243cf5b4e7d1e788496940ecd491e0be6da29f950e64220a61c87a77c272d33"
+    },
+    {
+      "name": "key_diff_alt",
+      "key_name": "alt_key",
+      "parts": [
+        "paseo-agent",
+        "inst_01",
+        "srv_01",
+        "agent_01"
+      ],
+      "canonical_utf8_byte_length": 44,
+      "canonical_hex": "31313a706173656f2d6167656e7400373a696e73745f303100363a7372765f303100383a6167656e745f3031",
+      "hmac_sha256_hex": "381b8f13b19b8a2633b4ce8cc49d502e3c25d76308834a7b2064787f645955a7"
+    },
+    {
+      "name": "matching_key_agent",
+      "key_name": "matching_key",
+      "parts": [
+        "paseo-agent",
+        "inst_01",
+        "srv_01",
+        "agent_01"
+      ],
+      "canonical_utf8_byte_length": 44,
+      "canonical_hex": "31313a706173656f2d6167656e7400373a696e73745f303100363a7372765f303100383a6167656e745f3031",
+      "hmac_sha256_hex": "f78a5269405df269054e5b3fad4e7bfd68e5f25efb00be7f728a24a34fcf5edf"
+    }
+  ],
+  "collision_resistance_pairs": [
+    [
+      "case_upper",
+      "case_lower"
+    ],
+    [
+      "colon_left",
+      "colon_right"
+    ],
+    [
+      "nul_left",
+      "nul_right"
+    ],
+    [
+      "nul_left",
+      "nul_split_three"
+    ],
+    [
+      "nul_right",
+      "nul_split_three"
+    ],
+    [
+      "length_spoof_left",
+      "length_spoof_right"
+    ],
+    [
+      "whitespace_untrimmed",
+      "whitespace_trimmed"
+    ],
+    [
+      "empty_parts",
+      "empty_element"
+    ],
+    [
+      "empty_parts",
+      "two_empty_elements"
+    ],
+    [
+      "key_diff_profile",
+      "key_diff_alt"
+    ],
+    [
+      "key_diff_profile",
+      "matching_key_agent"
+    ],
+    [
+      "key_diff_alt",
+      "matching_key_agent"
+    ]
+  ],
+  "canonical_provider_vectors": [
+    {
+      "input": "claude",
+      "expected": "claude-code"
+    },
+    {
+      "input": "claude-code",
+      "expected": "claude-code"
+    },
+    {
+      "input": "  Claude-Code  ",
+      "expected": "claude-code"
+    },
+    {
+      "input": "CLAUDE",
+      "expected": "claude-code"
+    },
+    {
+      "input": "codex",
+      "expected": "codex"
+    },
+    {
+      "input": "  Codex ",
+      "expected": "codex"
+    },
+    {
+      "input": "opencode",
+      "expected": "opencode"
+    },
+    {
+      "input": "cursor",
+      "expected": "cursor"
+    },
+    {
+      "input": "gemini",
+      "expected": "gemini-cli"
+    },
+    {
+      "input": "gemini-cli",
+      "expected": "gemini-cli"
+    },
+    {
+      "input": "deepseek",
+      "expected": "deepseek-harness"
+    },
+    {
+      "input": "deepseek-harness",
+      "expected": "deepseek-harness"
+    },
+    {
+      "input": "antigravity",
+      "expected": "antigravity"
+    },
+    {
+      "input": "  Pi  ",
+      "expected": "pi"
+    },
+    {
+      "input": "Custom_Agent-X",
+      "expected": "custom_agent-x"
+    }
+  ],
+  "identity_vectors": [
+    {
+      "name": "primary_agent",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "agt_01HXYZ",
+      "native_turn_id": "turn_001",
+      "transition": "working",
+      "ordinal": 1,
+      "provider_input": "claude",
+      "raw_provider_session_id": "sess_claude_001",
+      "canonical_provider": "claude-code",
+      "expected": {
+        "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+        "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+        "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+        "agent_id_digest": "4b27c4b13d0725ab3d7f0aeecbb2cea5be115631ad9e4232b8268d747bd5538b",
+        "provider_session_digest": "02a495473e68bd05de7349a921574a806d7aaf720ebdbbe60958c2622149796d"
+      }
+    },
+    {
+      "name": "null_turn_generation",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "agt_01HXYZ",
+      "native_turn_id": "gen_1",
+      "transition": "done",
+      "ordinal": 2,
+      "provider_input": "codex",
+      "raw_provider_session_id": "codex_thread_42",
+      "canonical_provider": "codex",
+      "expected": {
+        "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+        "turn_id": "paseo_t_95eadd8ef6a3c7585d55bba9789938a0",
+        "event_id": "paseo_e_de96a0f158df7d8bd043bbf1e4388dec",
+        "agent_id_digest": "4b27c4b13d0725ab3d7f0aeecbb2cea5be115631ad9e4232b8268d747bd5538b",
+        "provider_session_digest": "a1d0ea3e57248285bb3c2745117c819f68cffddeba07bdf143eef89b7b577bac"
+      }
+    },
+    {
+      "name": "case_variant_upper",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "Agent_Alpha",
+      "native_turn_id": "turn_001",
+      "transition": "working",
+      "ordinal": 1,
+      "provider_input": "gemini",
+      "raw_provider_session_id": "GemSession-1",
+      "canonical_provider": "gemini-cli",
+      "expected": {
+        "session_id": "paseo_s_a868eefcbf723c156121e922380d5c17",
+        "turn_id": "paseo_t_93b908d68f2a34714511678eaaa46cb1",
+        "event_id": "paseo_e_7b98145414e3ae735922c4bd32211a6d",
+        "agent_id_digest": "ef6c55409b1c379bd43bb8187ae2afdb7351bbeb9ab10e62819817786c536542",
+        "provider_session_digest": "6e804c8b051f271b2a5d9a05d2aa89bdad2a0ffe80ade54ead8dfb99ea9a80cb"
+      }
+    },
+    {
+      "name": "case_variant_lower",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "agent_alpha",
+      "native_turn_id": "turn_001",
+      "transition": "working",
+      "ordinal": 1,
+      "provider_input": "gemini-cli",
+      "raw_provider_session_id": "GemSession-1",
+      "canonical_provider": "gemini-cli",
+      "expected": {
+        "session_id": "paseo_s_e3dd5163766362ae464ab8635cf2b787",
+        "turn_id": "paseo_t_7682e085dc31a506d37432499bec2c3f",
+        "event_id": "paseo_e_8ad25ab39e3e446a2be4146eb95a1ce5",
+        "agent_id_digest": "0f8c164f2151e8c933473874b80aef42e6fb107d7f2185d801691a2420b27444",
+        "provider_session_digest": "6e804c8b051f271b2a5d9a05d2aa89bdad2a0ffe80ade54ead8dfb99ea9a80cb"
+      }
+    },
+    {
+      "name": "punct_variant_colon",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "agent:1",
+      "native_turn_id": "t:1",
+      "transition": "asking",
+      "ordinal": 3,
+      "provider_input": "deepseek",
+      "raw_provider_session_id": "dsh:abc",
+      "canonical_provider": "deepseek-harness",
+      "expected": {
+        "session_id": "paseo_s_f776a623741b6e048695fe5306cf213d",
+        "turn_id": "paseo_t_6ebd8d3562eab248c9eeb591b8cc68c4",
+        "event_id": "paseo_e_9de069aa6bc3a9cbfee6cd2647de03db",
+        "agent_id_digest": "4fcf08701283382c6268e01b51f5fef08c9ad1f92ea749ae7cbcff4dbfcb93d5",
+        "provider_session_digest": "a64b7a4bc73e2a30c1523fba83355a36e369f86abf6767301ee8f0b36aad8b1a"
+      }
+    },
+    {
+      "name": "punct_variant_underscore",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "agent_1",
+      "native_turn_id": "t_1",
+      "transition": "asking",
+      "ordinal": 3,
+      "provider_input": "deepseek-harness",
+      "raw_provider_session_id": "dsh_abc",
+      "canonical_provider": "deepseek-harness",
+      "expected": {
+        "session_id": "paseo_s_0dd85e0e2ff69576ead0a426b9bc6b57",
+        "turn_id": "paseo_t_e7fc8f171d3253f62adbf927739e4675",
+        "event_id": "paseo_e_97c2e78fca3b8300f6aac44e2cb3c709",
+        "agent_id_digest": "255b08f17628238b6c2132dbd797f8981c9becc9a4fa241c6d4b35e8ff0731e7",
+        "provider_session_digest": "df4b4c4d27def2a0578bc876c1a866b235d95c2e5ed7cdd797b7a9e52b2182d5"
+      }
+    },
+    {
+      "name": "cross_server_beta",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-beta",
+      "agent_id": "agt_01HXYZ",
+      "native_turn_id": "turn_001",
+      "transition": "working",
+      "ordinal": 1,
+      "provider_input": "opencode",
+      "raw_provider_session_id": "oc_sess_7",
+      "canonical_provider": "opencode",
+      "expected": {
+        "session_id": "paseo_s_cecce25cc67505e55bea29fd1ea24e88",
+        "turn_id": "paseo_t_c1312f8bdd097c5c1a0b08464c0d0c94",
+        "event_id": "paseo_e_7d8f80f489ad54108b17243e09afaf4a",
+        "agent_id_digest": "dd017d46039d78d99873aec83124a9089287e95d028339b8fe5c61ecf1549511",
+        "provider_session_digest": "fd328f55ccf2f57be32131bd0b0a61f40d91857c294d9db452ad00205fb43913"
+      }
+    },
+    {
+      "name": "unicode_agent",
+      "instance_id": "paseo-profile-01",
+      "server_id": "srv-alpha",
+      "agent_id": "agent-测试-🐾",
+      "native_turn_id": "回合-1",
+      "transition": "failed",
+      "ordinal": 4,
+      "provider_input": "antigravity",
+      "raw_provider_session_id": "agy-sess-测试",
+      "canonical_provider": "antigravity",
+      "expected": {
+        "session_id": "paseo_s_cbd681fd60f6f1c8784087f13e4aa892",
+        "turn_id": "paseo_t_ea6df5d8d63faa1552add5ed88ff39f8",
+        "event_id": "paseo_e_40a9ef5c151e71c26181bab6d9f94120",
+        "agent_id_digest": "10664175abc606c530a03a6af4c94eaf8b72ab5d36b7f5e37c47f32943141769",
+        "provider_session_digest": "a952cfa79edc6ead9c33114e0bf01bfb2120eeafe1962e48e51f6818cdf6d30d"
+      }
+    }
+  ],
+  "http_fixtures": {
+    "capabilities_response": {
+      "ok": true,
+      "v": 1,
+      "server_epoch": "epoch_0001_synthetic",
+      "matching_key": "0000000000000000000000000000000000000000000000000000000000000002",
+      "matching_algorithm": "hmac-sha256-tuple-v1",
+      "supported_adapters": [
+        "paseo"
+      ],
+      "certified_overlap_providers": [],
+      "overlap_policy": "conservative_standalone_on_unverified"
+    },
+    "register_request": {
+      "v": 1,
+      "source": "paseo",
+      "instance_id": "paseo-profile-01",
+      "writer_nonce": "00000000000000000000000000000011",
+      "capabilities": [
+        "directory_v1",
+        "hooks_v1"
+      ]
+    },
+    "register_response": {
+      "ok": true,
+      "v": 1,
+      "source": "paseo",
+      "instance_id": "paseo-profile-01",
+      "connection_id": "aconn_00000000000000000000000000000001",
+      "generation": 1,
+      "lease_duration_ms": 30000,
+      "renew_interval_ms": 10000,
+      "server_epoch": "epoch_0001_synthetic",
+      "matching_key": "0000000000000000000000000000000000000000000000000000000000000002",
+      "supported_features": [
+        "directory_v1",
+        "hooks_v1",
+        "claim_arbitration_v1"
+      ]
+    },
+    "register_conflict_request": {
+      "v": 1,
+      "source": "paseo",
+      "instance_id": "paseo-profile-01",
+      "writer_nonce": "00000000000000000000000000000022",
+      "capabilities": [
+        "directory_v1",
+        "hooks_v1"
+      ]
+    },
+    "register_conflict_response": {
+      "ok": false,
+      "error": "writer_conflict"
+    },
+    "renew_request": {
+      "v": 1,
+      "source": "paseo",
+      "instance_id": "paseo-profile-01",
+      "connection_id": "aconn_00000000000000000000000000000001",
+      "writer_nonce": "00000000000000000000000000000011",
+      "active_session_ids": [
+        "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d"
+      ],
+      "claims": [
+        {
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "agent_id_digest": "4b27c4b13d0725ab3d7f0aeecbb2cea5be115631ad9e4232b8268d747bd5538b",
+          "provider": "claude-code",
+          "provider_session_digest": "02a495473e68bd05de7349a921574a806d7aaf720ebdbbe60958c2622149796d",
+          "certified": false
+        }
+      ]
+    },
+    "renew_response": {
+      "ok": true,
+      "connection_id": "aconn_00000000000000000000000000000001",
+      "generation": 1,
+      "lease_duration_ms": 30000,
+      "reconciled_dropped": 0,
+      "overlap_diagnostics": [
+        {
+          "provider": "claude-code",
+          "action": "suppress_paseo_unverified_overlap",
+          "reason": "standalone_hook_installed_and_provider_unverified"
+        }
+      ]
+    },
+    "release_request": {
+      "v": 1,
+      "source": "paseo",
+      "instance_id": "paseo-profile-01",
+      "connection_id": "aconn_00000000000000000000000000000001",
+      "writer_nonce": "00000000000000000000000000000011"
+    },
+    "release_response": {
+      "ok": true,
+      "revoked": true,
+      "cleared_sessions": 1
+    },
+    "invalid_adapter_requests": [
+      {
+        "name": "register_missing_instance_id",
+        "endpoint": "POST /adapters/register",
+        "expected_status": 400,
+        "payload": {
+          "v": 1,
+          "source": "paseo",
+          "writer_nonce": "00000000000000000000000000000011",
+          "capabilities": [
+            "directory_v1"
+          ]
+        }
+      },
+      {
+        "name": "register_short_writer_nonce",
+        "endpoint": "POST /adapters/register",
+        "expected_status": 400,
+        "payload": {
+          "v": 1,
+          "source": "paseo",
+          "instance_id": "paseo-profile-01",
+          "writer_nonce": "deadbeef",
+          "capabilities": [
+            "directory_v1"
+          ]
+        }
+      },
+      {
+        "name": "register_oversized_instance_id",
+        "endpoint": "POST /adapters/register",
+        "expected_status": 400,
+        "payload": {
+          "v": 1,
+          "source": "paseo",
+          "instance_id": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+          "writer_nonce": "00000000000000000000000000000011",
+          "capabilities": [
+            "directory_v1"
+          ]
+        }
+      },
+      {
+        "name": "register_wrong_source",
+        "endpoint": "POST /adapters/register",
+        "expected_status": 400,
+        "payload": {
+          "v": 1,
+          "source": "orca",
+          "instance_id": "paseo-profile-01",
+          "writer_nonce": "00000000000000000000000000000011",
+          "capabilities": [
+            "directory_v1"
+          ]
+        }
+      },
+      {
+        "name": "renew_malformed_claim_digest",
+        "endpoint": "POST /adapters/renew",
+        "expected_status": 400,
+        "payload": {
+          "v": 1,
+          "source": "paseo",
+          "instance_id": "paseo-profile-01",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "writer_nonce": "00000000000000000000000000000011",
+          "active_session_ids": [
+            "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d"
+          ],
+          "claims": [
+            {
+              "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+              "agent_id_digest": "NOT_HEX",
+              "provider": "claude-code",
+              "provider_session_digest": "02a495473e68bd05de7349a921574a806d7aaf720ebdbbe60958c2622149796d",
+              "certified": false
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "event_v2_fixtures": {
+    "valid": [
+      {
+        "name": "paseo_working_turn_start",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "paseo_asking_permission",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 2,
+          "event_id": "paseo_e_28670fa288a8770ba22fc9b0431babb1",
+          "occurred_at_ms": 1797927701000,
+          "state": "asking",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "paseo_done_success",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 3,
+          "event_id": "paseo_e_f178adf44fd08fe78b66651e665c8a12",
+          "occurred_at_ms": 1797927702000,
+          "state": "done",
+          "adapter_provider": "claude-code",
+          "outcome": "success"
+        }
+      },
+      {
+        "name": "paseo_failed_failure",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 4,
+          "event_id": "paseo_e_b08c305ebb836f1cd6c3286fc885688c",
+          "occurred_at_ms": 1797927703000,
+          "state": "failed",
+          "adapter_provider": "claude-code",
+          "outcome": "failure"
+        }
+      },
+      {
+        "name": "paseo_idle_cancellation",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 5,
+          "event_id": "paseo_e_1b5abf5d95663386aa45374444f6702b",
+          "occurred_at_ms": 1797927704000,
+          "state": "idle",
+          "adapter_provider": "claude-code",
+          "outcome": "cancellation"
+        }
+      },
+      {
+        "name": "paseo_idle_close_no_turn",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "event_id": "paseo_e_092e74c856c8f31df24af6e1dbb2e1d8",
+          "occurred_at_ms": 1797927705000,
+          "state": "idle"
+        }
+      },
+      {
+        "name": "standalone_cli_with_provider_session_digest",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "hook",
+          "harness": "claude-code",
+          "session_id": "cli_sess_01",
+          "turn_id": "cli_turn_01",
+          "seq": 1,
+          "event_id": "cli_evt_01",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "provider_session_digest": "02a495473e68bd05de7349a921574a806d7aaf720ebdbbe60958c2622149796d"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "pair_mismatch_paseo_orca",
+        "expected_status": 400,
+        "expected_error": "invalid_source_harness_pair",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "orca",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "pair_mismatch_hook_paseo",
+        "expected_status": 400,
+        "expected_error": "invalid_source_harness_pair",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "hook",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "pair_mismatch_orca_paseo",
+        "expected_status": 400,
+        "expected_error": "invalid_source_harness_pair",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "orca",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "pair_mismatch_paseo_claude",
+        "expected_status": 400,
+        "expected_error": "invalid_source_harness_pair",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "claude-code",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_bot",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "bot": "alpha"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_display_name",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "display_name": "Secret Agent"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_summary",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "summary": "Editing private file"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_parent_session_id",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "parent_session_id": "paseo_s_00000000000000000000000000000000"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_cwd_basename",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "cwd_basename": "private-repo"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_host_bundle",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "host_bundle": "com.example.host"
+        }
+      },
+      {
+        "name": "forbidden_paseo_field_host_pid",
+        "expected_status": 400,
+        "expected_error": "forbidden_paseo_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "host_pid": 12345
+        }
+      },
+      {
+        "name": "forbidden_sensitive_field_prompt",
+        "expected_status": 400,
+        "expected_error": "forbidden_sensitive_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "prompt": "CANARY_PROMPT_889900aabbccddee"
+        }
+      },
+      {
+        "name": "forbidden_sensitive_field_cwd",
+        "expected_status": 400,
+        "expected_error": "forbidden_sensitive_field",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "cwd": "/synthetic/secret/path"
+        }
+      },
+      {
+        "name": "oversized_session_id_129",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "oversized_turn_id_129",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "oversized_event_id_129",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "malformed_provider_session_digest_uppercase",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "provider_session_digest": "02A495473E68BD05DE7349A921574A806D7AAF720EBDBBE60958C2622149796D"
+        }
+      },
+      {
+        "name": "malformed_provider_session_digest_short",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "provider_session_digest": "deadbeef"
+        }
+      },
+      {
+        "name": "malformed_provider_session_digest_nonhex",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code",
+          "provider_session_digest": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        }
+      },
+      {
+        "name": "adapter_provider_on_non_paseo_source",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "hook",
+          "harness": "claude-code",
+          "session_id": "cli_sess_01",
+          "event_id": "cli_evt_02",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "adapter_provider_invalid_chars",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude/code!"
+        }
+      },
+      {
+        "name": "canceled_masquerading_as_done",
+        "expected_status": 400,
+        "expected_error": "invalid_outcome_state_pair",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "done",
+          "adapter_provider": "claude-code",
+          "outcome": "cancellation"
+        }
+      },
+      {
+        "name": "missing_connection_id_on_paseo",
+        "expected_status": 409,
+        "expected_error": "missing_connection_id",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "working",
+          "adapter_provider": "claude-code"
+        }
+      },
+      {
+        "name": "non_canonical_state_canceled",
+        "expected_status": 400,
+        "expected_error": "invalid_field_value",
+        "payload": {
+          "v": 2,
+          "type": "agent.status",
+          "source": "paseo",
+          "harness": "paseo",
+          "connection_id": "aconn_00000000000000000000000000000001",
+          "session_id": "paseo_s_5f73aa77e64f5829cffa3ee19895fe2d",
+          "turn_id": "paseo_t_af9aeb580b736d29f4f3f73aaee8e070",
+          "seq": 1,
+          "event_id": "paseo_e_c26e18ed08bbde12770d62d96fb90c97",
+          "occurred_at_ms": 1797927700000,
+          "state": "canceled",
+          "adapter_provider": "claude-code"
+        }
+      }
+    ]
+  },
+  "canary_fixtures": {
+    "canary_tokens": [
+      "CANARY_TITLE_7f3c91a2e4b8d056",
+      "CANARY_CWD_91ab22cd33ef4401",
+      "CANARY_ERR_665544332211aabb",
+      "CANARY_META_d4e5f6a7b8c90123",
+      "CANARY_PROMPT_889900aabbccddee",
+      "CANARY_RAW_SID_1a2b3c4d5e6f7081",
+      "CANARY_DISPLAY_f0e1d2c3b4a59687",
+      "CANARY_SUB_c0ffee1234567890",
+      "CANARY_LABEL_55aa66bb77cc88dd"
+    ],
+    "poisoned_agents": [
+      {
+        "id": "agt_canary_visible_01",
+        "serverId": "srv-alpha",
+        "provider": "claude",
+        "title": "Fix CANARY_TITLE_7f3c91a2e4b8d056 auth flow",
+        "displayName": "Bot CANARY_DISPLAY_f0e1d2c3b4a59687",
+        "cwd": "/synthetic/work/CANARY_CWD_91ab22cd33ef4401",
+        "background": false,
+        "workspaceBackground": false,
+        "internal": false,
+        "archivedAt": null,
+        "labels": {
+          "note": "CANARY_LABEL_55aa66bb77cc88dd"
+        },
+        "metadata": {
+          "secret": "CANARY_META_d4e5f6a7b8c90123",
+          "prompt": "CANARY_PROMPT_889900aabbccddee"
+        },
+        "runtimeInfo": {
+          "sessionId": "CANARY_RAW_SID_1a2b3c4d5e6f7081"
+        },
+        "error": {
+          "message": "boom CANARY_ERR_665544332211aabb"
+        },
+        "pendingPermissions": [],
+        "activeTurn": {
+          "turnId": "turn_canary_1",
+          "startedAt": 1797927700000
+        }
+      },
+      {
+        "id": "agt_canary_bg_02",
+        "serverId": "srv-alpha",
+        "provider": "codex",
+        "title": "Hidden background CANARY_SUB_c0ffee1234567890",
+        "cwd": "/synthetic/work/CANARY_CWD_91ab22cd33ef4401",
+        "background": true,
+        "workspaceBackground": false,
+        "internal": false,
+        "archivedAt": null,
+        "metadata": {
+          "info": "CANARY_META_d4e5f6a7b8c90123"
+        },
+        "pendingPermissions": [],
+        "activeTurn": {
+          "turnId": "turn_bg_1",
+          "startedAt": 1797927700000
+        }
+      },
+      {
+        "id": "agt_canary_ws_bg_03",
+        "serverId": "srv-alpha",
+        "provider": "opencode",
+        "title": "Workspace background CANARY_TITLE_7f3c91a2e4b8d056",
+        "cwd": "/synthetic/work/ws-bg",
+        "background": false,
+        "workspaceBackground": true,
+        "internal": false,
+        "archivedAt": null,
+        "pendingPermissions": [],
+        "activeTurn": {
+          "turnId": "turn_wsbg_1",
+          "startedAt": 1797927700000
+        }
+      },
+      {
+        "id": "agt_canary_internal_04",
+        "serverId": "srv-alpha",
+        "provider": "cursor",
+        "title": "Internal helper CANARY_DISPLAY_f0e1d2c3b4a59687",
+        "cwd": "/synthetic/work/internal",
+        "background": false,
+        "workspaceBackground": false,
+        "internal": true,
+        "archivedAt": null,
+        "pendingPermissions": [],
+        "activeTurn": {
+          "turnId": "turn_int_1",
+          "startedAt": 1797927700000
+        }
+      },
+      {
+        "id": "agt_canary_archived_05",
+        "serverId": "srv-alpha",
+        "provider": "gemini",
+        "title": "Archived CANARY_PROMPT_889900aabbccddee",
+        "cwd": "/synthetic/work/archived",
+        "background": false,
+        "workspaceBackground": false,
+        "internal": false,
+        "archivedAt": "2026-12-22T00:00:00.000Z",
+        "pendingPermissions": [],
+        "activeTurn": null
+      }
+    ],
+    "poisoned_hook_sequences": [
+      {
+        "name": "multi_permission_and_complete",
+        "agent_id": "agt_canary_visible_01",
+        "server_id": "srv-alpha",
+        "provider": "claude",
+        "steps": [
+          {
+            "kind": "agent.turn.before",
+            "turnId": "turn_seq_1",
+            "ts": 1797927700000,
+            "prompt": "CANARY_PROMPT_889900aabbccddee",
+            "title": "CANARY_TITLE_7f3c91a2e4b8d056",
+            "cwd": "/synthetic/CANARY_CWD_91ab22cd33ef4401",
+            "metadata": {
+              "m": "CANARY_META_d4e5f6a7b8c90123"
+            },
+            "expect": {
+              "state": "working"
+            }
+          },
+          {
+            "kind": "permission.added",
+            "permissionId": "perm_1",
+            "ts": 1797927700100,
+            "expect": {
+              "state": "asking"
+            }
+          },
+          {
+            "kind": "permission.added",
+            "permissionId": "perm_2",
+            "ts": 1797927700200,
+            "expect": {
+              "state": "asking"
+            }
+          },
+          {
+            "kind": "permission.resolved",
+            "permissionId": "perm_1",
+            "ts": 1797927700300,
+            "active": true,
+            "expect": {
+              "state": "asking"
+            }
+          },
+          {
+            "kind": "permission.resolved",
+            "permissionId": "perm_2",
+            "ts": 1797927700400,
+            "active": true,
+            "expect": {
+              "state": "working"
+            }
+          },
+          {
+            "kind": "agent.turn.after",
+            "turnId": "turn_seq_1",
+            "outcome": {
+              "kind": "completed"
+            },
+            "ts": 1797927700500,
+            "expect": {
+              "state": "done",
+              "outcome": "success"
+            }
+          }
+        ]
+      },
+      {
+        "name": "failed_turn_with_poisoned_error",
+        "agent_id": "agt_canary_visible_01",
+        "server_id": "srv-alpha",
+        "provider": "claude",
+        "steps": [
+          {
+            "kind": "agent.turn.before",
+            "turnId": "turn_seq_2",
+            "ts": 1797927701000,
+            "prompt": "CANARY_PROMPT_889900aabbccddee",
+            "expect": {
+              "state": "working"
+            }
+          },
+          {
+            "kind": "agent.turn.after",
+            "turnId": "turn_seq_2",
+            "outcome": {
+              "kind": "failed",
+              "message": "Fatal CANARY_ERR_665544332211aabb"
+            },
+            "ts": 1797927701200,
+            "expect": {
+              "state": "failed",
+              "outcome": "failure"
+            }
+          }
+        ]
+      },
+      {
+        "name": "canceled_turn_never_done",
+        "agent_id": "agt_canary_visible_01",
+        "server_id": "srv-alpha",
+        "provider": "claude",
+        "steps": [
+          {
+            "kind": "agent.turn.before",
+            "turnId": "turn_seq_3",
+            "ts": 1797927702000,
+            "expect": {
+              "state": "working"
+            }
+          },
+          {
+            "kind": "agent.turn.after",
+            "turnId": "turn_seq_3",
+            "outcome": {
+              "kind": "canceled"
+            },
+            "ts": 1797927702200,
+            "expect": {
+              "state": "idle",
+              "outcome": "cancellation"
+            }
+          }
+        ]
+      },
+      {
+        "name": "stale_close_suppressed_after_resume",
+        "agent_id": "agt_canary_visible_01",
+        "server_id": "srv-alpha",
+        "provider": "claude",
+        "steps": [
+          {
+            "kind": "agent.turn.before",
+            "turnId": "turn_seq_4",
+            "ts": 1797927703000,
+            "expect": {
+              "state": "working"
+            }
+          },
+          {
+            "kind": "agent.closed",
+            "turnId": "turn_seq_3",
+            "ts": 1797927703100,
+            "expect": {
+              "emit": false
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "state_transition_invariants": {
+    "turn_start_to_working": true,
+    "multi_permission_stays_asking_until_empty": true,
+    "completed_to_done_success": true,
+    "failed_to_failed_failure": true,
+    "canceled_to_idle_cancellation_never_done": true,
+    "stale_close_after_resume_suppressed": true,
+    "exclude_background_workspace_internal_archived": true,
+    "heartbeat_working_seconds": 60,
+    "heartbeat_asking_seconds": 60,
+    "watchdog_working_seconds": 180,
+    "watchdog_asking_seconds": 600
+  }
+}

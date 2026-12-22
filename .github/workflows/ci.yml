@@ -84,9 +84,12 @@ jobs:
           python3 -c '
           import json
           manifest = json.load(open("plugin/orca-plugin.json"))
-          assert manifest.get("id") == "orca-pet-stage", manifest
+          assert manifest.get("id") == "bot-pet-stage", manifest
           assert manifest.get("manifestVersion") == 2, manifest
           json.load(open("plugin/tsconfig.json"))
+          paseo_manifest = json.load(open("paseo-plugin/paseo-plugin.json"))
+          assert paseo_manifest.get("id") == "bot-troupe-stage-bridge", paseo_manifest
+          json.load(open("paseo-plugin/tsconfig.json"))
           '
 
       - name: Check shell scripts (bash -n & shellcheck)
@@ -118,7 +121,9 @@ jobs:
           }
           declare module 'node:fs' {
             export function existsSync(p: string): boolean
-            export function lstatSync(p: string): { isFile(): boolean; isSymbolicLink(): boolean; size: number; mode: number }
+            export function lstatSync(p: string): { isFile(): boolean; isSymbolicLink(): boolean; isDirectory(): boolean; size: number; mode: number; uid: number; dev: number; ino: number }
+            export function statSync(p: string): { isFile(): boolean; isSymbolicLink(): boolean; isDirectory(): boolean; size: number; mode: number; uid: number; dev: number; ino: number }
+            export function realpathSync(p: string): string
             export function readFileSync(p: string | URL, enc?: any): any
             export function writeFileSync(p: string, data: any, opts?: any): void
             export function mkdirSync(p: string, opts?: any): any
@@ -131,8 +136,12 @@ jobs:
             export function tmpdir(): string
           }
           declare module 'node:path' {
+            export const sep: string
+            export function isAbsolute(p: string): boolean
             export function join(...parts: string[]): string
             export function dirname(p: string): string
+            export function relative(from: string, to: string): string
+            export function resolve(...parts: string[]): string
           }
           declare module 'orca' {
             export function atom<T>(keyOrInitial: any, initial?: T): any
@@ -189,3 +198,9 @@ jobs:
             plugin/src/panel.check.ts \
             plugin/src/worker.test.ts \
             plugin/src/panel.test.tsx
+
+      - name: Run Paseo plugin offline tests
+        run: node --experimental-strip-types --test paseo-plugin/test/adapter.test.ts
+
+      - name: Run Paseo cross-language conformance tests
+        run: node --experimental-strip-types tests/paseo-conformance/run-conformance.mjs

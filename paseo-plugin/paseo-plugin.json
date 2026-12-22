@@ -1,0 +1,8 @@
+{
+  "id": "bot-troupe-stage-bridge",
+  "name": "Bot Troupe Stage Bridge",
+  "description": "Server-only notification bridge from Paseo agents to Bot Troupe Stage over loopback HTTP.",
+  "requirements": {
+    "paseo": ">=0.22.2"
+  }
+}

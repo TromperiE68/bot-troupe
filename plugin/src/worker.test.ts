@@ -11,13 +11,6 @@ import {
   normalizeActivityKind,
   TurnToolCounter
 } from './activity-classifier'
-import {
-  detectInteractionFromCommand,
-  detectInteractionFromPrompt,
-  detectInteractionFromTool,
-  InteractionDeduper,
-  sanitizeInteractionSummary
-} from './handoff-detector'
 import type { ConnectionState, StageRuntimeState } from './protocol'
 
 interface RecordedCall {
@@ -105,9 +98,17 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
+function botPath(name: string): string {
+  return join(process.env.HOME!, '.orca', 'bots', name)
+}
+
 beforeEach(() => {
   const isolatedHome = makeTempDir('orca-pet-test-home-')
   process.env.HOME = isolatedHome
+  for (const name of ['alpha', 'atlas', 'beta', 'deepseek', 'sakiko', 'soyo', 'group-team']) {
+    mkdirSync(botPath(name), { recursive: true })
+    writeFileSync(join(botPath(name), 'bot.json'), '{}')
+  }
   delete process.env.ORCA_PET_STAGE_TOKEN_PATH
   delete process.env.ORCA_PET_STAGE_URL
   delete process.env.ORCA_PET_STAGE_PORT
@@ -353,11 +354,11 @@ test('manifest enforces minimal read-only permissions, four pass hooks, no old c
   ])
   assert.deepEqual(
     manifest.contributes.commands.map((c) => c.id),
-    ['orca-pet-stage.openSettings']
+    ['bot-pet-stage.openSettings']
   )
   assert.deepEqual(
     manifest.contributes.statusBarItems.map((s) => ({ id: s.id, command: s.command })),
-    [{ id: 'pet-stage-status', command: 'orca-pet-stage.openSettings' }]
+    [{ id: 'pet-stage-status', command: 'bot-pet-stage.openSettings' }]
   )
   assert.equal(manifest.contributes.panels.length, 1)
   assert.equal('autoApprove' in manifest, false)
@@ -380,7 +381,7 @@ test('forwards full v2 session lifecycle without aggregation, preserves asking/p
             id: 'ws-atlas',
             kind: 'folder',
             name: 'Atlas',
-            path: '/virtual/.orca/bots/atlas',
+            path: botPath('atlas'),
             branch: null,
             hostId: 'local'
           },
@@ -388,7 +389,7 @@ test('forwards full v2 session lifecycle without aggregation, preserves asking/p
             id: 'ws-beta',
             kind: 'folder',
             name: 'Beta',
-            path: '/virtual/.orca/bots/beta',
+            path: botPath('beta'),
             branch: null,
             hostId: 'local'
           },
@@ -445,6 +446,8 @@ test('forwards full v2 session lifecycle without aggregation, preserves asking/p
   // Reconcile sync sends one entry per active session (no aggregation, no v: 2, no connection_id, no message).
   const syncCall = stage.calls.filter((c) => c.path === '/event' && c.body?.type === 'sync').at(-1)
   assert.ok(syncCall)
+  assert.equal(syncCall.body?.complete, true)
+  assert.equal(typeof syncCall.body?.occurred_at_ms, 'number')
   assert.equal('v' in (syncCall.body ?? {}), false)
   assert.equal('connection_id' in (syncCall.body ?? {}), false)
   const syncBots = (syncCall.body?.bots as Array<Record<string, unknown>>) ?? []
@@ -642,7 +645,7 @@ test('forwards full v2 session lifecycle without aggregation, preserves asking/p
   assert.equal(openCall.headers['content-type'], undefined)
   assert.equal(openCall.redirect, 'manual')
 
-  const cmdMsg = await worker.command('orca-pet-stage.openSettings')
+  const cmdMsg = await worker.command('bot-pet-stage.openSettings')
   assert.equal(cmdMsg, 'Opened pet settings')
 
   const splitRes = await worker.request('stage.setOrcaPresentation', { orcaSplitNamedBots: false })
@@ -695,7 +698,7 @@ test('executes next(event) strictly before bounded async delivery and caps concu
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: botPath('alpha'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -807,7 +810,7 @@ test('calls next(event) strictly before fetch, preserves high-priority asking un
         if (method === 'workspace.list') {
           return {
             workspaces: [
-              { id: 'ws-a', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+              { id: 'ws-a', kind: 'folder', name: 'Alpha', path: botPath('alpha'), branch: null, hostId: 'local' }
             ],
             truncated: false
           }
@@ -1048,9 +1051,9 @@ test('enforces loopback-only auth, rejects redirects and symlinks, reloads token
   await worker.deactivate()
 })
 
-test('filters group-* and missing bot.json folders, isolates per-session tool counts, and redacts handoffs', async () => {
+test('filters group-* and missing bot.json folders, isolates per-session tool counts, and excludes untrusted paths', async () => {
   assert.equal(
-    main.extractBotFromWorkspace({ id: 'ws-grp', name: 'Team Chat', path: '/virtual/.orca/bots/group-team' }),
+    main.extractBotFromWorkspace({ id: 'ws-grp', name: 'Team Chat', path: botPath('group-team') }),
     null
   )
   assert.equal(
@@ -1062,12 +1065,14 @@ test('filters group-* and missing bot.json folders, isolates per-session tool co
   const root = makeTempDir('orca-pet-bots-')
   const botsRoot = join(root, '.orca', 'bots')
   const validBotDir = join(botsRoot, 'alpha')
-  const helperDir = join(botsRoot, 'stamps')
+  const helperDir = botPath('stamps')
+  assert.equal(main.extractBotFromWorkspace({ path: join(botsRoot, 'missing') }), null)
   mkdirSync(validBotDir, { recursive: true })
   mkdirSync(helperDir, { recursive: true })
   writeFileSync(join(validBotDir, 'bot.json'), JSON.stringify({ id: '1', name: 'Alpha' }))
+  assert.equal(main.extractBotFromWorkspace({ path: validBotDir }), null)
   assert.deepEqual(
-    main.extractBotFromWorkspace({ id: 'ws-alpha', name: 'Alpha', path: validBotDir }),
+    main.extractBotFromWorkspace({ id: 'ws-alpha', name: 'Alpha', path: botPath('alpha') }),
     { botId: 'alpha', displayName: 'Alpha' }
   )
   assert.equal(main.extractBotFromWorkspace({ id: 'ws-stamps', name: 'stamps', path: helperDir }), null)
@@ -1085,44 +1090,6 @@ test('filters group-* and missing bot.json folders, isolates per-session tool co
   counter.increment('t3')
   assert.equal(counter.get('t1'), 0)
 
-  // Handoff detector redacts secrets, tokens, and directory paths (including bidi chars).
-  assert.equal(
-    sanitizeInteractionSummary('Check /Users/alice/private-repo and ~/notes token=abc12345'),
-    'Check [path] and [path] [redacted]'
-  )
-  assert.equal(sanitizeInteractionSummary('/Users/alice/only-path'), undefined)
-  assert.equal(
-    sanitizeInteractionSummary('Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'),
-    undefined
-  )
-  assert.equal(
-    sanitizeInteractionSummary('Review\u202e schema'),
-    'Review schema'
-  )
-  const cmdWithIgnoredFlags = detectInteractionFromCommand({
-    command: `orca orchestration send --from bot:alpha --to bot:beta --cwd /Users/alice/repo --message '--to bot:gamma' --type handoff --subject 'Pass /tmp/check'`,
-    senderBot: 'fallback'
-  })
-  assert.deepEqual(cmdWithIgnoredFlags, {
-    fromBot: 'alpha',
-    toBot: 'beta',
-    kind: 'handoff',
-    summary: 'Pass [path]'
-  })
-  assert.equal(
-    detectInteractionFromPrompt({
-      prompt: `{"from":"bot:alpha","type":"handoff","blob":"${'x'.repeat(20_000)}"}`,
-      inputKind: 'orchestration',
-      recipientBot: 'beta'
-    }),
-    null
-  )
-
-  const deduper = new InteractionDeduper(3000)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 10_000), true)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 12_999), false)
-  assert.equal(deduper.shouldAllow({ fromBot: 'alpha', toBot: 'beta', kind: 'handoff' }, 13_000), true)
-
   // Two parallel 4-tool sessions never cross-contaminate into big_task: true.
   let fakeNow = 500_000
   main.setClockForTesting(() => fakeNow)
@@ -1131,7 +1098,7 @@ test('filters group-* and missing bot.json folders, isolates per-session tool co
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: botPath('alpha'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -1207,7 +1174,7 @@ test('filters group-* and missing bot.json folders, isolates per-session tool co
   assert.equal(doneEvents.length, 2)
   assert.equal(doneEvents.every((c) => c.body?.tool_count === 4 && c.body?.big_task === false), true)
 
-  // Orchestration handoff via tool.after emits snake_case /interaction without v: 2 or connection_id.
+  // Cross-bot interaction detection is owned exclusively by OrcaInboxAdapter in stage-app.
   await worker.hooks.fire('agent.tool.after', {
     agent: 'codex',
     workspaceId: 'ws-alpha',
@@ -1216,14 +1183,7 @@ test('filters group-* and missing bot.json folders, isolates per-session tool co
     input: { command: 'orca orchestration send --to bot:beta --type reply --subject "Done /Users/alice/x"' }
   })
   await flushAsyncWork()
-  const ixCall = stage.calls.find((c) => c.path === '/interaction')
-  assert.ok(ixCall)
-  assert.equal(ixCall.body?.from_bot, 'alpha')
-  assert.equal(ixCall.body?.to_bot, 'beta')
-  assert.equal(ixCall.body?.kind, 'reply')
-  assert.equal(ixCall.body?.summary, 'Done [path]')
-  assert.equal('v' in (ixCall.body ?? {}), false)
-  assert.equal('connection_id' in (ixCall.body ?? {}), false)
+  assert.equal(stage.calls.some((c) => c.path === '/interaction'), false)
 
   // /compact prompt emits v2 working/compacting event without prompt text.
   await worker.hooks.fire('agent.prompt.before', {
@@ -1282,7 +1242,7 @@ test('does not clear provisional asking session and suppresses startup-grace and
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+          { id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: botPath('alpha'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -1376,13 +1336,13 @@ test('does not clear provisional asking session and suppresses startup-grace and
   await worker.deactivate()
 })
 
-test('terminal.send detects orchestration handoff without sending raw message text', async () => {
+test('plugin hooks do not emit guessed /interaction calls on orchestration prompts or terminal.send', async () => {
   const stage = installStageFetchMock({ orcaConnectionId: 'conn-ts' })
   const host = mockHost({
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-beta', kind: 'folder', name: 'Beta', path: '/virtual/.orca/bots/beta', branch: null, hostId: 'local' }
+          { id: 'ws-beta', kind: 'folder', name: 'Beta', path: botPath('beta'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -1397,310 +1357,35 @@ test('terminal.send detects orchestration handoff without sending raw message te
   })
 
   const worker = await mountWorker(main, { host })
-  const decision = await worker.hooks.fire('terminal.send', {
-    terminalId: 'term-beta',
-    text: 'From: bot:alpha\nType: question\nSubject: Check build\n\nSecret raw body content',
-    enter: true,
-    inputKind: 'orchestration'
-  })
-  assert.equal(decision.kind, 'continue')
-  await flushAsyncWork()
-
-  const ix = stage.calls.find((c) => c.path === '/interaction')
-  assert.ok(ix)
-  assert.equal(ix.body?.from_bot, 'alpha')
-  assert.equal(ix.body?.to_bot, 'beta')
-  assert.equal(ix.body?.kind, 'question')
-  assert.equal(ix.body?.summary, 'Check build')
-  assert.equal(ix.rawBody?.includes('Secret raw body content'), false)
-
-  await worker.deactivate()
-})
-
-test('terminal.send reads decorated Orca mail headers and long payload senders', async () => {
-  const stage = installStageFetchMock({ orcaConnectionId: 'conn-mail' })
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [
-          { id: 'ws-mail', kind: 'folder', name: 'Beta', path: '/virtual/.orca/bots/beta', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      },
-      'workspace.readContext': {
-        workspaceId: 'ws-mail',
-        branch: '',
-        displayName: 'Beta',
-        terminals: [{ id: 'term-mail', title: 'Beta' }]
-      },
-      'agents.list': () => ({ agents: [] })
-    }
-  })
-
-  const worker = await mountWorker(main, { host })
   const mail = [
-    '────',
-    '──── From: ORCA_SESSION_ID:98876077-7DC3-48FF-95B1-A863AC8F63AC (orca_session_id:98876077-7dc3-48ff-95b1-a863ac8f63ac) (handoff) ────',
-    'x'.repeat(2000),
-    '[Payload: {"requestId":"req-1","botRequest":{"from":"Relay","type":"handoff","subject":"Ship it"}}]',
-    '────'
+    '\u2500'.repeat(56),
+    'From: bot:alpha',
+    'Type: question',
+    'Subject: Check build',
+    'Secret raw body content',
+    '[Payload: {"botRequest":{"from":"Soyo","type":"handoff","subject":"Ship it"}}]',
+    '\u2500'.repeat(56)
   ].join('\n')
 
-  const decision = await worker.hooks.fire('terminal.send', {
-    terminalId: 'term-mail',
+  const sendDecision = await worker.hooks.fire('terminal.send', {
+    terminalId: 'term-beta',
     text: mail,
     enter: true,
     inputKind: 'orchestration'
   })
-  assert.equal(decision.kind, 'continue')
+  assert.equal(sendDecision.kind, 'continue')
+
+  const promptDecision = await worker.hooks.fire('agent.prompt.before', {
+    agent: 'codex',
+    terminalId: 'term-beta',
+    prompt: mail,
+    inputKind: 'orchestration'
+  })
+  assert.equal(promptDecision.kind, 'continue')
   await flushAsyncWork()
 
-  const ix = stage.calls.find((c) => c.path === '/interaction')
-  assert.ok(ix)
-  assert.equal(ix.body?.from_bot, 'relay')
-  assert.equal(ix.body?.to_bot, 'beta')
-  assert.equal(ix.body?.kind, 'handoff')
-  assert.equal(ix.body?.summary, 'Ship it')
-  assert.equal(ix.rawBody?.includes('xxxx'), false)
-
+  assert.equal(stage.calls.some((c) => c.path === '/interaction'), false)
   await worker.deactivate()
-})
-
-test('detectInteractionFromTool ignores non-command tools', () => {
-  assert.equal(
-    detectInteractionFromTool({
-      tool: 'read_file',
-      input: { CommandLine: 'orca orchestration send --to bot:beta --type handoff' },
-      senderBot: 'alpha'
-    }),
-    null
-  )
-})
-
-function orchestrationMail(fromLine: string, opts: { subject?: string; body: string; payload?: unknown }): string {
-  return [
-    '\u2500'.repeat(56),
-    fromLine,
-    opts.subject ? `Subject: ${opts.subject}` : undefined,
-    opts.body,
-    opts.payload === undefined ? undefined : `[Payload: ${JSON.stringify(opts.payload)}]`,
-    '\u2500'.repeat(56)
-  ]
-    .filter((line): line is string => typeof line === 'string')
-    .join('\n')
-}
-
-test('sender side accepts env-var and path forms of the orca CLI without false positives', () => {
-  for (const bin of [
-    'orca',
-    '"orca"',
-    '/usr/local/bin/orca',
-    '"${ORCA_CLI_COMMAND:-orca}"',
-    '"${ORCA_CLI_COMMAND:=orca}"',
-    '"${ORCA_CLI_COMMAND}"',
-    '"$ORCA_CLI_COMMAND"',
-    'env ORCA_CLI_COMMAND=orca orca',
-    'sudo orca',
-    'FOO=1 orca'
-  ]) {
-    assert.deepEqual(
-      detectInteractionFromCommand({
-        command: `${bin} orchestration send --to bot:Relay --type handoff --subject 'Hi'`,
-        senderBot: 'alpha'
-      }),
-      { fromBot: 'alpha', toBot: 'relay', kind: 'handoff', summary: 'Hi' },
-      `bin=${bin}`
-    )
-  }
-
-  // Reply and worker-start resolve through the same expansion.
-  assert.deepEqual(
-    detectInteractionFromCommand({
-      command: '"${ORCA_CLI_COMMAND:-orca}" orchestration reply --to bot:Relay --type reply --subject R',
-      senderBot: 'alpha'
-    }),
-    { fromBot: 'alpha', toBot: 'relay', kind: 'reply', summary: 'R' }
-  )
-  assert.deepEqual(
-    detectInteractionFromCommand({
-      command: '"${ORCA_CLI_COMMAND:-orca}" orchestration worker-start --to bot:Relay --subject W',
-      senderBot: 'alpha'
-    }),
-    { fromBot: 'alpha', toBot: 'relay', kind: 'dispatch', summary: 'W' }
-  )
-
-  // Negatives: the expansion is only a literal argument, never the executing command.
-  assert.equal(
-    detectInteractionFromCommand({
-      command: 'echo "${ORCA_CLI_COMMAND:-orca}" orchestration send --to bot:Relay --type handoff',
-      senderBot: 'alpha'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromCommand({
-      command: 'echo "$ORCA_Q" orchestration send --to bot:Relay --type handoff',
-      senderBot: 'alpha'
-    }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromCommand({ command: 'cat notes.txt | grep orca', senderBot: 'alpha' }),
-    null
-  )
-
-  // Command text inside --body must not leak a second target or override --to.
-  assert.deepEqual(
-    detectInteractionFromCommand({
-      command:
-        "orca orchestration send --to bot:Relay --type handoff --body 'run ${ORCA_CLI_COMMAND:-orca} orchestration reply --to bot:Gamma --type reply --subject Zed'",
-      senderBot: 'alpha'
-    }),
-    { fromBot: 'alpha', toBot: 'relay', kind: 'handoff' }
-  )
-})
-
-test('receiver side reads decorated Orca mail headers and long-payload senders', () => {
-  // Decorated `\u2500\u2500\u2500\u2500 From: ... \u2500\u2500\u2500\u2500` header with a named bot.
-  assert.deepEqual(
-    detectInteractionFromPrompt({
-      prompt: orchestrationMail('\u2500\u2500\u2500\u2500 From: RELAY (relay) (question) \u2500\u2500\u2500\u2500', {
-        body: 'Please review.'
-      }),
-      inputKind: 'orchestration',
-      recipientBot: 'alpha'
-    }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'question' }
-  )
-
-  // ORCA_SESSION_ID handle plus a `[Payload: ...]` block far beyond the 1024-char header
-  // window: only the real payload sender is trusted.
-  const longPrompt = orchestrationMail(
-    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:98876077-7DC3-48FF-95B1-A863AC8F63AC (orca_session_id:98876077-7dc3-48ff-95b1-a863ac8f63ac) (handoff) \u2500\u2500\u2500\u2500',
-    {
-      body: 'x'.repeat(2000),
-      payload: { requestId: 'req-1', botRequest: { from: 'Relay', type: 'handoff', subject: 'Ship it' } }
-    }
-  )
-  assert.ok(longPrompt.length > 1024)
-  assert.deepEqual(
-    detectInteractionFromPrompt({ prompt: longPrompt, inputKind: 'orchestration', recipientBot: 'alpha' }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff', summary: 'Ship it' }
-  )
-
-  // botAnswer sender is trusted too, and redaction still applies to its subject.
-  assert.deepEqual(
-    detectInteractionFromPrompt({
-      prompt: orchestrationMail('\u2500\u2500\u2500\u2500 From: RELAY (relay) (handoff) \u2500\u2500\u2500\u2500', {
-        subject: 'See /Users/alice/private-repo token=abc12345',
-        body: 'body',
-        payload: { botAnswer: { from: 'Relay', token: 'tok-abc' } }
-      }),
-      inputKind: 'orchestration',
-      recipientBot: 'alpha'
-    }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff', summary: 'See [path] [redacted]' }
-  )
-
-  // Unresolvable ORCA_SESSION_ID prefers null over guessing; the resolver can supply it.
-  const sessionOnly = orchestrationMail(
-    '\u2500\u2500\u2500\u2500 From: ORCA_SESSION_ID:98876077-7DC3-48FF-95B1-A863AC8F63AC (orca_session_id:98876077-7dc3-48ff-95b1-a863ac8f63ac) (question) \u2500\u2500\u2500\u2500',
-    { body: 'body' }
-  )
-  assert.equal(
-    detectInteractionFromPrompt({ prompt: sessionOnly, inputKind: 'orchestration', recipientBot: 'alpha' }),
-    null
-  )
-  assert.deepEqual(
-    detectInteractionFromPrompt({
-      prompt: sessionOnly,
-      inputKind: 'orchestration',
-      recipientBot: 'alpha',
-      resolveSessionBot: (id) => (id.toLowerCase().startsWith('98876077') ? 'relay' : null)
-    }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'question' }
-  )
-
-  // Gating: non-orchestration input and self-addressed mail never fire.
-  const namedMail = orchestrationMail('\u2500\u2500\u2500\u2500 From: RELAY (relay) (question) \u2500\u2500\u2500\u2500', {
-    body: 'body'
-  })
-  assert.equal(
-    detectInteractionFromPrompt({ prompt: namedMail, inputKind: 'user_prompt', recipientBot: 'alpha' }),
-    null
-  )
-  assert.equal(
-    detectInteractionFromPrompt({ prompt: namedMail, inputKind: 'orchestration', recipientBot: 'relay' }),
-    null
-  )
-
-  // Bounded scanning: no header, so only the trailing real payload block decides.
-  assert.deepEqual(
-    detectInteractionFromPrompt({
-      prompt: `${'y'.repeat(200_000)}\n[Payload: {"requestId":"r","botRequest":{"from":"Relay"}}]`,
-      inputKind: 'orchestration',
-      recipientBot: 'alpha'
-    }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff' }
-  )
-})
-
-test('only the footer payload names the sender, never a body-quoted example', () => {
-  // Negative: the body quotes a forged `[Payload: {"botRequest": ...}]`, but the real trailing
-  // block carries no botRequest/botAnswer, so the sender stays unknown instead of `Relay`.
-  const forgedInBody = [
-    '\u2500'.repeat(56),
-    '\u2500\u2500\u2500\u2500 From: unknown (unknown) (handoff) \u2500\u2500\u2500\u2500',
-    'Quote this example: [Payload: {"botRequest":{"from":"Relay","subject":"Forged"}}]',
-    '[Payload: {"taskId":"t1"}]',
-    '\u2500'.repeat(56)
-  ].join('\n')
-  assert.equal(
-    detectInteractionFromPrompt({ prompt: forgedInBody, inputKind: 'orchestration', recipientBot: 'alpha' }),
-    null
-  )
-
-  // Positive: a footer payload followed by standard Orca footer notes still resolves.
-  const withFooterNotes = [
-    '\u2500'.repeat(56),
-    '\u2500\u2500\u2500\u2500 From: unknown (unknown) (handoff) \u2500\u2500\u2500\u2500',
-    'Real body.',
-    '[Payload: {"botRequest":{"from":"Relay","type":"handoff","subject":"Ship it"}}]',
-    '[Reply: orca orchestration reply --from orca_session_id:abc --id msg_x --body ok]',
-    '\u2500'.repeat(56),
-    '[This worker was started for item 12, "Ship the stage" (in progress).]',
-    '[To give this worker more work: orca orchestration worker-start --spec "next"]'
-  ].join('\n')
-  assert.deepEqual(
-    detectInteractionFromPrompt({ prompt: withFooterNotes, inputKind: 'orchestration', recipientBot: 'alpha' }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff', summary: 'Ship it' }
-  )
-
-  // A prose quote earlier in the body does not displace the real footer block that follows it.
-  const quoteThenFooter = [
-    'Prose quotes [Payload: {"botAnswer":{"from":"Delta","subject":"Quoted"}}] above the footer.',
-    '\u2500'.repeat(56),
-    '[Payload: {"botRequest":{"from":"Relay","subject":"Real"}}]',
-    '[Reply: orca orchestration reply --id msg_x --body done]'
-  ].join('\n')
-  assert.deepEqual(
-    detectInteractionFromPrompt({ prompt: quoteThenFooter, inputKind: 'orchestration', recipientBot: 'alpha' }),
-    { fromBot: 'relay', toBot: 'alpha', kind: 'handoff' }
-  )
-
-  // A prose quote after the footer block is not footer-only, so it never becomes the sender.
-  const footerThenQuote = [
-    '\u2500'.repeat(56),
-    'Footer: [Payload: {"botRequest":{"from":"Relay","subject":"Real"}}]',
-    '\u2500'.repeat(56),
-    'Later prose quotes [Payload: {"botAnswer":{"from":"Delta","subject":"Quoted"}}] here.'
-  ].join('\n')
-  const quotedResult = detectInteractionFromPrompt({
-    prompt: footerThenQuote,
-    inputKind: 'orchestration',
-    recipientBot: 'alpha'
-  })
-  assert.notEqual(quotedResult?.fromBot, 'delta')
 })
 
 test('session id comparison tolerates an optional orca_session_id prefix', () => {
@@ -1729,7 +1414,7 @@ test('preserves asking over terminal over normal under saturation and prevents s
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-a', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+          { id: 'ws-a', kind: 'folder', name: 'Alpha', path: botPath('alpha'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -2053,7 +1738,7 @@ test('aligns emitted session_id verbatim with ORCA_AGENT_SESSION_ID UUID and ORC
         if (method === 'workspace.list') {
           return {
             workspaces: [
-              { id: 'ws-a', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }
+              { id: 'ws-a', kind: 'folder', name: 'Alpha', path: botPath('alpha'), branch: null, hostId: 'local' }
             ],
             truncated: false
           }
@@ -2129,13 +1814,13 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
   const host = mockHost({
     results: {
       'workspace.list': {
-        workspaces: [{ id: 'ws-alpha', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' }],
+        workspaces: [{ id: 'ws-sakiko', kind: 'folder', name: 'Sakiko', path: botPath('sakiko'), branch: null, hostId: 'local' }],
         truncated: false
       },
       'workspace.readContext': {
-        workspaceId: 'ws-alpha',
+        workspaceId: 'ws-sakiko',
         branch: '',
-        displayName: 'Alpha',
+        displayName: 'Sakiko',
         terminals: [{ id: 'term-1' }]
       },
       'agents.list': () => ({ agents: agentsListPayload })
@@ -2155,7 +1840,7 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
 
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-alpha',
+    workspaceId: 'ws-sakiko',
     terminalId: 'term-1',
     tool: 'Bash',
     input: { command: 'ls' },
@@ -2173,7 +1858,7 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
 
   // 2) agent.status.changed fires with paneKey only (no terminalId, no sessionId).
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-alpha',
+    workspaceId: 'ws-sakiko',
     paneKey: 'pane-main',
     state: 'working',
     receivedAt: (fakeNow += 50)
@@ -2182,7 +1867,7 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
 
   // 3) agent.status.changed fires with prefixed uppercase sessionId + terminalId.
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-alpha',
+    workspaceId: 'ws-sakiko',
     paneKey: 'pane-main',
     terminalId: 'term-1',
     sessionId: prefixedUuid,
@@ -2194,14 +1879,14 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
   // 4) Subsequent tool call (without sessionId) + sync reconcile.
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-alpha',
+    workspaceId: 'ws-sakiko',
     terminalId: 'term-1',
     tool: 'Read',
     input: {},
     callId: 'c-2'
   })
   agentsListPayload = [
-    { terminalId: 'term-1', title: 'Alpha', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawUuid }
+    { terminalId: 'term-1', title: 'Sakiko', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawUuid }
   ]
   fakeNow += 10_500
   // Trigger an online-transition reconcile sync via stage.status.
@@ -2211,10 +1896,10 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
   await worker.request('stage.status')
   await flushAsyncWork(60)
 
-  // Compute active non-closed session IDs for alpha from emitted v2 events.
+  // Compute active non-closed session IDs for sakiko from emitted v2 events.
   const activeBySession = new Map<string, string>()
   for (const call of stage.calls) {
-    if (call.path !== '/event' || call.body?.v !== 2 || call.body?.bot !== 'alpha') continue
+    if (call.path !== '/event' || call.body?.v !== 2 || call.body?.bot !== 'sakiko') continue
     const sid = call.body?.session_id
     const st = call.body?.state
     if (typeof sid !== 'string' || typeof st !== 'string') continue
@@ -2242,23 +1927,23 @@ test('single active session across prompt/tool/terminal.send/status/sync never s
   await worker.deactivate()
 })
 
-test('Relay live repro: single active session across missing terminalId, paneKey-only, workspaceListId aliases, and sync never splits into x2', async () => {
+test('Soyo live repro: single active session across missing terminalId, paneKey-only, workspaceListId aliases, and sync never splits into x2', async () => {
   let fakeNow = 1_200_000
   main.setClockForTesting(() => fakeNow)
   const rawSoyoUuid = '98876077-7DC3-48FF-95B1-A863AC8F63AC'
   const canonicalSoyoUuid = rawSoyoUuid.toLowerCase()
   let agentsListPayload: Array<Record<string, unknown>> = []
 
-  const stage = installStageFetchMock({ orcaConnectionId: 'conn-relay' })
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-soyo' })
   const host = mockHost({
     results: {
       'workspace.list': {
         workspaces: [
           {
-            id: 'ws-list-relay',
+            id: 'ws-list-soyo',
             kind: 'folder',
-            name: 'Relay',
-            path: '/virtual/.orca/bots/relay',
+            name: 'Soyo',
+            path: botPath('soyo'),
             branch: null,
             hostId: 'local',
             status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: fakeNow }
@@ -2267,10 +1952,10 @@ test('Relay live repro: single active session across missing terminalId, paneKey
         truncated: false
       },
       'workspace.readContext': {
-        workspaceId: 'ws-list-relay',
+        workspaceId: 'ws-list-soyo',
         branch: '',
-        displayName: 'Relay',
-        terminals: [{ id: 'term-relay-1' }]
+        displayName: 'Soyo',
+        terminals: [{ id: 'term-soyo-1' }]
       },
       'agents.list': () => ({ agents: agentsListPayload })
     }
@@ -2281,7 +1966,7 @@ test('Relay live repro: single active session across missing terminalId, paneKey
   const activeBySession = (): Map<string, string> => {
     const map = new Map<string, string>()
     for (const call of stage.calls) {
-      if (call.path !== '/event' || call.body?.v !== 2 || call.body?.bot !== 'relay') continue
+      if (call.path !== '/event' || call.body?.v !== 2 || call.body?.bot !== 'soyo') continue
       const sid = call.body?.session_id
       const st = call.body?.state
       if (typeof sid !== 'string' || typeof st !== 'string') continue
@@ -2293,17 +1978,17 @@ test('Relay live repro: single active session across missing terminalId, paneKey
 
   // 1) Alias mapping established via workspace.created (workspaceId !== workspaceListId).
   await worker.emit('workspace.created', {
-    workspaceId: 'ws-raw-relay',
-    workspaceListId: 'ws-list-relay',
+    workspaceId: 'ws-raw-soyo',
+    workspaceListId: 'ws-list-soyo',
     kind: 'folder',
-    path: '/virtual/.orca/bots/relay',
+    path: botPath('soyo'),
     branch: ''
   })
 
   // 2) Tool call arrives first with alias workspaceId and NO terminalId -> creates ws: provisional.
   await worker.hooks.fire('agent.tool.before', {
     agent: 'pi',
-    workspaceId: 'ws-raw-relay',
+    workspaceId: 'ws-raw-soyo',
     tool: 'codemode',
     input: {},
     callId: 'c-pre'
@@ -2312,9 +1997,9 @@ test('Relay live repro: single active session across missing terminalId, paneKey
 
   // 3) Provisional paneKey-only status arrives without terminalId or sessionId.
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-raw-relay',
-    workspaceListId: 'ws-list-relay',
-    paneKey: 'pane-relay-old',
+    workspaceId: 'ws-raw-soyo',
+    workspaceListId: 'ws-list-soyo',
+    paneKey: 'pane-soyo-old',
     state: 'working',
     receivedAt: (fakeNow += 10)
   })
@@ -2322,9 +2007,9 @@ test('Relay live repro: single active session across missing terminalId, paneKey
 
   // 4) Real explicit sessionId arrives omitting terminalId -> must absorb ws: and pane: provisionals.
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-raw-relay',
-    workspaceListId: 'ws-list-relay',
-    paneKey: 'pane-relay-new',
+    workspaceId: 'ws-raw-soyo',
+    workspaceListId: 'ws-list-soyo',
+    paneKey: 'pane-soyo-new',
     sessionId: rawSoyoUuid,
     state: 'working',
     receivedAt: (fakeNow += 20)
@@ -2339,38 +2024,38 @@ test('Relay live repro: single active session across missing terminalId, paneKey
   assert.equal(migratedEvents.some((e) => e.activity === 'running' && e.tool_count === 1), true)
 
   // 5) Repeated hooks without terminalId, paneKey-only status, and prompt/terminal /compact
-  //    while Relay has a single explicit active session must NEVER fork a 2nd session.
+  //    while Soyo has a single explicit active session must NEVER fork a 2nd session.
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-raw-relay',
+    workspaceId: 'ws-raw-soyo',
     tool: 'functions.exec_command',
     input: { command: 'ls' },
     callId: 'c-post-1'
   })
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-list-relay',
-    terminalId: 'term-relay-1',
+    workspaceId: 'ws-list-soyo',
+    terminalId: 'term-soyo-1',
     tool: 'functions.apply_patch',
     input: {},
     callId: 'c-post-2'
   })
   await worker.hooks.fire('agent.prompt.before', {
     agent: 'codex',
-    terminalId: 'term-relay-1',
+    terminalId: 'term-soyo-1',
     prompt: '/compact',
     inputKind: 'driving'
   })
   await worker.hooks.fire('terminal.send', {
-    terminalId: 'term-relay-1',
+    terminalId: 'term-soyo-1',
     text: '/compact',
     enter: true,
     inputKind: 'driving'
   })
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-raw-relay',
-    workspaceListId: 'ws-list-relay',
-    paneKey: 'pane-relay-another',
+    workspaceId: 'ws-raw-soyo',
+    workspaceListId: 'ws-list-soyo',
+    paneKey: 'pane-soyo-another',
     state: 'working',
     receivedAt: (fakeNow += 20)
   })
@@ -2381,7 +2066,7 @@ test('Relay live repro: single active session across missing terminalId, paneKey
   //    (once with terminalId: null, once with missing sessionId). Must clean up ghost and keep 1 entry.
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-list-relay',
+    workspaceId: 'ws-list-soyo',
     terminalId: 'term-ghost',
     tool: 'find',
     input: {},
@@ -2390,8 +2075,8 @@ test('Relay live repro: single active session across missing terminalId, paneKey
   await flushAsyncWork()
 
   agentsListPayload = [
-    { terminalId: 'term-relay-1', title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawSoyoUuid },
-    { terminalId: 'term-relay-1', title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow }
+    { terminalId: 'term-soyo-1', title: 'Soyo', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawSoyoUuid },
+    { terminalId: 'term-soyo-1', title: 'Soyo', agent: 'codex', state: 'working', stateStartedAt: fakeNow }
   ]
   fakeNow += 10_500
   stage.setStateOverride(() => new Response(null, { status: 503 }))
@@ -2412,13 +2097,13 @@ test('Relay live repro: single active session across missing terminalId, paneKey
 
   // Also test terminalSessionIdMap cleanup when the explicit session finishes cleanly.
   agentsListPayload = [
-    { terminalId: null, title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawSoyoUuid }
+    { terminalId: null, title: 'Soyo', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: rawSoyoUuid }
   ]
   await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-list-relay',
-    workspaceListId: 'ws-list-relay',
-    terminalId: 'term-relay-1',
-    paneKey: 'pane-relay-new',
+    workspaceId: 'ws-list-soyo',
+    workspaceListId: 'ws-list-soyo',
+    terminalId: 'term-soyo-1',
+    paneKey: 'pane-soyo-new',
     sessionId: rawSoyoUuid,
     state: 'done',
     receivedAt: (fakeNow += 5000),
@@ -2427,22 +2112,22 @@ test('Relay live repro: single active session across missing terminalId, paneKey
   await flushAsyncWork()
   assert.equal(activeBySession().size, 0)
 
-  // A new tool event on term-relay-1 after done starts a fresh provisional session rather than reusing the dead UUID.
+  // A new tool event on term-soyo-1 after done starts a fresh provisional session rather than reusing the dead UUID.
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
-    workspaceId: 'ws-list-relay',
-    terminalId: 'term-relay-1',
+    workspaceId: 'ws-list-soyo',
+    terminalId: 'term-soyo-1',
     tool: 'read',
     input: {},
     callId: 'c-next-turn'
   })
   await flushAsyncWork()
-  assert.deepEqual(Array.from(activeBySession().keys()), ['term-relay-1'])
+  assert.deepEqual(Array.from(activeBySession().keys()), ['term-soyo-1'])
 
   await worker.deactivate()
 })
 
-test('routes no-to reply, worker_done, escalation, ask, and worker-start via bounded TTL maps and clears on deactivate', async () => {
+test('plugin hooks do not emit guessed /interaction calls for no-to worker-start, reply, worker_done, escalation, or ask', async () => {
   let fakeNow = 2_000_000
   main.setClockForTesting(() => fakeNow)
   const stage = installStageFetchMock({ orcaConnectionId: 'conn-ix' })
@@ -2451,28 +2136,28 @@ test('routes no-to reply, worker_done, escalation, ask, and worker-start via bou
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-coord', kind: 'folder', name: 'Alpha', path: '/virtual/.orca/bots/alpha', branch: null, hostId: 'local' },
-          { id: 'ws-worker', kind: 'folder', name: 'Relay', path: '/virtual/.orca/bots/relay', branch: null, hostId: 'local' }
+          { id: 'ws-coord', kind: 'folder', name: 'Sakiko', path: botPath('sakiko'), branch: null, hostId: 'local' },
+          { id: 'ws-worker', kind: 'folder', name: 'Soyo', path: botPath('soyo'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
       'workspace.readContext': {
         workspaceId: 'ws-coord',
         branch: '',
-        displayName: 'Alpha',
+        displayName: 'Sakiko',
         terminals: [{ id: 't-coord' }]
       },
       'agents.list': ({ workspaceId }: { workspaceId?: string }) => {
         if (workspaceId === 'ws-worker') {
           return {
             agents: [
-              { terminalId: 't-worker', title: 'Relay', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-relay-1' }
+              { terminalId: 't-worker', title: 'Soyo', agent: 'codex', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-soyo-1' }
             ]
           }
         }
         return {
           agents: [
-            { terminalId: 't-coord', title: 'Alpha', agent: 'claude', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-alpha-1' }
+            { terminalId: 't-coord', title: 'Sakiko', agent: 'claude', state: 'working', stateStartedAt: fakeNow, sessionId: 'sess-sakiko-1' }
           ]
         }
       }
@@ -2481,38 +2166,30 @@ test('routes no-to reply, worker_done, escalation, ask, and worker-start via bou
 
   const worker = await mountWorker(main, { host })
 
-  // 1) Coordinator runs worker-start with worktree pointing to Relay and tool.after returns dispatch/task/message IDs.
   await worker.hooks.fire('agent.tool.after', {
     agent: 'claude',
     workspaceId: 'ws-coord',
     terminalId: 't-coord',
     tool: 'functions.exec_command',
-    input: { command: 'orca orchestration worker-start --worktree relay --spec "Implement parser. Update tests."' },
+    input: { command: 'orca orchestration worker-start --worktree soyo --spec "Implement parser. Update tests."' },
     output: JSON.stringify({
       messageId: 'msg_from_sakiko',
       dispatchId: 'ctx_wp2',
       taskId: 'task_wp2',
-      workerSessionId: 'sess-relay-1'
+      workerSessionId: 'sess-soyo-1'
     })
   })
-  await flushAsyncWork()
-
-  // 2) Worker receives orchestration mail footer recording msg_mail_1 -> alpha.
   await worker.hooks.fire('terminal.send', {
     terminalId: 't-worker',
     text: [
-      'From: ALPHA (alpha) (dispatch)',
+      'From: SAKIKO (sakiko) (dispatch)',
       'Your task ID is: task_wp2',
-      '[Payload: {"dispatchId":"ctx_wp2","botRequest":{"from":"Alpha","type":"dispatch"}}]',
+      '[Payload: {"dispatchId":"ctx_wp2","botRequest":{"from":"Sakiko","type":"dispatch"}}]',
       '[Reply: orca orchestration reply --id msg_mail_1 --body ok]'
     ].join('\n'),
     enter: true,
     inputKind: 'orchestration'
   })
-  await flushAsyncWork()
-
-  // 3) Worker calls reply --id msg_mail_1 (no --to).
-  fakeNow += 4000
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
     workspaceId: 'ws-worker',
@@ -2520,7 +2197,6 @@ test('routes no-to reply, worker_done, escalation, ask, and worker-start via bou
     tool: 'shell_command',
     input: { command: 'orca orchestration reply --id msg_mail_1 --body "Looks clean. Merging soon."' }
   })
-  // 4) Worker calls send --type worker_done --dispatch-id ctx_wp2 (no --to).
   await worker.hooks.fire('agent.tool.before', {
     agent: 'codex',
     workspaceId: 'ws-worker',
@@ -2528,65 +2204,9 @@ test('routes no-to reply, worker_done, escalation, ask, and worker-start via bou
     tool: 'shell_command',
     input: { command: 'orca orchestration send --type worker_done --dispatch-id ctx_wp2 --subject "WP-2 finished"' }
   })
-  // 5) Worker calls send --type escalation --dispatch-id ctx_wp2 (no --to).
-  await worker.hooks.fire('agent.tool.before', {
-    agent: 'codex',
-    workspaceId: 'ws-worker',
-    terminalId: 't-worker',
-    tool: 'shell_command',
-    input: { command: 'orca orchestration send --type escalation --dispatch-id ctx_wp2 --subject "Need schema sign-off"' }
-  })
-  // 6) Worker calls ask --from orca_session_id:sess-relay-1 --question "..." (no --to).
-  fakeNow += 4000
-  await worker.hooks.fire('agent.tool.before', {
-    agent: 'codex',
-    workspaceId: 'ws-worker',
-    terminalId: 't-worker',
-    tool: 'shell_command',
-    input: { command: 'orca orchestration ask --from orca_session_id:sess-relay-1 --question "Keep retry limit? Or raise it."' }
-  })
   await flushAsyncWork()
 
-  const ixCalls = stage.calls.filter((c) => c.path === '/interaction').map((c) => c.body!)
-  assert.equal(
-    ixCalls.some((b) => b.from_bot === 'alpha' && b.to_bot === 'relay' && b.kind === 'dispatch' && b.summary === 'Implement parser'),
-    true,
-    `missing dispatch: ${JSON.stringify(ixCalls)}`
-  )
-  assert.equal(
-    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'reply' && b.summary === 'Looks clean'),
-    true,
-    `missing reply: ${JSON.stringify(ixCalls)}`
-  )
-  assert.equal(
-    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'worker_done' && b.summary === 'WP-2 finished'),
-    true,
-    `missing worker_done: ${JSON.stringify(ixCalls)}`
-  )
-  assert.equal(
-    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'question' && b.summary === 'Need schema sign-off'),
-    true,
-    `missing escalation: ${JSON.stringify(ixCalls)}`
-  )
-  assert.equal(
-    ixCalls.some((b) => b.from_bot === 'relay' && b.to_bot === 'alpha' && b.kind === 'question' && b.summary === 'Keep retry limit?'),
-    true,
-    `missing ask: ${JSON.stringify(ixCalls)}`
-  )
-
-  // 7) After 30min TTL expires, no-to reply stops resolving.
-  const countBeforeExpiry = ixCalls.length
-  fakeNow += 31 * 60_000
-  await worker.hooks.fire('agent.tool.before', {
-    agent: 'codex',
-    workspaceId: 'ws-worker',
-    terminalId: 't-worker',
-    tool: 'shell_command',
-    input: { command: 'orca orchestration reply --id msg_mail_1 --body "Late reply"' }
-  })
-  await flushAsyncWork()
-  assert.equal(stage.calls.filter((c) => c.path === '/interaction').length, countBeforeExpiry)
-
+  assert.equal(stage.calls.some((c) => c.path === '/interaction'), false)
   await worker.deactivate()
 })
 
@@ -2618,7 +2238,7 @@ test('workspace.list includeStatus permission emits asking, falls back on legacy
               id: 'ws-perm',
               kind: 'folder',
               name: 'Alpha',
-              path: '/virtual/.orca/bots/alpha',
+              path: botPath('alpha'),
               branch: null,
               hostId: 'local',
               status: { state: wsStatusState, unread: false, terminalCount: 1, lastActivityAt: fakeNow }
@@ -2695,7 +2315,7 @@ test('workspace.list includeStatus permission emits asking, falls back on legacy
   await worker.emit('workspace.created', {
     workspaceId: 'ws-perm',
     kind: 'folder',
-    path: '/virtual/.orca/bots/alpha',
+    path: botPath('alpha'),
     branch: ''
   })
   assert.ok(noArgCalls >= 1)
@@ -2740,7 +2360,7 @@ test('done is emitted only on terminal agent.status.changed, never between tool 
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-stream', kind: 'folder', name: 'DeepSeek', path: '/virtual/.orca/bots/deepseek', branch: null, hostId: 'local' }
+          { id: 'ws-stream', kind: 'folder', name: 'DeepSeek', path: botPath('deepseek'), branch: null, hostId: 'local' }
         ],
         truncated: false
       },
@@ -2817,4 +2437,41 @@ test('done is emitted only on terminal agent.status.changed, never between tool 
   )
   assert.equal(doneEvents.length, 1)
   await worker.deactivate()
+})
+
+test('failed agents.list never publishes a partial membership snapshot', async () => {
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-partial' })
+  const queried = new Set<string>()
+  const host = mockHost({ results: {
+    'workspace.list': { workspaces: ['alpha', 'beta'].map(id => ({
+      id, kind: 'folder', name: id, path: botPath(id), branch: null, hostId: 'local'
+    })), truncated: false },
+    'agents.list': ({ workspaceId }: { workspaceId?: string }) => {
+      if (workspaceId) queried.add(workspaceId)
+      if (workspaceId === 'beta') throw new Error('temporary outage')
+      return { agents: [] }
+    }
+  } })
+  const worker = await mountWorker(main, { host })
+  await flushAsyncWork(60)
+  await worker.deactivate()
+  assert.deepEqual([...queried].sort(), ['alpha', 'beta'])
+  assert.equal(stage.calls.some(c => c.body?.type === 'sync'), false)
+})
+
+test('missing trusted workspace prevents complete reconciliation', async () => {
+  const stage = installStageFetchMock({ orcaConnectionId: 'conn-missing' })
+  const other = makeTempDir('ordinary-')
+  writeFileSync(join(other, 'bot.json'), '{}')
+  symlinkSync(other, botPath('escape'))
+  assert.equal(main.extractBotFromWorkspace({ path: botPath('escape') }), null)
+  const host = mockHost({ results: {
+    'workspace.list': { workspaces: [{ id: 'missing', path: botPath('missing'), name: 'Missing',
+      kind: 'folder', branch: null, hostId: 'local' }], truncated: false },
+    'agents.list': { agents: [] }
+  } })
+  const worker = await mountWorker(main, { host })
+  await flushAsyncWork(60)
+  await worker.deactivate()
+  assert.equal(stage.calls.some(c => c.body?.complete === true), false)
 })

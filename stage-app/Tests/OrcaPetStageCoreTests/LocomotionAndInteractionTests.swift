@@ -125,7 +125,7 @@ struct LocomotionAndInteractionTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "alpha": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 100, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
+                "sakiko": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 100, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -134,16 +134,16 @@ struct LocomotionAndInteractionTests {
         let smWalk = StageStateMachine(config: cfg, stageWidth: 1200.0, stateStore: store)
         smWalk.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
         var t: Double = 20_000.0
-        smWalk.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
+        smWalk.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: t)
 
         // Trigger a ~60pt stroll naturally by waiting past activeStrollPauseSec (6-14s).
         var observedWalkGait = false
         var maxObservedSpeed = 0.0
-        var prevX = try #require(smWalk.bots["alpha"]?.anchoredX)
+        var prevX = try #require(smWalk.bots["sakiko"]?.anchoredX)
         for _ in 0..<180 {
             t += 0.1
             smWalk.tick(dt: 0.1, now: t)
-            if let st = smWalk.bots["alpha"], st.isMoving {
+            if let st = smWalk.bots["sakiko"], st.isMoving {
                 let speed = abs(st.anchoredX - prevX) / 0.1
                 maxObservedSpeed = max(maxObservedSpeed, speed)
                 #expect(st.locomotionGait == .walking)
@@ -151,7 +151,7 @@ struct LocomotionAndInteractionTests {
                 #expect(st.preferredExtendedKey == "walking-right" || st.preferredExtendedKey == "walking-left")
                 observedWalkGait = true
             }
-            prevX = smWalk.bots["alpha"]?.anchoredX ?? prevX
+            prevX = smWalk.bots["sakiko"]?.anchoredX ?? prevX
         }
         #expect(observedWalkGait == true)
         #expect(maxObservedSpeed > 0.0 && maxObservedSpeed <= 55.0)
@@ -305,30 +305,30 @@ struct LocomotionAndInteractionTests {
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
         var t: Double = 40_000.0
 
-        sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
-        sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: .reading, now: t)
-        sm.handleEvent(bot: "gamma", state: .working, origin: .orca, activity: .thinking, now: t)
+        sm.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "soyo", state: .working, origin: .orca, activity: .reading, now: t)
+        sm.handleEvent(bot: "tomori", state: .working, origin: .orca, activity: .thinking, now: t)
 
-        let first = try #require(sm.handleInteraction(fromBot: "alpha", toBot: "beta", kind: .handoff, summary: "First", durationSec: 4.0, now: t))
-        #expect(sm.bots["alpha"]?.activeInteractionId == first.id)
-        #expect(sm.bots["alpha"]?.interactionRole == .sender)
-        #expect(sm.bots["beta"]?.interactionRole == .receiver)
+        let first = try #require(sm.handleInteraction(fromBot: "sakiko", toBot: "soyo", kind: .handoff, summary: "First", durationSec: 4.0, now: t))
+        #expect(sm.bots["sakiko"]?.activeInteractionId == first.id)
+        #expect(sm.bots["sakiko"]?.interactionRole == .sender)
+        #expect(sm.bots["soyo"]?.interactionRole == .receiver)
 
-        // Second distinct interaction involving busy alpha must enqueue rather than overwrite first.
-        _ = sm.handleInteraction(fromBot: "alpha", toBot: "gamma", kind: .dispatch, summary: "Second", durationSec: 6.0, now: t + 0.1)
-        #expect(sm.bots["alpha"]?.activeInteractionId == first.id)
-        #expect(sm.queuedInteractions(for: "alpha").count == 1)
+        // Second distinct interaction involving busy sakiko must enqueue rather than overwrite first.
+        _ = sm.handleInteraction(fromBot: "sakiko", toBot: "tomori", kind: .dispatch, summary: "Second", durationSec: 6.0, now: t + 0.1)
+        #expect(sm.bots["sakiko"]?.activeInteractionId == first.id)
+        #expect(sm.queuedInteractions(for: "sakiko").count == 1)
 
         // Duplicate pair+kind must dedupe cleanly.
-        _ = sm.handleInteraction(fromBot: "alpha", toBot: "gamma", kind: .dispatch, summary: "Dup", durationSec: 6.0, now: t + 0.2)
-        #expect(sm.queuedInteractions(for: "alpha").count == 1)
+        _ = sm.handleInteraction(fromBot: "sakiko", toBot: "tomori", kind: .dispatch, summary: "Dup", durationSec: 6.0, now: t + 0.2)
+        #expect(sm.queuedInteractions(for: "sakiko").count == 1)
 
         // Step smoothly in 0.1s ticks so bots settle and phase advances during first interaction.
         for _ in 0..<12 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        #expect(sm.bots["alpha"]?.interactionCue?.phase == .send)
+        #expect(sm.bots["sakiko"]?.interactionCue?.phase == .send)
 
         // Advance past first interaction expiry (4.0s) in 0.1s ticks -> queued second interaction auto-starts!
         for _ in 0..<32 {
@@ -338,14 +338,14 @@ struct LocomotionAndInteractionTests {
         let activeAfter = sm.activeInteractions(now: t)
         let hasActiveDispatch = activeAfter.contains(where: { interaction in
             interaction.kind == .dispatch
-                && interaction.fromBot == "alpha"
-                && interaction.toBot == "gamma"
+                && interaction.fromBot == "sakiko"
+                && interaction.toBot == "tomori"
         })
         #expect(hasActiveDispatch)
-        #expect(sm.queuedInteractions(for: "alpha").isEmpty)
-        #expect(sm.bots["alpha"]?.interactionRole == .sender)
-        #expect(sm.bots["gamma"]?.interactionRole == .receiver)
-        #expect(sm.bots["alpha"]?.preferredExtendedKey == "dispatch")
+        #expect(sm.queuedInteractions(for: "sakiko").isEmpty)
+        #expect(sm.bots["sakiko"]?.interactionRole == .sender)
+        #expect(sm.bots["tomori"]?.interactionRole == .receiver)
+        #expect(sm.bots["sakiko"]?.preferredExtendedKey == "dispatch")
     }
 
     @Test("5) StageSecondaryMotionProfile yields distinct bounded profiles per state and zeroes completely when reduceMotion == true")
@@ -408,8 +408,8 @@ struct LocomotionAndInteractionTests {
         }
         // Trigger one-shot transition/handoff (same baseAnimation == .idle) and confirm frameIndex resets to 0 then clamps at 3.
         _ = sm.handleEvent(bot: "codex", state: .working, origin: .orca, activity: .coding, now: t)
-        _ = sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: .reading, now: t)
-        _ = sm.handleInteraction(fromBot: "codex", toBot: "beta", kind: .handoff, summary: "One shot", durationSec: 4.0, now: t)
+        _ = sm.handleEvent(bot: "soyo", state: .working, origin: .orca, activity: .reading, now: t)
+        _ = sm.handleInteraction(fromBot: "codex", toBot: "soyo", kind: .handoff, summary: "One shot", durationSec: 4.0, now: t)
 
         // Confirm preferredExtendedKey switched to handoff starting from frame 0.
         if let st = sm.bots["codex"], !st.isMoving {
@@ -474,8 +474,8 @@ struct LocomotionAndInteractionTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "alpha": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 160, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true),
-                "beta": PetPlacement(anchorX: 460, anchorY: 10, roamRadius: 160, relativeEdge: "left", relativeOffsetX: 460, relativeOffsetY: 10, isRelativeToOrca: true)
+                "sakiko": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 160, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true),
+                "soyo": PetPlacement(anchorX: 460, anchorY: 10, roamRadius: 160, relativeEdge: "left", relativeOffsetX: 460, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -484,8 +484,8 @@ struct LocomotionAndInteractionTests {
         let sm = StageStateMachine(config: cfg, stageWidth: 1200.0, stateStore: store)
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
         var t: Double = 70_000.0
-        sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
-        sm.handleEvent(bot: "beta", state: .working, origin: .orca, activity: .reading, now: t)
+        sm.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "soyo", state: .working, origin: .orca, activity: .reading, now: t)
 
         // Advance through multiple stroll choices and confirm both bots stroll within their roamRadius
         // without repelling or enforcing >= 132pt separation from each other.
@@ -493,7 +493,7 @@ struct LocomotionAndInteractionTests {
         for _ in 0..<600 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
-            if let s = sm.bots["alpha"], let y = sm.bots["beta"] {
+            if let s = sm.bots["sakiko"], let y = sm.bots["soyo"] {
                 #expect(abs(s.anchoredTargetX - 300.0) <= 160.5)
                 #expect(abs(y.anchoredTargetX - 460.0) <= 160.5)
                 if abs(s.anchoredTargetX - y.anchoredTargetX) < 132.0 {
@@ -513,7 +513,7 @@ struct LocomotionAndInteractionTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "alpha": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 100, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
+                "sakiko": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 100, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -527,14 +527,14 @@ struct LocomotionAndInteractionTests {
         )
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
         var t: Double = 80_000.0
-        sm.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: t)
+        sm.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: t)
 
-        // Wait until alpha picks a stroll target and starts walking with frameIndex > 0.
+        // Wait until sakiko picks a stroll target and starts walking with frameIndex > 0.
         var startedWalking = false
         for _ in 0..<200 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
-            if let st = sm.bots["alpha"],
+            if let st = sm.bots["sakiko"],
                st.locomotionGait == .walking,
                abs(st.anchoredTargetX - st.anchoredX) > 15.0,
                st.frameIndex >= 1 {
@@ -548,7 +548,7 @@ struct LocomotionAndInteractionTests {
         for _ in 0..<10 {
             t += 0.001
             sm.tick(dt: 0.001, now: t)
-            let st = try #require(sm.bots["alpha"])
+            let st = try #require(sm.bots["sakiko"])
             #expect(st.isMoving == true)
             #expect(st.locomotionGait == .walking)
             #expect(st.animation == .runningLeft || st.animation == .runningRight)
@@ -566,7 +566,7 @@ struct LocomotionAndInteractionTests {
         let store = PetStateStore(fileURL: dir.appendingPathComponent("state.json"))
         store.save(PersistedStageState(
             placements: [
-                "alpha": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 100, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
+                "sakiko": PetPlacement(anchorX: 300, anchorY: 10, roamRadius: 100, relativeEdge: "left", relativeOffsetX: 300, relativeOffsetY: 10, isRelativeToOrca: true)
             ],
             hiddenBots: [],
             peekEdges: [:]
@@ -594,8 +594,8 @@ struct LocomotionAndInteractionTests {
 
         var tN: Double = 90_000.0
         var tL: Double = 90_000.0
-        smNative.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: tN)
-        smLegacy.handleEvent(bot: "alpha", state: .working, origin: .orca, activity: .coding, now: tL)
+        smNative.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: tN)
+        smLegacy.handleEvent(bot: "sakiko", state: .working, origin: .orca, activity: .coding, now: tL)
 
         var sawNativeStart = false
         var sawLegacyStart = false
@@ -604,23 +604,23 @@ struct LocomotionAndInteractionTests {
             tL += 0.1
             smNative.tick(dt: 0.1, now: tN)
             smLegacy.tick(dt: 0.1, now: tL)
-            if smNative.bots["alpha"]?.locomotionGait == .walking { sawNativeStart = true }
-            if smLegacy.bots["alpha"]?.locomotionGait == .walking { sawLegacyStart = true }
+            if smNative.bots["sakiko"]?.locomotionGait == .walking { sawNativeStart = true }
+            if smLegacy.bots["sakiko"]?.locomotionGait == .walking { sawLegacyStart = true }
             if sawNativeStart && sawLegacyStart { break }
         }
         #expect(sawNativeStart && sawLegacyStart)
 
         // Advance one 0.16s tick while walking: native (0.14s * 1.0) advances, legacy (0.14s * 1.45 = 0.203s) holds frame if freshly entered.
-        let nBefore = try #require(smNative.bots["alpha"]?.frameIndex)
-        let nElapsedBefore = try #require(smNative.bots["alpha"]?.frameElapsed)
-        let lElapsedBefore = try #require(smLegacy.bots["alpha"]?.frameElapsed)
+        let nBefore = try #require(smNative.bots["sakiko"]?.frameIndex)
+        let nElapsedBefore = try #require(smNative.bots["sakiko"]?.frameElapsed)
+        let lElapsedBefore = try #require(smLegacy.bots["sakiko"]?.frameElapsed)
         tN += 0.16
         tL += 0.16
         smNative.tick(dt: 0.16, now: tN)
         smLegacy.tick(dt: 0.16, now: tL)
         if nElapsedBefore == 0.0 && lElapsedBefore == 0.0 {
-            #expect((smNative.bots["alpha"]?.frameIndex ?? 0) != nBefore)
-            #expect((smLegacy.bots["alpha"]?.frameElapsed ?? 0.0) >= 0.15)
+            #expect((smNative.bots["sakiko"]?.frameIndex ?? 0) != nBefore)
+            #expect((smLegacy.bots["sakiko"]?.frameElapsed ?? 0.0) >= 0.15)
         }
 
         // Crisp walking secondary motion: zero scale distortion and zero directional tilt.

@@ -1,6 +1,6 @@
 {
   "manifestVersion": 2,
-  "id": "orca-pet-stage",
+  "id": "bot-pet-stage",
   "name": "AI Pet Stage",
   "version": "1.1.0",
   "description": "Lightweight Orca bridge plugin for AI Pet Stage: forwards non-blocking session lifecycle and cross-bot handoff events and shows a minimal status card.",
@@ -53,7 +53,7 @@
     ],
     "commands": [
       {
-        "id": "orca-pet-stage.openSettings",
+        "id": "bot-pet-stage.openSettings",
         "title": "Open Pet Settings"
       }
     ],
@@ -63,7 +63,7 @@
         "alignment": "right",
         "icon": "bot",
         "text": "Pets",
-        "command": "orca-pet-stage.openSettings",
+        "command": "bot-pet-stage.openSettings",
         "tooltip": "AI Pet Stage status (click to open pet settings)"
       }
     ],
