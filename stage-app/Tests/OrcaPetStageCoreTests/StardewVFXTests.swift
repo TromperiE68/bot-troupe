@@ -313,27 +313,27 @@ struct StardewVFXTests {
 
     @Test("Cross-bot StageHelper --handoff / POST /interaction preserves orca: namespace and drives live two-phase choreography")
     func testCrossBotOrcaNamespaceHandoffEndToEnd() throws {
-        // 1. HookAdapterParser preserves `orca:alpha` & `orca:delta`, defaults source to `orca`, rejects equivalent self-handoff.
+        // 1. HookAdapterParser preserves `orca:sakiko` & `orca:mutsumi`, defaults source to `orca`, rejects equivalent self-handoff.
         let parsed = HookAdapterParser.parse(
-            arguments: ["--handoff", "orca:alpha", "orca:delta", "handoff", "交给你跟进"],
+            arguments: ["--handoff", "orca:sakiko", "orca:mutsumi", "handoff", "交给你跟进"],
             environment: [:]
         )
         guard case .success(.handoff(let handoffArgs)) = parsed else {
             Issue.record("Expected --handoff with orca: endpoints to parse")
             return
         }
-        #expect(handoffArgs.fromBot == "orca:alpha")
-        #expect(handoffArgs.toBot == "orca:delta")
+        #expect(handoffArgs.fromBot == "orca:sakiko")
+        #expect(handoffArgs.toBot == "orca:mutsumi")
         #expect(handoffArgs.source == "orca")
         #expect(handoffArgs.kind == .handoff)
 
-        #expect(HookAdapterParser.parse(arguments: ["--handoff", "orca:alpha", "alpha"], environment: [:]) == .failure(.invalidHandoff))
+        #expect(HookAdapterParser.parse(arguments: ["--handoff", "orca:sakiko", "sakiko"], environment: [:]) == .failure(.invalidHandoff))
 
-        // 2. StageRouteDispatcher POST /interaction + SessionStore preserve `orca:alpha` / `orca:delta` (never flatten to `orca-alpha`).
+        // 2. StageRouteDispatcher POST /interaction + SessionStore preserve `orca:sakiko` / `orca:mutsumi` (never flatten to `orca-sakiko`).
         let clock = ManualSessionClock(wallMs: 60_000_000, continuousMs: 10_000)
         let store = SessionStore(clock: clock, initialOrcaSplitNamedBots: true)
         _ = store.beginPendingHandshake(harness: .orca, connectionId: "orca-live-ix", hookWrittenAtMs: 59_999_000)
-        for (bot, sid) in [("alpha", "sess-alpha"), ("delta", "sess-delta")] {
+        for (bot, sid) in [("sakiko", "sess-sakiko"), ("mutsumi", "sess-mutsumi")] {
             _ = store.ingest(
                 event: Event(
                     source: .orca,
@@ -366,8 +366,8 @@ struct StardewVFXTests {
         )
 
         let body = try JSONSerialization.data(withJSONObject: [
-            "fromBot": "orca:alpha",
-            "toBot": "orca:delta",
+            "fromBot": "orca:sakiko",
+            "toBot": "orca:mutsumi",
             "kind": "handoff",
             "summary": "交给你跟进",
             "durationSec": 6.0
@@ -386,35 +386,35 @@ struct StardewVFXTests {
 
         let snap = store.snapshot()
         #expect(snap.activeInteractions.count == 1)
-        #expect(snap.activeInteractions[0].fromBot == "orca:alpha")
-        #expect(snap.activeInteractions[0].toBot == "orca:delta")
+        #expect(snap.activeInteractions[0].fromBot == "orca:sakiko")
+        #expect(snap.activeInteractions[0].toBot == "orca:mutsumi")
 
-        // 3. StageStateMachine matches live `orca:alpha` & `orca:delta` directly (zero phantom `orca:orca-*` bots)
+        // 3. StageStateMachine matches live `orca:sakiko` & `orca:mutsumi` directly (zero phantom `orca:orca-*` bots)
         //    and plays sender handoff + receiver Stage 1 waving -> Stage 2 reply at 68%.
         var t = 60_000.0
         let sm = StageStateMachine(config: .default, stageWidth: 1200.0)
         sm.updateOrcaFrame(CGRect(x: 0, y: 0, width: 1200, height: 800))
         sm.applySnapshot(snap, now: t)
 
-        #expect(sm.bots["orca:orca-alpha"] == nil)
-        #expect(sm.bots["orca:orca-delta"] == nil)
+        #expect(sm.bots["orca:orca-sakiko"] == nil)
+        #expect(sm.bots["orca:orca-mutsumi"] == nil)
         let activeIx = sm.activeInteractions(now: t)
         #expect(activeIx.count == 1)
-        #expect(activeIx[0].fromBot == "orca:alpha")
-        #expect(activeIx[0].toBot == "orca:delta")
-        #expect(sm.bots["orca:alpha"]?.interactionRole == .sender)
-        #expect(sm.bots["orca:alpha"]?.preferredExtendedKey == "handoff")
-        #expect(sm.bots["orca:delta"]?.interactionRole == .receiver)
-        #expect(sm.bots["orca:delta"]?.animation == .waving)
-        #expect(sm.bots["orca:delta"]?.preferredExtendedKey == nil)
+        #expect(activeIx[0].fromBot == "orca:sakiko")
+        #expect(activeIx[0].toBot == "orca:mutsumi")
+        #expect(sm.bots["orca:sakiko"]?.interactionRole == .sender)
+        #expect(sm.bots["orca:sakiko"]?.preferredExtendedKey == "handoff")
+        #expect(sm.bots["orca:mutsumi"]?.interactionRole == .receiver)
+        #expect(sm.bots["orca:mutsumi"]?.animation == .waving)
+        #expect(sm.bots["orca:mutsumi"]?.preferredExtendedKey == nil)
 
-        // Advance past 68% arrival (6.0 * 0.68 = 4.08s) -> Delta enters reply pose & shows reply bubble.
+        // Advance past 68% arrival (6.0 * 0.68 = 4.08s) -> Mutsumi enters reply pose without fabricated text.
         for _ in 0..<42 {
             t += 0.1
             sm.tick(dt: 0.1, now: t)
         }
-        #expect(sm.bots["orca:delta"]?.preferredExtendedKey == "reply")
-        #expect(sm.bots["orca:delta"]?.bubble?.kind == .interaction)
+        #expect(sm.bots["orca:mutsumi"]?.preferredExtendedKey == "reply")
+        #expect(sm.bots["orca:mutsumi"]?.bubble == nil)
     }
 
     @Test("AnimationActivityLevel defaults to calm medium, scales cadence across tiers, and off freezes pets statically in place")

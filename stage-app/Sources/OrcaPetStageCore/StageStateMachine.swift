@@ -489,6 +489,7 @@ public final class StageStateMachine: @unchecked Sendable {
     private static let recentClickEchoWindowSec: Double = 15.0
     private var activeInteractionsById: [String: ActiveInteractionRecord] = [:]
     private var pendingInteractionsByBot: [String: [StageInteraction]] = [:]
+    private var snapshotInteractionIds = Set<String>()
     private var scheduledReplyInteractionIds: Set<String> = []
     private var displayedActivityByBot: [String: (activity: BotActivityKind?, changedAt: Double)] = [:]
     private var activityHoldByBot: [String: (activity: BotActivityKind, holdUntil: Double)] = [:]
@@ -774,7 +775,7 @@ public final class StageStateMachine: @unchecked Sendable {
            !aliases.contains(slug) {
             aliases.append(slug)
         }
-        // Legacy flat slug entity id ("alpha") still matches canonical TTS bot ids ("orca:alpha").
+        // Legacy flat slug entity id ("sakiko") still matches canonical TTS bot ids ("orca:sakiko").
         if !trimmed.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix),
            let slug = BotIdNormalizer.normalize(trimmed),
            !HarnessIdNormalizer.isHarnessOrAlias(slug),
@@ -3052,6 +3053,10 @@ public final class StageStateMachine: @unchecked Sendable {
         if !summonedForInteractionIds.isEmpty && config.interactionEffectsEnabled {
             let isDesktopMode = (config.displayMode == .desktop)
             let visibleProjectedSet = Set(visibleEntityIds)
+            let explicitlyHiddenInDecision = Set(
+                (displayDecision?.entities ?? []).filter { !$0.visible }.map(\.entityId)
+            )
+            let canSummonPair = (displayDecision == nil) || (displayDecision?.windowDecision.orcaFrontmost == true)
             let resolvedLivePairs: [(from: String, to: String)] = liveSnapshotInteractions.compactMap { ix in
                 let f = resolveInteractionEntityId(ix.fromBot, orcaSplit: snapshot.orcaSplitNamedBots, projectedIds: descriptorIds)
                     ?? canonicalInteractionEntityId(ix.fromBot, orcaSplit: snapshot.orcaSplitNamedBots)
@@ -3065,7 +3070,13 @@ public final class StageStateMachine: @unchecked Sendable {
                     (pair.from == entityId && visibleProjectedSet.contains(pair.to))
                         || (pair.to == entityId && visibleProjectedSet.contains(pair.from))
                 }
-                let shouldShowSummoned = !globalSuppressed && globalVisible && (isDesktopMode || hasVisiblePartner)
+                let hasUnhiddenSummonedPartner = resolvedLivePairs.contains { pair in
+                    let partner = (pair.from == entityId) ? pair.to : ((pair.to == entityId) ? pair.from : nil)
+                    guard let partner else { return false }
+                    return summonedForInteractionIds.contains(partner) && !explicitlyHiddenInDecision.contains(partner)
+                }
+                let shouldShowSummoned = !globalSuppressed && globalVisible
+                    && (isDesktopMode || hasVisiblePartner || (canSummonPair && hasUnhiddenSummonedPartner))
                 let summonedReason = shouldShowSummoned
                     ? "interaction"
                     : (globalSuppressed ? globalReason : (!globalVisible ? globalReason : "partner_hidden"))
@@ -3264,10 +3275,12 @@ public final class StageStateMachine: @unchecked Sendable {
     ) {
         // Drop previous snapshot-owned interactions that vanished from the authoritative snapshot.
         let incomingIds = Set(summaries.map(\.id))
-        let staleIds = activeInteractionsById.compactMap { ixId, record -> String? in
-            guard record.interaction.source == "snapshot" else { return nil }
-            return incomingIds.contains(ixId) ? nil : ixId
+        let staleIds = snapshotInteractionIds.subtracting(incomingIds)
+        for key in Array(pendingInteractionsByBot.keys) {
+            pendingInteractionsByBot[key]?.removeAll { staleIds.contains($0.id) }
+            if pendingInteractionsByBot[key]?.isEmpty == true { pendingInteractionsByBot.removeValue(forKey: key) }
         }
+        snapshotInteractionIds = incomingIds
         for ixId in staleIds {
             if let removed = activeInteractionsById.removeValue(forKey: ixId) {
                 clearInteractionFields(ixId: ixId, ix: removed.interaction)
@@ -3295,13 +3308,12 @@ public final class StageStateMachine: @unchecked Sendable {
                 replySummary: item.replySummary,
                 startedAt: Double(item.startedAtMs) / 1000.0,
                 expiresAt: Double(item.expiresAtMs) / 1000.0,
-                source: "snapshot"
+                source: item.source
             )
             applyInteractionChoreography(
                 interaction: interaction,
                 language: language,
-                now: now,
-                isFromSnapshot: false
+                now: now
             )
         }
     }
@@ -3407,8 +3419,7 @@ public final class StageStateMachine: @unchecked Sendable {
         return applyInteractionChoreography(
             interaction: interaction,
             language: config.language,
-            now: now,
-            isFromSnapshot: false
+            now: now
         )
     }
 
@@ -3486,10 +3497,9 @@ public final class StageStateMachine: @unchecked Sendable {
                 source: item.source
             )
             applyInteractionChoreography(
-                interaction: rebased,
+                interaction: snapshotInteractionIds.contains(item.id) ? item : rebased,
                 language: config.language,
-                now: now,
-                isFromSnapshot: false
+                now: now
             )
         }
     }
@@ -3498,14 +3508,23 @@ public final class StageStateMachine: @unchecked Sendable {
     private func applyInteractionChoreography(
         interaction: StageInteraction,
         language: StageLanguage,
-        now: Double,
-        isFromSnapshot: Bool
+        now: Double
     ) -> StageInteraction {
         let fromId = interaction.fromBot
         let toId = interaction.toBot
         let ixId = interaction.id
         let kind = interaction.kind
         let dur = max(0.0, interaction.expiresAt - now)
+
+        // A timing guess must never hold a participant needed by a real event.
+        if interaction.source != "inferred" {
+            for botId in [fromId, toId] {
+                guard let id = bots[botId]?.activeInteractionId,
+                      let guess = activeInteractionsById[id]?.interaction, guess.source == "inferred" else { continue }
+                activeInteractionsById.removeValue(forKey: id)
+                clearInteractionFields(ixId: id, ix: guess)
+            }
+        }
 
         // Single-pet exclusive interaction lock: queue concurrent interactions cleanly instead of clobbering.
         let fromBusy = bots[fromId]?.activeInteractionId.map { $0 != ixId } ?? false
@@ -3526,7 +3545,7 @@ public final class StageStateMachine: @unchecked Sendable {
         if kind != .collab && dur > 0.0,
            let toState = bots[toId],
            !Self.isProtectedAskingState(toState),
-           !isFromSnapshot,
+           !interaction.replySummary.isEmpty,
            !scheduledReplyInteractionIds.contains(ixId) {
             scheduledReplyInteractionIds.insert(ixId)
             replyDueAt = now + (dur * Self.interactionReplyProgressThreshold)
@@ -3728,7 +3747,7 @@ public final class StageStateMachine: @unchecked Sendable {
             bots[toId] = toState
         }
 
-        // Real interactions show concise from-bubble immediately and schedule receiver reply synchronously at p ≈ 0.66,
+        // Real interactions show concise from-bubble immediately and schedule only supplied reply text at p ≈ 0.66,
         // never overwriting asking, waiting reminder, or unexpired TTS bubbles.
         if kind != .collab && dur > 0.0 {
             if var fromState = bots[fromId], canShowInteractionBubble(on: fromState, now: now) {
@@ -3829,6 +3848,7 @@ public final class StageStateMachine: @unchecked Sendable {
     }
 
     private func maybeTriggerInferredCollab(forStartingBot botB: String, now: Double) {
+        guard pendingInteractionsByBot.isEmpty else { return }
         guard (now - lastGlobalCollabAt) >= Self.collabGlobalCooldownSec else { return }
         guard bots[botB]?.activeInteractionId == nil else { return }
 
@@ -3871,6 +3891,7 @@ public final class StageStateMachine: @unchecked Sendable {
         activeInteractionsById.removeAll()
         pendingInteractionsByBot.removeAll()
         scheduledReplyInteractionIds.removeAll()
+        snapshotInteractionIds.removeAll()
     }
 
     private func clearInteractionFields(ixId: String, ix: StageInteraction) {
@@ -3927,9 +3948,7 @@ public final class StageStateMachine: @unchecked Sendable {
                     let protectionEnd = now + Self.interactionReceiverProtectionSec
                     toState.interactionProtectionUntil = max(toState.interactionProtectionUntil ?? 0.0, protectionEnd)
                     if canShowInteractionBubble(on: toState, now: now) {
-                        let replyText = !ix.replySummary.isEmpty
-                            ? ix.replySummary
-                            : ix.kind.naturalToReplyLabel(language: config.language, seed: ix.id)
+                        let replyText = ix.replySummary
                         if !replyText.isEmpty {
                             let exp = max(ix.expiresAt, protectionEnd)
                             toState.bubble = PetBubble(

@@ -13,7 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DEFAULT_LIVE_LABEL="com.local.orca-pet-stage"
-PLUGIN_ID="local.orca-pet-stage"
+PLUGIN_ID="local.bot-pet-stage"
 
 ISOLATED="${ORCA_PET_STAGE_ISOLATED:-0}"
 APP_INSTALL_DIR="${ORCA_PET_STAGE_ROOT:-}"

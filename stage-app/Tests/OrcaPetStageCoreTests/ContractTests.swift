@@ -156,8 +156,9 @@ struct ContractTests {
     func testHarnessRegistryAndFlags() {
         #expect(HarnessID.sevenTools.count == 7)
         #expect(HarnessID.firstClassHarnesses.count == 8)
-        #expect(HarnessID.allCases.count == 9)
+        #expect(HarnessID.allCases.count == 10)
         #expect(!HarnessID.sevenTools.contains(.orca))
+        #expect(!HarnessID.sevenTools.contains(.paseo))
         #expect(!HarnessID.sevenTools.contains(.external))
         #expect(HarnessID.orca.isOrca)
         #expect(HarnessID.external.isIsolatedExternal)

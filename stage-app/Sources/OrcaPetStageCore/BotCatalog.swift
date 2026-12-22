@@ -69,7 +69,7 @@ public enum BotIdNormalizer {
         return normalize(trimmed)
     }
 
-    /// Normalizes a cross-bot interaction endpoint (`"orca:alpha"`, `"alpha"`, `"codex"`).
+    /// Normalizes a cross-bot interaction endpoint (`"orca:sakiko"`, `"sakiko"`, `"codex"`).
     /// Preserves valid `"orca:<slug>"` namespace prefixes instead of flattening `:` into `-`.
     public static func normalizeInteractionEndpoint(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -83,7 +83,7 @@ public enum BotIdNormalizer {
     }
 
     /// Returns `true` when two normalized interaction endpoints refer to the exact same participant
-    /// (including `"orca:alpha"` vs bare `"alpha"`).
+    /// (including `"orca:sakiko"` vs bare `"sakiko"`).
     public static func areEquivalentInteractionEndpoints(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
         let lhsIsOrca = lhs.hasPrefix(HarnessIdNormalizer.orcaEntityPrefix)
@@ -274,6 +274,7 @@ public enum HarnessIdNormalizer {
         "orca": .orca,
         "orca-plugin": .orca,
         "orca_plugin": .orca,
+        "paseo": .paseo,
         "external": .external
     ]
 

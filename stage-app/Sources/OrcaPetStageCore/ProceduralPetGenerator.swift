@@ -563,6 +563,11 @@ public enum ProceduralPetGenerator {
         case .orca:
             fillRect(bx + 3, by + 1, 6, 1, pal.capTrim, 0.9)
             px(bx + 5, by + 2, pal.eyeShine, 0.9)
+        case .paseo:
+            fillRect(bx + 3, by + 1, 2, 1, pal.capTrim, 1.0)
+            fillRect(bx + 7, by + 1, 2, 1, pal.capTrim, 1.0)
+            px(bx + 5, by + 2, pal.eyeShine, 1.0)
+            px(bx + 6, by + 2, pal.eyeShine, 1.0)
         case .external:
             px(bx + 5, by + 1, pal.capTrim, 0.9)
             px(bx + 6, by + 1, pal.capTrim, 0.9)

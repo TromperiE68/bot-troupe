@@ -4,7 +4,7 @@
 
 **可视化多 Bot 协作的像素桌面舞台——让多个具名 Bot 的分工、委派、飞信与状态在桌面上实时演出。**
 
-**Bot Troupe**（`OrcaPetStage.app`）是一款原生 macOS 像素桌面舞台应用，核心聚焦多个具名 Bot 的实时协作演出，而非单纯的桌面电子宠物。当前已通过可选桥接插件接通 **Orca**，也可无需安装 Orca 独立接入 7 个本地 AI 编程工具；后续计划接入 **Paseo（`paseo-bots`）**、**OpenBot** 等多 Bot 协作平台（Windows 移植在其后）。
+**Bot Troupe**（`OrcaPetStage.app`）是一款原生 macOS 像素桌面舞台应用，核心聚焦多个具名 Bot 的实时协作演出，而非单纯的桌面电子宠物。当前已通过可选桥接插件接通 **Orca**，包含可选的 Phase 1 **Paseo** 服务端适配器，也可无需安装 Orca 独立接入 7 个本地 AI 编程工具；后续计划扩展 **Paseo（`paseo-bots`）**、**OpenBot** 等多 Bot 协作平台（Windows 移植在其后）。
 
 > 兼容说明：原名 **AI Pet Stage**（仓库已由 `TromperiE68/orca-pet-stage` 改名为 `TromperiE68/bot-troupe`，旧链接由 GitHub 自动重定向）。应用包名（`OrcaPetStage.app`）、Bundle ID（`com.local.orca-pet-stage`）、配置目录（`~/.config/orca-pet-stage/`）和数据目录（`~/.local/share/orca-pet-stage/`）保持不变，避免影响已有安装。
 
@@ -16,15 +16,15 @@
 
 ```bash
 # 独立编译并安装 Bot Troupe（默认不装 Orca 插件）
-./scripts/install.sh
+./orca-pet-stage/scripts/install.sh
 
 # 或直接从预编译 .app 包安装
-./scripts/install.sh --app-bundle /path/to/OrcaPetStage.app
+./orca-pet-stage/scripts/install.sh --app-bundle /path/to/OrcaPetStage.app
 
 # 预览并给已检测到的 AI 工具写入 Hook（可选 CLI 路径）
-python3 ./scripts/integrate-tools.py status
-python3 ./scripts/integrate-tools.py install all --dry-run
-python3 ./scripts/integrate-tools.py install all
+python3 ./orca-pet-stage/scripts/integrate-tools.py status
+python3 ./orca-pet-stage/scripts/integrate-tools.py install all --dry-run
+python3 ./orca-pet-stage/scripts/integrate-tools.py install all
 ```
 
 也可以在原生宠物设置窗口（`⌘,` 或点击菜单栏图标 → 设置… → 宠物）里操作接入。写入 Hook 前会先展示脱敏 diff 并保存 `0600` 私有备份。
@@ -40,7 +40,7 @@ python3 ./scripts/integrate-tools.py install all
 可选 Orca 桥接：如果本机使用 Orca（`>= 1.4.300`），显式开启即可：
 
 ```bash
-./scripts/install.sh --with-orca-plugin
+./orca-pet-stage/scripts/install.sh --with-orca-plugin
 ```
 
 `install.sh` 默认不安装、不启用也不批准 Orca 插件。即使加上 `--with-orca-plugin`，也不会自动批准权限指纹，需要在 Orca 内由用户手动审批。
@@ -50,16 +50,16 @@ python3 ./scripts/integrate-tools.py install all
 ```bash
 # 先撤销受管 Hook（及已安装的可选 Orca 插件），再移除程序文件。
 # 默认保留 config.json、state.json 和备份。
-./scripts/uninstall.sh
+./orca-pet-stage/scripts/uninstall.sh
 
 # 连同配置、状态、令牌、日志和备份一并删除
-./scripts/uninstall.sh --purge
+./orca-pet-stage/scripts/uninstall.sh --purge
 ```
 
 ## Stage v1.1 更新亮点
 
 - **31 行动作与状态规范**：主图 19 行 / 113 帧，并可选追加第二张图最多 12 行（合计 31 行 / 167 帧）；拆出独立 `waiting` 与 `running` 语义，由皮肤真实逐帧时长（`frameDurationsMs`）驱动，扩展动作缺失时逐级降级兼容。
-- **无需 TTS 的内建人格气泡**：`StageHelper say`、`notify-stage.sh --say` 与零依赖 stdio MCP 工具 `stage_say`（`StageHelper mcp`），让任意 Bot 说出简短自然的角色台词。TTS 保持纯可选扩展；`done`/`failed` 到达后才起算气泡停留（`max(bubbleDurationSec, 8s)`）与退场时间，且不会覆盖人格台词。
+- **无需 TTS 的内建人格气泡**：`StageHelper say`、`notify-stage.sh --say` 与零依赖 stdio MCP 工具 `stage_say`（`StageHelper mcp`）是 Bot 独立输出简短摘要/人设气泡的唯一标准接口，直连本机舞台且零外部依赖。语音播报（TTS）是完全可选的独立外挂（默认关闭）；离线、未安装或报错对气泡与全部核心功能零影响。`done`/`failed` 到达后才起算气泡停留（`max(bubbleDurationSec, 8s)`）与退场时间，不会覆盖人格台词。
 - **26 枚原创内嵌舞台 VFX**：星露谷风格透明表情气泡、工作道具、移动尘土、命中爆散，以及 4 枚跨 Bot 协作主道具（火漆信笺、丝带卷轴、翡翠印章、黄金公会勋章）。跨 Bot 演出为双向流程：发送方起手、道具飞行、68% 命中双段星芒爆散与接收方 `reply` 回应。
 - **行为设置**：新增 **舞台特效（`Stage Effects`）**（全局特效开关，遵循系统减弱动态效果）与 **动画活跃度（`Animation Activity`）**（`关闭静止` / `低` / `中` / `高`）。
 
@@ -81,7 +81,7 @@ python3 ./scripts/integrate-tools.py install all
 | Gemini CLI | `gemini-cli` / `gemini` | `~/.gemini/settings.json` | `BeforeAgent`、`BeforeTool`、`AfterTool`、`AfterAgent`、`PreCompress`、`Notification`（超时 `5000ms`），固定输出 `{}`，与 Antigravity 分开。 |
 | OpenCode | `opencode` / `opencode` | `~/.config/opencode/plugins/orca-pet-stage.js` | 非阻塞 ESM 插件，直接通过参数数组调用稳定助手（无 shell），转发会话、工具、授权、提问与文件编辑事件。 |
 
-Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugin` 安装的可选多 Bot 桥接扩展。未知或自定义来源隔离在 `external` 命名空间。
+Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugin` 安装的可选多 Bot 桥接扩展。Paseo（`paseo`）同样作为可选的 Phase 1 纯服务端后端适配器支持（不依赖 Orca，Phase 1 投影为单一聚合 Paseo 舞台实体，并对未认证重叠采取保守优先独立 CLI 策略，详见 [docs/paseo.md](./docs/paseo.md)）。未知或自定义来源隔离在 `external` 命名空间。
 
 ### 11 个内建桌面宿主预设
 
@@ -116,7 +116,7 @@ Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugi
     1. 显示位置：跟着对应的 AI 应用（默认）/ 一直在桌面上。
     2. 出场与停留：全局同时可见唯一桌宠上限（`1–20`，默认 `3`）、工作时出场方式（默认按需出场，可选工作时持续显示）以及任务结束后停留时长（`0–300` 秒，支持 `0` 秒立即退场与小数秒，默认 `6` 秒）；每个 Bot 与工具均可在行内弹层中单独覆盖或恢复「跟随全局」。
     3. 提示音：需要我时提醒（默认开）/ 完成时也提醒（默认关）。`44.1kHz` 16-bit 单声道 PCM 在内存中合成，不带外部音频文件。
-    4. 语音：关 / 系统语音（`AVSpeechSynthesizer`）/ 自定义…（本机回环 HTTP URL 或需本地确认的无 shell 直传参数命令）。
+    4. 语音：关（默认）/ 系统语音（`AVSpeechSynthesizer`）/ 自定义…（本机回环 HTTP URL 或需本地确认的无 shell 直传参数命令）。TTS 为完全可选的独立外挂，离线、未安装或报错对气泡与所有核心功能零影响。
     5. 动画活跃度：`关闭静止` / `低` / `中`（默认）/ `高`，按档位缩放漫步间隔、微动幅度、帧时长与特效节拍；关闭静止会冻结位移与帧动画并暂停全部舞台特效。
     6. 舞台特效：全局开关（默认开），控制星露谷风格状态气泡、工作道具与协作星光特效；系统减弱动态效果时自动停用，动画活跃度为关闭静止时临时暂停并保留原开关状态。
     7. 登录时启动：macOS 13+ `SMAppService.mainApp`。
@@ -144,21 +144,22 @@ Orca（`orca`）不计入上述 7 个工具，而是仅通过 `--with-orca-plugi
 
 ## 可选 Orca 桥接插件
 
-`plugin/` 提供可选插件 `local.orca-pet-stage`（要求 Orca `>= 1.4.300`）：
+`plugin/` 提供可选插件 `local.bot-pet-stage`（要求 Orca `>= 1.4.300`）：
 
 - 仅声明只读权限（`workspace:read`、`agent:read`）和 4 个 `onError: "pass"` 透传钩子（`agent.tool.before`、`agent.tool.after`、`agent.prompt.before`、`terminal.send`）。
 - 右侧栏面板仅保留：运行状态卡（已连接工具数、活跃会话数、持久错误提示）、打开宠物设置（`POST /ui/open-settings`，空请求体）与分开显示 Orca Bot 开关（`POST /orca/presentation`，仅提交布尔意图）。
 - 不会自行安装、自动批准权限、写 `config.json` 或跨会话聚合状态。
+- 传给 `POST /event` 的 `summary` 字段仅透传经过脱敏裁剪的任务标题（不含聊天正文或语音输出）。Bot 独立输出简短摘要/人设气泡统一走 `StageHelper say` / stdio MCP `stage_say`，不依赖任何 TTS 服务。
 
 ## 命令行与直接调用
 
 ```bash
 # 查看 Hook 状态（支持 --json）
-python3 ./scripts/integrate-tools.py status
+python3 ./orca-pet-stage/scripts/integrate-tools.py status
 
 # 为单个或全部已检测到的工具安装/卸载 Hook
-python3 ./scripts/integrate-tools.py install claude
-python3 ./scripts/integrate-tools.py uninstall all
+python3 ./orca-pet-stage/scripts/integrate-tools.py install claude
+python3 ./orca-pet-stage/scripts/integrate-tools.py uninstall all
 
 # 通过稳定安装路径手动上报状态、气泡或交接互动
 ~/.local/share/orca-pet-stage/bin/notify-stage.sh --bot my-agent --state working --activity coding --cwd-basename my-repo
@@ -186,16 +187,16 @@ python3 ./scripts/integrate-tools.py uninstall all
 
 ```bash
 # 离线单测、release 编译、Orca 插件校验、Hook 测试与可选 shellcheck/tsc
-./scripts/check.sh
+./orca-pet-stage/scripts/check.sh
 
 # 7 工具 Hook 安装器与 StageHelper 隔离测试（临时假 HOME + 本机回环监听）
-bash ./scripts/test-tools.sh
+bash ./orca-pet-stage/scripts/test-tools.sh
 
 # README 与 Swift 源码注册表一致性门禁
-bash ./scripts/test-docs.sh
+bash ./orca-pet-stage/scripts/test-docs.sh
 
 # 独立只读运行检查（不依赖 Orca；仅发送 GET /health 与 GET /state）
-./scripts/smoke.sh
+./orca-pet-stage/scripts/smoke.sh
 ```
 
 | 文档 | 内容 |
@@ -207,14 +208,17 @@ bash ./scripts/test-docs.sh
 | [docs/pets.md](./docs/pets.md) | 皮肤发现、`model-pets` 规范与安全校验 |
 | [docs/settings.md](./docs/settings.md) | 原生 3 页签设置窗与 TTS 信任确认 |
 | [docs/stage-v1.1.md](./docs/stage-v1.1.md) | Stage v1.1 31 行规范、人格气泡/MCP、26 枚 VFX、协作演出与设置 |
+| [docs/stage060-optimization.md](./docs/stage060-optimization.md) | v0.6 可回收皮肤包废纸篓事务、可折叠设置列表、基准数据、验证证据与 GitHub 调研记录 |
 | [docs/menu.md](./docs/menu.md) | 菜单栏图标、统一菜单、单实例与登录项 |
 | [docs/stage.md](./docs/stage.md) | 舞台投影、行走与静止姿态分离、叫回恢复 |
 | [docs/orca.md](./docs/orca.md) | 可选 Orca 桥接插件协议与错误诊断 |
+| [docs/paseo.md](./docs/paseo.md) | 可选 Paseo Phase 1 后端适配器、租约契约、重叠策略与限制 |
 | [docs/config.md](./docs/config.md) | `config.json` / `state.json` v2 结构与 v1 迁移 |
 | [docs/adapters.md](./docs/adapters.md) | `StageHelper` 钩子归一化与回环传输 |
 | [docs/release.md](./docs/release.md) | 独立安装、卸载、`model-pets` 清单与打包 |
 | [docs/security.md](./docs/security.md) | 安全架构、HTTP 路由矩阵与审计清单 |
 | [docs/acceptance.md](./docs/acceptance.md) | 离线门禁、独立与 Orca 验收矩阵及缺口登记规范 |
+| [docs/decisions-orca-pet-stage.md](./docs/decisions-orca-pet-stage.md) | v0.5.0 开源通用改进决策、三路契约、变更清单与通用验收方案 |
 
 ## 致谢
 

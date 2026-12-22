@@ -1488,9 +1488,13 @@ struct SettingsTests {
         #expect(HarnessAppIconCatalog.isAppInstalled(for: .orca, locator: locator) == true)
         #expect(HarnessAppIconCatalog.isAppInstalled(for: .geminiCLI, locator: locator) == false)
 
-        // Every first-class harness (and external) must resolve to a distinct pure-SwiftUI fallback icon.
-        let allFallbackIcons = HarnessID.allCases.map { HarnessAppIconCatalog.fallbackIcon(for: $0) }
-        #expect(Set(allFallbackIcons).count == HarnessID.allCases.count)
+        // Every non-Paseo harness (including external) has a distinct pure-SwiftUI fallback icon;
+        // `.paseo` intentionally reuses `.external` in Phase 1 to keep SettingsWindow.swift untouched.
+        let nonPaseoFallbackIcons = HarnessID.allCases
+            .filter { !$0.isPaseo }
+            .map { HarnessAppIconCatalog.fallbackIcon(for: $0) }
+        #expect(Set(nonPaseoFallbackIcons).count == nonPaseoFallbackIcons.count)
+        #expect(HarnessAppIconCatalog.fallbackIcon(for: .paseo) == .external)
         #expect(HarnessAppIconCatalog.fallbackIcon(for: .claudeCode) == .claudeCode)
         #expect(HarnessAppIconCatalog.fallbackIcon(for: .cursor) == .cursor)
         #expect(HarnessAppIconCatalog.fallbackIcon(for: .geminiCLI) == .geminiCLI)

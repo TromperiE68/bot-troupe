@@ -20,7 +20,7 @@ normalize_path() {
 
 DEFAULT_PORT="19882"
 DEFAULT_PLIST_LABEL="com.local.orca-pet-stage"
-PLUGIN_ID="local.orca-pet-stage"
+PLUGIN_ID="local.bot-pet-stage"
 
 HOME_NORM="$(normalize_path "${HOME:-}")"
 INSTALL_ROOT="$(normalize_path "${ORCA_PET_STAGE_ROOT:-${HOME_NORM}/.local/share/orca-pet-stage}")"

@@ -25,7 +25,8 @@ final class TTSClient {
     private let session: URLSession
     private let delegate = NoRedirectSessionDelegate()
     private var timer: DispatchSourceTimer?
-    private var currentIntervalMs: Int = 850
+    private var backoffPolicy = TTSPollBackoffPolicy()
+    private var currentIntervalMs: Int = TTSPollBackoffPolicy.idleIntervalMs
     private var isStarted: Bool = false
     private var isFastPolling: Bool = false
     private var fastPollGraceUntil: Double = 0.0
@@ -53,6 +54,8 @@ final class TTSClient {
     func start() {
         isStarted = true
         guard statusURL != nil else { return }
+        backoffPolicy.reset()
+        isFastPolling = false
         reschedule(intervalMs: effectiveIntervalMs())
         pollOnce()
     }
@@ -61,6 +64,9 @@ final class TTSClient {
         isStarted = false
         timer?.cancel()
         timer = nil
+        backoffPolicy.reset()
+        isFastPolling = false
+        currentIntervalMs = TTSPollBackoffPolicy.idleIntervalMs
         session.invalidateAndCancel()
     }
 
@@ -69,9 +75,13 @@ final class TTSClient {
         let next = Self.parseURL(raw, allowNonLoopback: allowNonLoopback)
         guard next != statusURL else { return }
         statusURL = next
+        backoffPolicy.reset()
+        isFastPolling = false
         if next == nil {
             timer?.cancel()
             timer = nil
+            fastPollGraceUntil = 0.0
+            currentIntervalMs = TTSPollBackoffPolicy.idleIntervalMs
             onStatus?(nil)
         } else if isStarted {
             reschedule(intervalMs: effectiveIntervalMs())
@@ -80,13 +90,27 @@ final class TTSClient {
     }
 
     /// Briefly boost polling cadence when a bot just finished or clicked to speak, then drop back to 850ms idle polling.
+    /// Explicitly resets offline backoff so user-triggered speech promptly re-checks `/status`.
     func boostPolling(forSeconds duration: Double = 8.0) {
+        guard statusURL != nil else { return }
         let now = Date().timeIntervalSince1970
         fastPollGraceUntil = max(fastPollGraceUntil, now + duration)
+        backoffPolicy.reset()
         updateCadence()
     }
 
+    /// Explicitly resets offline backoff and restores the normal polling interval.
+    func resetBackoff(pollImmediately: Bool = false) {
+        backoffPolicy.reset()
+        guard isStarted, statusURL != nil else { return }
+        updateCadence()
+        if pollImmediately {
+            pollOnce()
+        }
+    }
+
     /// Fast-polls while TTS is actively playing/synthesizing (or within brief boost window); idles at 850ms (< 1s) otherwise.
+    /// Does not reset offline backoff so repeated runtime sync calls cannot cause high-frequency GETs against an unreachable server.
     func setActivePlayback(_ playing: Bool) {
         isFastPolling = playing
         updateCadence()
@@ -94,10 +118,7 @@ final class TTSClient {
 
     private func effectiveIntervalMs() -> Int {
         let now = Date().timeIntervalSince1970
-        if isFastPolling || now < fastPollGraceUntil {
-            return 450
-        }
-        return 850
+        return backoffPolicy.intervalMs(isFastPolling: isFastPolling || now < fastPollGraceUntil)
     }
 
     private func updateCadence() {
@@ -131,6 +152,11 @@ final class TTSClient {
             }
             DispatchQueue.main.async {
                 self.inFlight = false
+                if parsed != nil {
+                    self.backoffPolicy.reset()
+                } else {
+                    self.backoffPolicy.recordFailure()
+                }
                 let active = (parsed?.playing ?? false) || (parsed?.synthesizing ?? false)
                 self.isFastPolling = active
                 self.updateCadence()
@@ -144,10 +170,11 @@ final class TTSClient {
         currentIntervalMs = intervalMs
         timer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: .main)
+        let leewayMs = intervalMs >= 2_000 ? 200 : (intervalMs >= 800 ? 80 : 50)
         t.schedule(
             deadline: .now() + .milliseconds(intervalMs),
             repeating: .milliseconds(intervalMs),
-            leeway: .milliseconds(intervalMs >= 800 ? 80 : 50)
+            leeway: .milliseconds(leewayMs)
         )
         t.setEventHandler { [weak self] in
             self?.pollOnce()

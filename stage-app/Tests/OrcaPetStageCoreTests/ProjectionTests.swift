@@ -294,9 +294,13 @@ struct ProjectionTests {
                 makeHarness(.orca, urgency: .asking, activity: .asking, sessions: [sCodexBot, sAlpha], namedBots: [namedCodex, namedAlpha], badgeCount: 2, activeCount: 2, connected: true, hostBinding: orcaBinding),
                 makeHarness(.codex, urgency: .working, activity: .reading, sessions: [sCodexHarness], badgeCount: 1, activeCount: 1, connected: true)
             ],
+            interactions: [.init(id: "inbox-codex", fromBot: "orca:codex", toBot: "orca:alpha",
+                kind: .handoff, summary: "", source: "orca-inbox", startedAtMs: 200000, expiresAtMs: 206000)],
             orcaSplit: true
         )
         sm.applySnapshot(splitSnap, now: 200.0)
+        #expect(sm.bots["orca:codex"]?.activeInteractionId == "inbox-codex")
+        #expect(sm.bots["codex"]?.activeInteractionId == nil)
         #expect(Set(sm.bots.keys) == Set(["orca:alpha", "orca:codex", "codex"]))
         #expect(sm.bots["orca:codex"]?.urgency == .asking)
         #expect(sm.bots["codex"]?.urgency == .working)

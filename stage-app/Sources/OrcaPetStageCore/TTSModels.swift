@@ -1309,3 +1309,49 @@ public final class AlertSoundGate: @unchecked Sendable {
         dedupeQueue.removeAll()
     }
 }
+
+// MARK: - Optional TTS Status Polling Backoff
+
+/// Lightweight stepped offline backoff policy for the optional external TTS `/status` endpoint.
+/// Keeps idle polling at `850ms` and active/boosted polling at `450ms` when healthy, then backs
+/// off across `2s -> 5s -> 10s` (capped) on consecutive failures until a poll succeeds or resets.
+public struct TTSPollBackoffPolicy: Equatable, Sendable {
+    public static let activeIntervalMs: Int = 450
+    public static let idleIntervalMs: Int = 850
+    public static let failureStepsMs: [Int] = [2_000, 5_000, 10_000]
+
+    public private(set) var consecutiveFailures: Int
+
+    public init(consecutiveFailures: Int = 0) {
+        self.consecutiveFailures = max(0, consecutiveFailures)
+    }
+
+    public var isBackingOff: Bool {
+        consecutiveFailures > 0
+    }
+
+    /// Records a failed `/status` poll and returns the next polling interval in milliseconds.
+    @discardableResult
+    public mutating func recordFailure() -> Int {
+        let cap = Self.failureStepsMs.count
+        if consecutiveFailures < cap {
+            consecutiveFailures += 1
+        }
+        return intervalMs(isFastPolling: false)
+    }
+
+    /// Resets failure backoff immediately after a successful poll or explicit refresh/reset.
+    public mutating func reset() {
+        consecutiveFailures = 0
+    }
+
+    /// Returns the effective polling interval in milliseconds.
+    /// Offline stepped backoff (`2s -> 5s -> 10s`) overrides fast polling until recovery or reset.
+    public func intervalMs(isFastPolling: Bool) -> Int {
+        if consecutiveFailures > 0 {
+            let idx = min(consecutiveFailures - 1, Self.failureStepsMs.count - 1)
+            return Self.failureStepsMs[idx]
+        }
+        return isFastPolling ? Self.activeIntervalMs : Self.idleIntervalMs
+    }
+}

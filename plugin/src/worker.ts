@@ -1,22 +1,13 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { realpathSync, statSync, lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { classifyToolActivity, isCompactPrompt, TurnToolCounter } from './activity-classifier'
 import {
-  detectInteractionFromPrompt,
-  detectInteractionFromTool,
-  extractCommandFromToolInput,
-  extractOrchestrationReferencesFromOutput,
-  extractOrchestrationReferencesFromPrompt,
-  InteractionDeduper,
   MAX_EVENT_SUMMARY_LEN,
-  parseOrchestrationCommandMeta,
   sanitizeBotToken,
-  sanitizeEventSummary,
-  type DetectedInteraction,
-  type InteractionResolvers
+  sanitizeEventSummary
 } from './handoff-detector'
 import type {
   AgentEventState,
@@ -38,8 +29,6 @@ const STALE_DONE_THRESHOLD_MS = 60_000
 const WORKSPACE_MISS_THROTTLE_MS = 5000
 const TERMINAL_INFO_MAX_ENTRIES = 512
 const TERMINAL_INFO_TTL_MS = 30 * 60_000
-const INTERACTION_REF_MAX_ENTRIES = 256
-const INTERACTION_REF_TTL_MS = 30 * 60_000
 const MAX_WORKSPACE_ALIASES = 256
 const MAX_SESSION_TURNS = 512
 const MAX_TOMBSTONES = 512
@@ -53,7 +42,6 @@ const MAX_DISPLAY_NAME_LENGTH = 48
 const DEFAULT_PORT = 19882
 const ORCA_HOST_BUNDLE = 'com.stablyai.orca'
 
-const GENERIC_BOT_PATH_RE = /[\\/]\.orca[\\/]bots[\\/]([^\\/]+)(?:[\\/]|$)/i
 const UNSAFE_CONTROL_OR_BIDI_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
 const IGNORED_DONE_OUTCOMES = new Set(['interruption', 'superseded', 'unconfirmed'])
@@ -78,59 +66,6 @@ const GENERIC_STATUS_TITLES = new Set([
   'agent',
   'shell'
 ])
-
-class BoundedTtlMap<V> {
-  private readonly entries = new Map<string, { value: V; createdAt: number }>()
-  private readonly maxEntries: number
-  private readonly ttlMs: number
-
-  constructor(maxEntries: number, ttlMs: number) {
-    this.maxEntries = maxEntries
-    this.ttlMs = ttlMs
-  }
-
-  private prune(nowMs: number): void {
-    for (const [key, entry] of this.entries.entries()) {
-      if (nowMs - entry.createdAt > this.ttlMs) {
-        this.entries.delete(key)
-      }
-    }
-    while (this.entries.size > this.maxEntries) {
-      const oldest = this.entries.keys().next().value
-      if (oldest === undefined) break
-      this.entries.delete(oldest)
-    }
-  }
-
-  set(key: string | null | undefined, value: V, nowMs: number): void {
-    if (!key) return
-    this.prune(nowMs)
-    if (this.entries.has(key)) {
-      this.entries.delete(key)
-    } else if (this.entries.size >= this.maxEntries) {
-      const oldest = this.entries.keys().next().value
-      if (oldest !== undefined) {
-        this.entries.delete(oldest)
-      }
-    }
-    this.entries.set(key, { value, createdAt: nowMs })
-  }
-
-  get(key: string | null | undefined, nowMs: number): V | null {
-    if (!key) return null
-    const entry = this.entries.get(key)
-    if (!entry) return null
-    if (nowMs - entry.createdAt > this.ttlMs) {
-      this.entries.delete(key)
-      return null
-    }
-    return entry.value
-  }
-
-  clear(): void {
-    this.entries.clear()
-  }
-}
 
 function extractAskingSummaryFromToolInput(tool: string | null | undefined, input: unknown): string | undefined {
   if (!isPlainRecord(input)) return undefined
@@ -380,18 +315,25 @@ interface WorkspaceBotIdentity {
   displayName: string
 }
 
-/** Tracks only Orca named bot workspaces (`~/.orca/bots/<id>` with `bot.json` when present on disk; excludes `group-*`). */
-export function extractBotFromWorkspace(
-  ws: { id?: string; name?: string | null; path?: string | null }
-): WorkspaceBotIdentity | null {
-  const pathStr = ws.path ?? ''
-  const botMatch = GENERIC_BOT_PATH_RE.exec(pathStr)
-  if (!botMatch) return null
-  const botId = normalizeBotId(botMatch[1])
-  if (!botId || botId.startsWith('group-')) return null
-  const botRootDir = pathStr.slice(0, botMatch.index + botMatch[0].length).replace(/[\\/]+$/, '')
-  if (botRootDir && existsSync(botRootDir) && !existsSync(join(botRootDir, 'bot.json'))) {
-    return null
+// null means a known non-bot. undefined means membership cannot be established.
+function inspectWorkspace(
+  ws: { name?: string | null; path?: string | null }
+): WorkspaceBotIdentity | null | undefined {
+  if (!ws.path || !isAbsolute(ws.path)) return undefined
+  const root = join(process.env.HOME?.trim() || homedir(), '.orca', 'bots')
+  const path = resolve(ws.path)
+  const [name] = relative(root, path).split(sep)
+  if (name === '..' || !name) return null
+  const botId = normalizeBotId(name)
+  if (botId?.startsWith('group-')) return null
+  if (!botId) return undefined
+  try {
+    const bot = join(realpathSync(root), name)
+    const actual = realpathSync(path)
+    if (realpathSync(bot) !== bot || (actual !== bot && !actual.startsWith(bot + sep)) ||
+        !statSync(actual).isDirectory() || !lstatSync(join(bot, 'bot.json')).isFile()) return undefined
+  } catch {
+    return undefined
   }
   const rawName = sanitizeDisplayName(ws.name)
   const displayName =
@@ -399,6 +341,12 @@ export function extractBotFromWorkspace(
       ? rawName
       : (sanitizeDisplayName(prettifyBotName(botId)) ?? botId)
   return { botId, displayName }
+}
+
+export function extractBotFromWorkspace(
+  ws: { id?: string; name?: string | null; path?: string | null }
+): WorkspaceBotIdentity | null {
+  return inspectWorkspace(ws) ?? null
 }
 
 /**
@@ -755,15 +703,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const sessionTurns = new Map<string, SessionTurnRecord>()
   const deletedSessionTombstones = new Map<string, number>()
   const lastEngagedAt = new Map<string, number>()
-  const messageSenderMap = new BoundedTtlMap<string>(INTERACTION_REF_MAX_ENTRIES, INTERACTION_REF_TTL_MS)
-  const coordinatorMap = new BoundedTtlMap<string>(INTERACTION_REF_MAX_ENTRIES, INTERACTION_REF_TTL_MS)
   const turnToolCounter = new TurnToolCounter(undefined, MAX_SESSION_TURNS)
-  const interactionDeduper = new InteractionDeduper()
 
   activeDisposables.push({
     dispose() {
-      messageSenderMap.clear()
-      coordinatorMap.clear()
       workspaceAliasMap.clear()
       workspaceStatusMap.clear()
     }
@@ -1051,84 +994,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           displayName: botDisplayNames.get(mapped.botId) ?? mapped.displayName
         }
       }
-    }
-    return null
-  }
-
-  function resolveRecipientBot(rawTarget: string): string | null {
-    const trimmed = rawTarget.trim()
-    if (!trimmed) return null
-    const byWs = resolveWorkspaceIdentityFromCache(trimmed)
-    if (byWs) return byWs.identity.botId
-    const sanitized = sanitizeBotToken(trimmed)
-    if (sanitized && botDisplayNames.has(sanitized)) return sanitized
-    const lowered = trimmed.toLowerCase()
-    for (const [botId, displayName] of botDisplayNames.entries()) {
-      if (displayName.toLowerCase() === lowered) return botId
-    }
-    return null
-  }
-
-  function buildInteractionResolvers(nowMs: number): InteractionResolvers {
-    return {
-      resolveRecipient: resolveRecipientBot,
-      resolveSessionBot: resolveBotForSessionId,
-      resolveMessageSender: (messageId) => messageSenderMap.get(messageId, nowMs),
-      resolveCoordinator: ({ dispatchId, taskId, fromSession }) => {
-        if (dispatchId) {
-          const byDispatch = coordinatorMap.get(`dispatch:${dispatchId}`, nowMs)
-          if (byDispatch) return byDispatch
-        }
-        if (taskId) {
-          const byTask = coordinatorMap.get(`task:${taskId}`, nowMs)
-          if (byTask) return byTask
-        }
-        if (fromSession) {
-          const norm = normalizeSessionIdForCompare(fromSession)
-          if (norm) {
-            const bySession = coordinatorMap.get(`session:${norm}`, nowMs)
-            if (bySession) return bySession
-          }
-        }
-        return null
-      },
-      resolveWorkerTarget: ({ worktree }) => {
-        if (!worktree || worktree === 'current') return null
-        const direct = resolveRecipientBot(worktree)
-        if (direct) return direct
-        const base = worktree.split(/[\\/]/).filter(Boolean).pop()
-        return base ? resolveRecipientBot(base) : null
-      }
-    }
-  }
-
-  function recordCoordinatorRefs(
-    coordinatorBot: string,
-    refs: { dispatchIds: readonly string[]; taskIds: readonly string[]; workerSessionIds: readonly string[] },
-    nowMs: number
-  ): void {
-    for (const dispatchId of refs.dispatchIds) {
-      coordinatorMap.set(`dispatch:${dispatchId}`, coordinatorBot, nowMs)
-    }
-    for (const taskId of refs.taskIds) {
-      coordinatorMap.set(`task:${taskId}`, coordinatorBot, nowMs)
-    }
-    for (const workerSessionId of refs.workerSessionIds) {
-      const norm = normalizeSessionIdForCompare(workerSessionId)
-      if (norm) coordinatorMap.set(`session:${norm}`, coordinatorBot, nowMs)
-    }
-  }
-
-  /**
-   * Orca mail headers may name the sender only as `ORCA_SESSION_ID:<uuid>`. `sessionTurns`
-   * already pairs botId with sessionId (bounded to MAX_SESSION_TURNS), so resolve the
-   * sender through it instead of guessing from the raw handle.
-   */
-  function resolveBotForSessionId(sessionId: string): string | null {
-    const needle = normalizeSessionIdForCompare(sessionId)
-    if (!needle) return null
-    for (const record of sessionTurns.values()) {
-      if (normalizeSessionIdForCompare(record.sessionId) === needle) return record.botId
     }
     return null
   }
@@ -1574,7 +1439,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return snap
   }
 
-  async function refreshWorkspaceMap(): Promise<void> {
+  async function refreshWorkspaceMap(): Promise<boolean> {
     try {
       const res = await (async () => {
         try {
@@ -1583,10 +1448,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           return await orca.host.call('workspace.list')
         }
       })()
+      if (res.truncated || !Array.isArray(res.workspaces)) return false
       workspaceBotMap.clear()
       workspaceStatusMap.clear()
+      let complete = true
       for (const ws of res.workspaces) {
-        const identity = extractBotFromWorkspace(ws)
+        const identity = inspectWorkspace(ws)
+        if (identity === undefined) complete = false
         if (identity) {
           workspaceBotMap.set(ws.id, identity)
           botDisplayNames.set(identity.botId, identity.displayName)
@@ -1611,8 +1479,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       pruneTerminalInfoMap(nowMs)
       workspaceMapLoaded = true
+      return complete
     } catch {
-      // Ignore host errors.
+      return false
     }
   }
 
@@ -1631,31 +1500,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await refreshWorkspaceMap()
     }
     return resolveWorkspaceIdentityFromCache(workspaceId)?.identity ?? null
-  }
-
-  function emitInteractionBounded(interaction: DetectedInteraction): void {
-    const fromDisplayName =
-      sanitizeDisplayName(botDisplayNames.get(interaction.fromBot) ?? prettifyBotName(interaction.fromBot)) ??
-      interaction.fromBot
-    const toDisplayName =
-      sanitizeDisplayName(botDisplayNames.get(interaction.toBot) ?? prettifyBotName(interaction.toBot)) ??
-      interaction.toBot
-    enqueueBoundedDelivery('normal', null, isDisposed, async () => {
-      await fetchStage('/interaction', {
-        method: 'POST',
-        allowEmptyResponse: true,
-        body: {
-          from_bot: interaction.fromBot,
-          to_bot: interaction.toBot,
-          from_display_name: fromDisplayName,
-          to_display_name: toDisplayName,
-          kind: interaction.kind,
-          ...(interaction.summary ? { summary: interaction.summary } : {}),
-          source: 'orca',
-          summon: true
-        }
-      })
-    })
   }
 
   function emitCompactPromptBounded(
@@ -1766,8 +1610,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   /** Legacy `type: "sync"` member reconcile — per-session (no aggregation), no `v: 2`, no `connection_id`, no `message`. */
   async function runReconcileAllBotsOnce(): Promise<void> {
     if (disposed) return
-    await refreshWorkspaceMap()
-    if (disposed) return
+    const startedAt = currentTimeMs()
+    if (!(await refreshWorkspaceMap()) || disposed) return
+    let complete = true
 
     const syncEntries: Array<{
       bot: string
@@ -1777,15 +1622,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       occurred_at_ms: number
     }> = []
 
-    const startedAt = currentTimeMs()
-    for (const [wsId, identity] of workspaceBotMap.entries()) {
+    for (const [wsId, identity] of Array.from(workspaceBotMap.entries())) {
       if (disposed) return
       const wsStatus = workspaceStatusMap.get(wsId)
       const isPermission = wsStatus?.state === 'permission'
       let targetPermissionTurn: SessionTurnRecord | null = null
       try {
         const res = await orca.host.call('agents.list', { workspaceId: wsId })
-        const activeAgents = (res.agents ?? []).filter(
+        if (!Array.isArray(res.agents) || ('truncated' in res && res.truncated)) {
+          complete = false
+          continue
+        }
+        const activeAgents = res.agents.filter(
           (agent) => agent.state === 'working' || agent.state === 'waiting' || agent.state === 'blocked'
         )
         const activeExplicitIdsInWs = new Set<string>()
@@ -1868,7 +1716,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           syncEntries.push(entry)
         }
       } catch {
-        // Ignore transient host errors without clearing known active sessions.
+        // Absence is authoritative only when every workspace was observed.
+        complete = false
+        continue
       }
 
       if (isPermission) {
@@ -1952,12 +1802,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    if (disposed) return
+    if (disposed || !complete) return
     await fetchStage('/event', {
       method: 'POST',
       allowEmptyResponse: true,
       body: {
         type: 'sync',
+        complete: true,
+        occurred_at_ms: startedAt,
         source: 'orca',
         focused_bot: focusedBot,
         engaged_bots: getActiveEngagedBotsMs(currentTimeMs()),
@@ -2007,7 +1859,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   // Single jump command (all old toggle/reset/demo/clear commands removed).
-  orca.commands.register('orca-pet-stage.openSettings', async () => {
+  orca.commands.register('bot-pet-stage.openSettings', async () => {
     const res = await openSettings()
     return res.ok ? (res.snapshot.language === 'zh' ? '已打开宠物设置' : 'Opened pet settings') : res.message
   })
@@ -2386,16 +2238,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               }
             })
           }
-
-          const interaction = detectInteractionFromTool({
-            tool: event.tool,
-            input: event.input,
-            senderBot: identity.botId,
-            ...buildInteractionResolvers(wallNow)
-          })
-          if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
-            emitInteractionBounded(interaction)
-          }
         } catch {
           // Never throw from async hook task.
         }
@@ -2411,44 +2253,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         try {
           const rawWorkspaceListId = extractOptionalStringField(event, ['workspaceListId', 'workspace_list_id'])
           recordWorkspaceAlias(event.workspaceId, rawWorkspaceListId)
-          const identity = resolveBotForHookEvent({
-            workspaceId: event.workspaceId,
-            workspaceListId: rawWorkspaceListId,
-            terminalId: event.terminalId
-          })
-          if (!identity) return
-          const wallNow = currentTimeMs()
-          const command = extractCommandFromToolInput(event.input)
-          const cmdMeta = parseOrchestrationCommandMeta(command)
-          const outRefs = cmdMeta ? extractOrchestrationReferencesFromOutput(event.output) : null
-          if (cmdMeta && outRefs) {
-            for (const msgId of outRefs.messageIds) {
-              messageSenderMap.set(msgId, identity.botId, wallNow)
-            }
-            if (cmdMeta.subcommand === 'worker-start') {
-              recordCoordinatorRefs(identity.botId, outRefs, wallNow)
-            }
-          }
-
-          const resolvers = buildInteractionResolvers(wallNow)
-          let interaction = detectInteractionFromTool({
-            tool: event.tool,
-            input: event.input,
-            senderBot: identity.botId,
-            ...resolvers
-          })
-          if (!interaction && cmdMeta?.subcommand === 'worker-start' && outRefs) {
-            for (const workerSessionId of outRefs.workerSessionIds) {
-              const targetBot = resolveBotForSessionId(workerSessionId)
-              if (targetBot && targetBot !== identity.botId) {
-                interaction = { fromBot: identity.botId, toBot: targetBot, kind: 'dispatch' }
-                break
-              }
-            }
-          }
-          if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
-            emitInteractionBounded(interaction)
-          }
         } catch {
           // Observe-only hook; swallow errors.
         }
@@ -2484,40 +2288,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               parentSessionId
             )
           }
-          if (event.inputKind === 'orchestration') {
-            const interaction = detectInteractionFromPrompt({
-              prompt: event.prompt,
-              inputKind: event.inputKind,
-              recipientBot: identity.botId,
-              resolveSessionBot: resolveBotForSessionId
-            })
-            const refs = extractOrchestrationReferencesFromPrompt(event.prompt)
-            if (interaction) {
-              for (const msgId of refs.messageIds) {
-                messageSenderMap.set(msgId, interaction.fromBot, wallNow)
-              }
-            }
-            const coordBot =
-              (refs.coordinatorSessionId ? resolveBotForSessionId(refs.coordinatorSessionId) : null) ??
-              (interaction?.kind === 'dispatch' || refs.isDispatch ? interaction?.fromBot ?? null : null)
-            if (coordBot) {
-              const workerSessions = sessionId
-                ? [...refs.workerSessionIds, sessionId]
-                : refs.workerSessionIds
-              recordCoordinatorRefs(
-                coordBot,
-                {
-                  dispatchIds: refs.dispatchIds,
-                  taskIds: refs.taskIds,
-                  workerSessionIds: workerSessions
-                },
-                wallNow
-              )
-            }
-            if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
-              emitInteractionBounded(interaction)
-            }
-          }
         } catch {
           // Never throw from async hook task.
         }
@@ -2546,40 +2316,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             terminalId: event.terminalId
           })
           const parentSessionId = extractTrustedParentSessionId(event, sessionId)
-          if (event.inputKind === 'orchestration') {
-            const interaction = detectInteractionFromPrompt({
-              prompt: event.text,
-              inputKind: event.inputKind,
-              recipientBot: identity.botId,
-              resolveSessionBot: resolveBotForSessionId
-            })
-            const refs = extractOrchestrationReferencesFromPrompt(event.text)
-            if (interaction) {
-              for (const msgId of refs.messageIds) {
-                messageSenderMap.set(msgId, interaction.fromBot, wallNow)
-              }
-            }
-            const coordBot =
-              (refs.coordinatorSessionId ? resolveBotForSessionId(refs.coordinatorSessionId) : null) ??
-              (interaction?.kind === 'dispatch' || refs.isDispatch ? interaction?.fromBot ?? null : null)
-            if (coordBot) {
-              const workerSessions = sessionId
-                ? [...refs.workerSessionIds, sessionId]
-                : refs.workerSessionIds
-              recordCoordinatorRefs(
-                coordBot,
-                {
-                  dispatchIds: refs.dispatchIds,
-                  taskIds: refs.taskIds,
-                  workerSessionIds: workerSessions
-                },
-                wallNow
-              )
-            }
-            if (interaction && interactionDeduper.shouldAllow(interaction, wallNow)) {
-              emitInteractionBounded(interaction)
-            }
-          } else if (isCompactPrompt(event.text)) {
+          if (isCompactPrompt(event.text)) {
             emitCompactPromptBounded(
               identity,
               wallNow,

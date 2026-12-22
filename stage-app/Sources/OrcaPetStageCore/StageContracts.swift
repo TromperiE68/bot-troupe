@@ -52,6 +52,7 @@ public enum StageEventType: String, Codable, Equatable, Hashable, Sendable {
 public enum EventSource: String, Codable, Equatable, Hashable, Sendable {
     case hook = "hook"
     case orca = "orca"
+    case paseo = "paseo"
 }
 
 public enum EventOutcome: String, Codable, Equatable, Hashable, Sendable {
@@ -72,6 +73,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
     case geminiCLI = "gemini-cli"
     case openCode = "opencode"
     case orca = "orca"
+    case paseo = "paseo"
     case external = "external"
 
     public static let sevenTools: [HarnessID] = [
@@ -87,6 +89,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
     public static let firstClassHarnesses: [HarnessID] = sevenTools + [.orca]
 
     public var isOrca: Bool { self == .orca }
+    public var isPaseo: Bool { self == .paseo }
     public var isIsolatedExternal: Bool { self == .external }
     public var isFirstClass: Bool { self != .external }
 
@@ -100,6 +103,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
         case .geminiCLI: return "Gemini CLI"
         case .openCode: return "OpenCode"
         case .orca: return "Orca"
+        case .paseo: return "Paseo"
         case .external: return "External"
         }
     }
@@ -114,7 +118,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
         case .cursor: return "cursor"
         case .geminiCLI: return "gemini"
         case .openCode: return "opencode"
-        case .orca, .external: return nil
+        case .orca, .paseo, .external: return nil
         }
     }
 
@@ -128,6 +132,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
         case .geminiCLI: return "#7E8EC9"
         case .openCode: return "#D99B52"
         case .orca: return "#5E90B5"
+        case .paseo: return "#4E9F8E"
         case .external: return "#CC9D68"
         }
     }
@@ -142,6 +147,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
         case .geminiCLI: return .catEars
         case .openCode: return .beretCap
         case .orca: return .ahoge
+        case .paseo: return .headphones
         case .external: return .beretCap
         }
     }
@@ -154,7 +160,7 @@ public enum HarnessID: String, Codable, CaseIterable, Equatable, Hashable, Senda
         switch self {
         case .claudeCode, .codex, .deepseekHarness, .geminiCLI, .openCode:
             return true
-        case .antigravity, .cursor, .orca, .external:
+        case .antigravity, .cursor, .orca, .paseo, .external:
             return false
         }
     }
@@ -542,6 +548,8 @@ public struct Event: Codable, Equatable, Sendable {
     public let bigTask: Bool?
     public let summary: String?
     public let bubbleSource: BubbleSource?
+    public let providerSessionDigest: String?
+    public let adapterProvider: String?
 
     enum CodingKeys: String, CodingKey {
         case v
@@ -569,6 +577,8 @@ public struct Event: Codable, Equatable, Sendable {
         case bigTask = "big_task"
         case summary
         case bubbleSource = "bubble_source"
+        case providerSessionDigest = "provider_session_digest"
+        case adapterProvider = "adapter_provider"
     }
 
     public init(
@@ -596,7 +606,9 @@ public struct Event: Codable, Equatable, Sendable {
         toolCount: Int? = nil,
         bigTask: Bool? = nil,
         summary: String? = nil,
-        bubbleSource: BubbleSource? = nil
+        bubbleSource: BubbleSource? = nil,
+        providerSessionDigest: String? = nil,
+        adapterProvider: String? = nil
     ) {
         self.v = v
         self.type = type
@@ -622,6 +634,8 @@ public struct Event: Codable, Equatable, Sendable {
         self.toolCount = toolCount
         self.bigTask = bigTask
         self.bubbleSource = bubbleSource
+        self.providerSessionDigest = providerSessionDigest
+        self.adapterProvider = adapterProvider
         let summaryLimit = bubbleSource == .agentSay
             ? BubbleLineSanitizer.agentSayMaxLength
             : BubbleLineSanitizer.defaultMaxLength
@@ -1336,6 +1350,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
     public let kind: BotInteractionKind
     public let summary: String
     public let replySummary: String
+    public let source: String
     public let startedAtMs: Int64
     public let expiresAtMs: Int64
 
@@ -1346,6 +1361,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
         case kind
         case summary
         case replySummary = "reply_summary"
+        case source
         case startedAtMs = "started_at_ms"
         case expiresAtMs = "expires_at_ms"
     }
@@ -1357,6 +1373,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
         kind: BotInteractionKind,
         summary: String = "",
         replySummary: String = "",
+        source: String = "snapshot",
         startedAtMs: Int64,
         expiresAtMs: Int64
     ) {
@@ -1366,6 +1383,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
         self.kind = kind
         self.summary = StageInteraction.sanitizeSummary(summary)
         self.replySummary = BubbleLineSanitizer.sanitize(replySummary, maxLength: StageInteraction.maxReplySummaryLength) ?? ""
+        self.source = PetEventOrigin.sanitizeSourceLabel(source, fallback: "snapshot")
         self.startedAtMs = startedAtMs
         self.expiresAtMs = expiresAtMs
     }
@@ -1394,6 +1412,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
             kind: kind,
             summary: summary,
             replySummary: replySummary,
+            source: try c.decodeIfPresent(String.self, forKey: .source) ?? "snapshot",
             startedAtMs: startedAtMs,
             expiresAtMs: expiresAtMs
         )
@@ -1407,6 +1426,7 @@ public struct InteractionSummary: Codable, Equatable, Sendable {
             kind: interaction.kind,
             summary: interaction.summary,
             replySummary: interaction.replySummary,
+            source: interaction.source,
             startedAtMs: Int64((interaction.startedAt * 1000.0).rounded()),
             expiresAtMs: Int64((interaction.expiresAt * 1000.0).rounded())
         )

@@ -1,0 +1,37 @@
+{
+  "deleteFlow" : {
+    "clearedCodex" : true,
+    "clearedOfflineBot" : true,
+    "configCallbacks" : 1,
+    "discoveryCallbacks" : 1,
+    "externalPackIntact" : true,
+    "movedToFakeTrash" : 1,
+    "preservedExternalBot" : true,
+    "preservedOther" : true,
+    "trashedPath" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp\/stage-fixture-C747A453-ED25-42A1-B1F1-EBDDB1041CB7\/fake-trash\/1-orbit-pack"
+  },
+  "hermeticChecks" : {
+    "botsDir" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp\/stage-fixture-C747A453-ED25-42A1-B1F1-EBDDB1041CB7\/home\/.orca\/bots",
+    "configPath" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp\/stage-fixture-C747A453-ED25-42A1-B1F1-EBDDB1041CB7\/home\/.config\/orca-pet-stage\/config.json",
+    "fakeTrash" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp\/stage-fixture-C747A453-ED25-42A1-B1F1-EBDDB1041CB7\/fake-trash",
+    "HOME" : "\/tmp\/stage-ui.fBSmKG\/latest\/home",
+    "managedRoot" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp\/stage-fixture-C747A453-ED25-42A1-B1F1-EBDDB1041CB7\/home\/.config\/orca-pet-stage\/pets",
+    "TMPDIR" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp"
+  },
+  "isolatedRoot" : "\/tmp\/stage-ui.fBSmKG\/latest\/tmp\/stage-fixture-C747A453-ED25-42A1-B1F1-EBDDB1041CB7",
+  "ui" : {
+    "collapsePersistsAcrossRefresh" : true,
+    "readOnlyExternalRow" : true,
+    "screenshots" : [
+      "pets-orca-light-760x620.png",
+      "pets-orca-dark-760x620.png",
+      "pets-orca-light-480x420.png",
+      "advanced-expanded-light-760x620.png",
+      "advanced-selected-dark-760x620.png",
+      "advanced-collapsed-light-760x620.png",
+      "pets-orca-collapsed-light-760x620.png",
+      "onboarding-light-480x420.png",
+      "advanced-readonly-ambiguous-760x620.png"
+    ]
+  }
+}

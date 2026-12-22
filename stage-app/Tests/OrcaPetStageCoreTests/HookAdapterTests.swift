@@ -1247,6 +1247,18 @@ struct HookAdapterTests {
         #expect(StageHelperRuntime.run(arguments: ["--bot", "b1", "--bubble", "Hi", "--duration", "4"], environment: env, dispatcher: dispatcher).exitCode == 0)
         #expect(StageHelperRuntime.run(arguments: ["--handoff", "a1", "b1", "delegate", "Check this"], environment: env, dispatcher: dispatcher).exitCode == 0)
         #expect(fakeHTTP.calls.map(\.endpoint) == ["/event", "/bubble", "/interaction"])
+
+        let call = try #require(fakeHTTP.calls.last)
+        let audit = InteractionAuditBuffer(emitOSLog: false)
+        let server = StageRouteDispatcher(port: 19882, authToken: token,
+            sessionStore: SessionStore(), snapshotContextProvider: { .default }, onVerifiedHandshake: { _, _, _ in },
+            onOpenSettings: { true }, onSetOrcaPresentation: { .success($0) },
+            onSnapshotUpdated: { _, _ in }, interactionAuditBuffer: audit)
+        let response = server.handle(ParsedHTTPRequest(method: "POST", path: call.endpoint,
+            headers: ["host": "127.0.0.1:19882", "authorization": "Bearer \(call.bearerToken)",
+                      "content-type": "application/json"], body: call.body))
+        #expect(response.statusCode == 200)
+        #expect(audit.snapshot().last?.status == .accepted)
     }
 
     // MARK: - Legacy Parameter Compatibility & Pre-Scan

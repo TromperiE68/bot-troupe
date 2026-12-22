@@ -24,14 +24,6 @@ export type BotActivityKind =
   | 'asking'
   | 'proud'
 
-export type BotInteractionKind =
-  | 'handoff'
-  | 'question'
-  | 'reply'
-  | 'dispatch'
-  | 'worker_done'
-  | 'collab'
-
 /** Strict v2 `POST /event` wire contract matching `StageContracts.swift` and `EventDecoder.swift`. */
 export interface StageEventV2 {
   v: 2

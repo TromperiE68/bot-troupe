@@ -5,6 +5,8 @@ set -euo pipefail
 # - Works cleanly with ZERO Orca CLI dependency (standalone open-source CI/dev).
 # - When Orca CLI is installed (and not skipped), validates, tests, and checks
 #   the optional bridge plugin on an isolated temporary copy (no .orca/ pollution).
+# - When Paseo plugin tests or cross-language conformance suites exist (and node
+#   is installed), runs them cleanly in isolated temporary HOME / TMPDIR.
 # - Runs Swift tests, Release builds, shellcheck, all offline script suites,
 #   optional test-docs.sh, gitleaks (--no-git), and path/privacy hygiene checks
 #   inside isolated temporary HOME / TMPDIR / SwiftPM scratch & cache directories.
@@ -98,7 +100,7 @@ run_step() {
 echo "==> AI Pet Stage offline check (isolated dir: $(basename "${WORK_DIR}"))"
 
 # 1. Swift unit tests (default concurrency, isolated SwiftPM paths)
-echo "==> [1/11] Swift unit tests (swift test)"
+echo "==> [1/13] Swift unit tests (swift test)"
 run_step "Swift unit tests" env \
   HOME="${ISO_HOME}" \
   TMPDIR="${ISO_TMP}" \
@@ -110,7 +112,7 @@ run_step "Swift unit tests" env \
     --security-path "${SWIFT_SECURITY}"
 
 # 2. Swift Release builds (both OrcaPetStage and StageHelper)
-echo "==> [2/11] Swift release builds (OrcaPetStage + StageHelper)"
+echo "==> [2/13] Swift release builds (OrcaPetStage + StageHelper)"
 build_release_products() {
   env HOME="${ISO_HOME}" TMPDIR="${ISO_TMP}" \
     swift build -c release \
@@ -132,7 +134,7 @@ build_release_products() {
 run_step "Swift release build (OrcaPetStage + StageHelper)" build_release_products
 
 # 3. shellcheck across all scripts/*.sh
-echo "==> [3/11] shellcheck (all scripts/*.sh)"
+echo "==> [3/13] shellcheck (all scripts/*.sh)"
 if command -v shellcheck >/dev/null 2>&1; then
   SH_FILES=()
   for f in "${SCRIPT_DIR}"/*.sh; do
@@ -148,34 +150,34 @@ else
 fi
 
 # 4. Python syntax compilation (isolated pycache prefix)
-echo "==> [4/11] Python syntax check (integrate-tools.py)"
+echo "==> [4/13] Python syntax check (integrate-tools.py)"
 run_step "py_compile integrate-tools.py" env \
   PYTHONPYCACHEPREFIX="${PYCACHE_DIR}" \
   python3 -m py_compile "${SCRIPT_DIR}/integrate-tools.py"
 
 # 5. Hook wrapper & adapter offline tests
-echo "==> [5/11] Multi-tool hook & wrapper tests (test-tools.sh)"
+echo "==> [5/13] Multi-tool hook & wrapper tests (test-tools.sh)"
 run_step "scripts/test-tools.sh" env \
   HOME="${ISO_HOME}" \
   TMPDIR="${ISO_TMP}" \
   bash "${SCRIPT_DIR}/test-tools.sh"
 
 # 6. Hook installer offline tests
-echo "==> [6/11] Hook installer tests (test-install-tools.sh)"
+echo "==> [6/13] Hook installer tests (test-install-tools.sh)"
 run_step "scripts/test-install-tools.sh" env \
   HOME="${ISO_HOME}" \
   TMPDIR="${ISO_TMP}" \
   bash "${SCRIPT_DIR}/test-install-tools.sh"
 
 # 7. Packaging / install / uninstall tests (explicit trailing-slash TMPDIR)
-echo "==> [7/11] Packaging & install tests (test-package.sh, TMPDIR with trailing slash)"
+echo "==> [7/13] Packaging & install tests (test-package.sh, TMPDIR with trailing slash)"
 run_step "scripts/test-package.sh (trailing-slash TMPDIR)" env \
   HOME="${ISO_HOME}" \
   TMPDIR="${ISO_TMP_SLASH}" \
   bash "${SCRIPT_DIR}/test-package.sh"
 
 # 8. Read-only smoke check test suite (tests both no-slash and trailing-slash TMPDIR)
-echo "==> [8/11] Read-only smoke check tests (test-smoke.sh)"
+echo "==> [8/13] Read-only smoke check tests (test-smoke.sh)"
 if [[ -f "${SCRIPT_DIR}/test-smoke.sh" ]]; then
   run_step "scripts/test-smoke.sh (trailing-slash TMPDIR)" env \
     HOME="${ISO_HOME}" \
@@ -186,10 +188,10 @@ else
 fi
 
 # 9. Optional docs verification suite
-echo "==> [9/11] Docs verification (test-docs.sh)"
+echo "==> [9/13] Docs verification (test-docs.sh)"
 if [[ -f "${SCRIPT_DIR}/test-docs.sh" ]]; then
   if [[ -n "${ORCA_PET_STAGE_PRIVATE_TERMS_FILE:-}" && -z "${ORCA_PET_STAGE_FORBIDDEN_TERMS_FILE:-}" ]]; then
-    echo "   Note: ORCA_PET_STAGE_PRIVATE_TERMS_FILE (supports re: rules) is not forwarded verbatim to literal-only test-docs.sh; step [11/11] enforces all rules. Set ORCA_PET_STAGE_FORBIDDEN_TERMS_FILE for literal-only screening inside test-docs.sh."
+    echo "   Note: ORCA_PET_STAGE_PRIVATE_TERMS_FILE (supports re: rules) is not forwarded verbatim to literal-only test-docs.sh; step [13/13] enforces all rules. Set ORCA_PET_STAGE_FORBIDDEN_TERMS_FILE for literal-only screening inside test-docs.sh."
   fi
   run_step "scripts/test-docs.sh" env \
     HOME="${ISO_HOME}" \
@@ -200,7 +202,7 @@ else
 fi
 
 # 10. Optional Orca bridge plugin checks (isolated copy, never pollutes plugin/)
-echo "==> [10/11] Orca bridge plugin checks"
+echo "==> [10/13] Orca bridge plugin checks"
 SKIP_ORCA="${ORCA_PET_STAGE_CHECK_SKIP_ORCA:-0}"
 ORCA_BIN_OVERRIDE="${ORCA_PET_STAGE_ORCA_BIN:-}"
 ORCA_BIN=""
@@ -276,8 +278,48 @@ else
   fi
 fi
 
-# 11. Secret & privacy hygiene checks
-echo "==> [11/11] Secret scan & privacy hygiene"
+# 11. Optional Paseo plugin offline tests
+echo "==> [11/13] Paseo plugin offline tests"
+PASEO_PLUGIN_DIR="${ROOT_DIR}/paseo-plugin"
+PASEO_PLUGIN_TEST="${PASEO_PLUGIN_DIR}/test/adapter.test.ts"
+if [[ -f "${PASEO_PLUGIN_TEST}" ]]; then
+  if ! command -v node >/dev/null 2>&1; then
+    record_skip "Paseo plugin offline tests (node not found)"
+  else
+    run_paseo_plugin_tests() {
+      if [[ -f "${PASEO_PLUGIN_DIR}/package.json" ]] && command -v npm >/dev/null 2>&1 && \
+        python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("scripts",{}).get("test") else 1)' "${PASEO_PLUGIN_DIR}/package.json"; then
+        env HOME="${ISO_HOME}" TMPDIR="${ISO_TMP}" npm_config_cache="${WORK_DIR}/npm-cache" \
+          npm --prefix "${PASEO_PLUGIN_DIR}" test
+      else
+        env HOME="${ISO_HOME}" TMPDIR="${ISO_TMP}" \
+          node --experimental-strip-types --test "${PASEO_PLUGIN_TEST}"
+      fi
+    }
+    run_step "Paseo plugin offline tests" run_paseo_plugin_tests
+  fi
+else
+  record_skip "Paseo plugin offline tests (paseo-plugin/test/adapter.test.ts not present)"
+fi
+
+# 12. Optional Paseo cross-language conformance tests
+echo "==> [12/13] Paseo cross-language conformance tests"
+PASEO_CONFORMANCE_SCRIPT="${ROOT_DIR}/tests/paseo-conformance/run-conformance.mjs"
+if [[ -f "${PASEO_CONFORMANCE_SCRIPT}" ]]; then
+  if ! command -v node >/dev/null 2>&1; then
+    record_skip "Paseo cross-language conformance tests (node not found)"
+  else
+    run_step "Paseo cross-language conformance tests" env \
+      HOME="${ISO_HOME}" \
+      TMPDIR="${ISO_TMP}" \
+      node "${PASEO_CONFORMANCE_SCRIPT}"
+  fi
+else
+  record_skip "Paseo cross-language conformance tests (tests/paseo-conformance/run-conformance.mjs not present)"
+fi
+
+# 13. Secret & privacy hygiene checks
+echo "==> [13/13] Secret scan & privacy hygiene"
 if command -v gitleaks >/dev/null 2>&1; then
   run_step "gitleaks secret scan (--no-git)" \
     gitleaks detect --no-git --source "${ROOT_DIR}" --redact --no-banner

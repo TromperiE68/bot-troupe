@@ -83,6 +83,11 @@ final class StageController: PetSpriteViewDelegate {
     private let structuredWorkerQueue = DispatchQueue(label: "orca-pet-stage.structured-worker-poll", qos: .utility)
     private var structuredWorkerTimer: DispatchSourceTimer?
     private let structuredWorkerPollGate = OrcaStructuredWorkerPollGate()
+    private let interactionAuditBuffer = InteractionAuditBuffer()
+    private let adapterRegistry: AdapterRegistry
+    private var orcaInboxAdapter: OrcaInboxAdapter?
+    private let orcaInboxQueue = DispatchQueue(label: "orca-pet-stage.inbox-poll", qos: .utility)
+    private var orcaInboxTimer: DispatchSourceTimer?
 
     private var statusMenu: StatusMenuController?
     private var ownsStatusMenu: Bool = false
@@ -181,7 +186,13 @@ final class StageController: PetSpriteViewDelegate {
         let authToken = authTokenManager.loadOrCreateToken()
         self.lastTokenHealth = authTokenManager.tokenHealth()
 
-        self.hookInstaller = HookInstaller(config: HookInstallerConfig())
+        let installer = HookInstaller(config: HookInstallerConfig())
+        self.hookInstaller = installer
+        self.adapterRegistry = AdapterRegistry(
+            standaloneHookStatusProvider: { [weak installer] provider in
+                installer?.standaloneHookInstallState(forProvider: provider) ?? .unknown
+            }
+        )
         self.trustStore = LocalTTSCommandTrustStore()
         self.liveTrustValidator = TTSCommandAuthorization.makeLiveTrustValidator(
             configStore: configStore,
@@ -283,6 +294,21 @@ final class StageController: PetSpriteViewDelegate {
             )
         }
 
+        let explicitOrcaCLI = env["ORCA_PET_STAGE_ORCA_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isIsolatedMode || (explicitOrcaCLI?.isEmpty == false) {
+            let cursorURL: URL? = isIsolatedMode ? nil : OrcaInboxCursorStore.defaultURL()
+            self.orcaInboxAdapter = OrcaInboxAdapter(
+                cliRunner: SystemOrcaCLIRunner(environment: env),
+                cursorStore: OrcaInboxCursorStore(fileURL: cursorURL),
+                auditBuffer: self.interactionAuditBuffer,
+                deliver: { [weak self] event in
+                    DispatchQueue.main.sync { self?.handleInboxInteraction(event) ?? false }
+                }
+            )
+        } else {
+            self.orcaInboxAdapter = nil
+        }
+
         let smRef = stateMachine
         let registryRef = botRegistry
         let resolverRef = petResolver
@@ -378,7 +404,9 @@ final class StageController: PetSpriteViewDelegate {
             nowProvider: { Date().timeIntervalSince1970 },
             allowInteractionsProvider: { [weak self] in
                 self?.stateMachine.config.interactionEffectsEnabled ?? true
-            }
+            },
+            interactionAuditBuffer: interactionAuditBuffer,
+            adapterRegistry: adapterRegistry
         )
         self.routeDispatcher = dispatcher
 
@@ -423,7 +451,11 @@ final class StageController: PetSpriteViewDelegate {
         // 6. Start hot file watchers (debounced, excludes self-writes, never overwrites corrupt/future versions).
         startFileWatchers()
 
-        // 7. Initial snapshot projection & periodic 1 Hz SessionStore sweep.
+        // 7. Initial snapshot projection & periodic 1 Hz SessionStore sweep (with lease-expiry sweep outside store lock).
+        sessionStore.setLeaseExpirySweeper { [weak self] in
+            guard let self else { return false }
+            return !self.sweepExpiredAdapterLeases(now: Date().timeIntervalSince1970).isEmpty
+        }
         syncFromSessionStore(emitSoundAlerts: false, now: now)
         sessionStore.startPeriodicSweep(intervalSec: 1.0) { [weak self] in
             self?.buildSnapshotContext(now: Date().timeIntervalSince1970) ?? .default
@@ -465,7 +497,9 @@ final class StageController: PetSpriteViewDelegate {
         stopOptionPassthroughTimer()
         stopCrossPetTimer()
         stopStructuredWorkerPolling(now: Date().timeIntervalSince1970)
+        stopOrcaInboxPolling()
         sessionStore.stopPeriodicSweep()
+        sessionStore.setLeaseExpirySweeper(nil)
         configStore.stopWatching()
         stateStore.stopWatching()
 
@@ -1228,13 +1262,17 @@ final class StageController: PetSpriteViewDelegate {
             }
             return latestDisplayDecision?.reason ?? "active"
         }()
+        var effectiveDetected = detectedHarnesses
+        if adapterRegistry.hasLiveLease(for: .paseo, nowMs: Int64((now * 1000.0).rounded())) {
+            effectiveDetected.insert(.paseo)
+        }
         return SnapshotContext(
             runtimeState: effectiveRuntime,
             pausedUntilMs: effectivePausedUntilMs,
             visible: isStageVisible,
             visibilityReason: visReason,
             language: cfg.language,
-            detectedHarnesses: detectedHarnesses,
+            detectedHarnesses: effectiveDetected,
             selectedPetPackIds: selectedPacks,
             assignedPetPacks: assignedPacks,
             proxyBotIds: proxyBots,
@@ -1351,9 +1389,19 @@ final class StageController: PetSpriteViewDelegate {
         refreshMenuAndSettings(now: now)
     }
 
+    @discardableResult
+    private func sweepExpiredAdapterLeases(now: Double) -> [String] {
+        let nowMs = Int64((now * 1000.0).rounded())
+        return adapterRegistry.sweepExpiredLeases(nowMs: nowMs) { [weak self] expiredIds in
+            guard let self else { return }
+            _ = self.sessionStore.removeSessions(harness: .paseo, sessionIds: expiredIds, notify: false)
+        }
+    }
+
     private func handleSystemWake() {
         let now = Date().timeIntervalSince1970
         checkTimedPauseExpiry(now: now)
+        _ = sweepExpiredAdapterLeases(now: now)
         let ctx = buildSnapshotContext(now: now)
         let wakeSnap = sessionStore.wake(context: ctx).snapshot
         let wakeDecision = windowTracker.evaluateDisplay(
@@ -1669,6 +1717,7 @@ final class StageController: PetSpriteViewDelegate {
         if !update.allowed {
             structuredWorkerTimer?.cancel()
             structuredWorkerTimer = nil
+            stopOrcaInboxPolling()
             if update.shouldClearDerived {
                 let res = sessionStore.clearStructuredOrcaWorkers(context: buildSnapshotContext(now: now))
                 if res.changed && isStarted {
@@ -1679,6 +1728,50 @@ final class StageController: PetSpriteViewDelegate {
         }
 
         startStructuredWorkerPolling(immediate: update.transitionedToAllowed)
+        syncOrcaInboxPollingState(now: now)
+    }
+
+    // MARK: - Official Orca Inbox JSON Cursor Adapter
+
+    private func syncOrcaInboxPollingState(now: Double) {
+        let cfg = stateMachine.config
+        let allowed = isStarted && cfg.enabled && !cfg.isPaused(at: now) && cfg.interactionEffectsEnabled
+            && !sessionStore.isOrcaExplicitlyDisconnected && orcaInboxAdapter != nil
+        guard allowed else { stopOrcaInboxPolling(); return }
+        guard orcaInboxTimer == nil, let adapter = orcaInboxAdapter else { return }
+        let intervalMs = max(500, Int((adapter.pollIntervalSec * 1000.0).rounded()))
+        let timer = DispatchSource.makeTimerSource(queue: orcaInboxQueue)
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(intervalMs), leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in self?.orcaInboxAdapter?.pollOnce() }
+        timer.resume()
+        orcaInboxTimer = timer
+    }
+
+    private func stopOrcaInboxPolling() {
+        orcaInboxTimer?.cancel()
+        orcaInboxTimer = nil
+    }
+
+    private func handleInboxInteraction(_ event: InteractionEvent) -> Bool {
+        let now = Date().timeIntervalSince1970
+        let cfg = stateMachine.config
+        guard isStarted, cfg.enabled, !cfg.isPaused(at: now), cfg.interactionEffectsEnabled,
+              !sessionStore.isOrcaExplicitlyDisconnected else { return false }
+        let scopedID = event.source + ":" + event.eventId
+        let snapshot = sessionStore.applyHandoff(
+            id: scopedID,
+            fromBot: event.fromBot,
+            toBot: event.toBot,
+            kind: event.kind,
+            summary: event.summary,
+            durationSec: event.durationSec,
+            source: event.source,
+            occurredAtMs: event.occurredAtMs,
+            context: buildSnapshotContext(now: now)
+        )
+        guard snapshot.activeInteractions.contains(where: { $0.id == scopedID }) else { return false }
+        syncFromSessionStore(emitSoundAlerts: false, now: now)
+        return true
     }
 
     private func startStructuredWorkerPolling(immediate: Bool = false) {

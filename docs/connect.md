@@ -133,12 +133,12 @@ installer.removeConnectionObserver(token)
 Retains full backward compatibility with the original commands while sharing the same merge, validation, escaping, redaction, and generation semantics:
 
 ```sh
-python3 scripts/integrate-tools.py status [--json]
-python3 scripts/integrate-tools.py preview <tool|all> [--json]
-python3 scripts/integrate-tools.py install <tool|all> [--dry-run] [--connection-id <id>] [--json]
-python3 scripts/integrate-tools.py uninstall <tool|all> [--dry-run] [--json]
-python3 scripts/integrate-tools.py disconnect <tool|all> [--dry-run] [--json]
-python3 scripts/integrate-tools.py restore <tool> --backup <path> [--dry-run]
+python3 orca-pet-stage/scripts/integrate-tools.py status [--json]
+python3 orca-pet-stage/scripts/integrate-tools.py preview <tool|all> [--json]
+python3 orca-pet-stage/scripts/integrate-tools.py install <tool|all> [--dry-run] [--connection-id <id>] [--json]
+python3 orca-pet-stage/scripts/integrate-tools.py uninstall <tool|all> [--dry-run] [--json]
+python3 orca-pet-stage/scripts/integrate-tools.py disconnect <tool|all> [--dry-run] [--json]
+python3 orca-pet-stage/scripts/integrate-tools.py restore <tool> --backup <path> [--dry-run]
 ```
 
 Options:
