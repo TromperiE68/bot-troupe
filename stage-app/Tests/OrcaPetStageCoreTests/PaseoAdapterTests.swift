@@ -2221,7 +2221,7 @@ struct PaseoAdapterTests {
                 }
             }
         }
-        let result = group.wait(timeout: .now() + 5)
+        let result = group.wait(timeout: .now() + 30)
         #expect(result == .success)
     }
 

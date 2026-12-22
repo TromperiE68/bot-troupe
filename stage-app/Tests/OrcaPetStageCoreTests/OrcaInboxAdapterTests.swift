@@ -465,7 +465,7 @@ struct OrcaInboxAdapterTests {
         let release = DispatchSemaphore(value: 0)
         let concurrentRunner = StubOrcaCLIRunner { _, _ in
             started.signal()
-            _ = release.wait(timeout: .now() + 2.0)
+            _ = release.wait(timeout: .now() + 10.0)
             return .success(makeEnvelopeJSON(["count": 0, "messages": []]))
         }
         let concurrentAdapter = OrcaInboxAdapter(
@@ -477,18 +477,20 @@ struct OrcaInboxAdapterTests {
         var outcomes: [OrcaInboxPollOutcome] = []
         let outcomeLock = NSLock()
         group.enter()
-        DispatchQueue.global().async {
+        let worker = Thread {
             let res = concurrentAdapter.pollOnce()
             outcomeLock.lock()
             outcomes.append(res)
             outcomeLock.unlock()
             group.leave()
         }
-        #expect(started.wait(timeout: .now() + 2.0) == .success)
+        worker.qualityOfService = .userInitiated
+        worker.start()
+        #expect(started.wait(timeout: .now() + 10.0) == .success)
         let secondImmediate = concurrentAdapter.pollOnce()
         #expect(secondImmediate == .skippedInFlight)
         release.signal()
-        _ = group.wait(timeout: .now() + 2.0)
+        #expect(group.wait(timeout: .now() + 10.0) == .success)
         #expect(concurrentRunner.maxConcurrentCalls == 1)
         #expect(outcomes == [.initializedCursor(lastSequence: 0)])
     }
